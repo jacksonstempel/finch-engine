@@ -1,0 +1,11 @@
+#version 450
+// x[t] = table[ids[t]] for the tokens row0 .. row0 + rows. One invocation per element: dispatch (width / 64, rows).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Ids { uint ids[]; };
+layout(std430, binding = 1) readonly buffer Table { float table[]; };   // (vocabulary, width)
+layout(std430, binding = 2) writeonly buffer X { float x[]; };          // (tokens, width)
+layout(push_constant) uniform P { uint row0, rows, width; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, t = row0 + gl_GlobalInvocationID.y;
+    if (i < width && gl_GlobalInvocationID.y < rows) x[t * width + i] = table[ids[t] * width + i];
+}

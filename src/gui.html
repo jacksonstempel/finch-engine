@@ -1,0 +1,1232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>finch</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#F5F5F5;--ink:#1C1C1C;--grey:#6B6B6B;--track:#D6D6D6;--bx:#1C1C1C;--by:#444444;color-scheme:light}
+@media (prefers-color-scheme: dark){:root:not([data-theme=light]){--bg:#1C1C1C;--ink:#F5F5F5;--grey:#9A9A9A;--track:#3C3C3C;--bx:#B4B4B4;--by:#E6E6E6;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#1C1C1C;--ink:#F5F5F5;--grey:#9A9A9A;--track:#3C3C3C;--bx:#B4B4B4;--by:#E6E6E6;color-scheme:dark}
+html{scrollbar-gutter:stable}
+body{margin:0;background:var(--bg)}
+a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}
+textarea{scrollbar-width:none}
+textarea::-webkit-scrollbar{display:none}
+textarea::placeholder{color:var(--grey)}
+textarea:focus,button:focus-visible,a:focus-visible,input:focus-visible,input:focus-visible+span{outline:2px solid var(--ink);outline-offset:2px}
+button:hover{background:var(--ink);color:var(--bg)}
+.row:hover{background:var(--ink);color:var(--bg)}
+.row:hover .dither{background:var(--grey)}
+.pick input{position:absolute;opacity:0;width:1px;height:1px}
+.pick input:checked+span{background:var(--ink);color:var(--bg)}
+.pick input:disabled+span{color:var(--grey)}
+.shade{background-image:conic-gradient(var(--ink) 25%,transparent 0);background-size:2px 2px}
+.dither{background:var(--track)}
+.quiet:hover{background:transparent;color:var(--ink);text-decoration:underline}
+@keyframes blink{50%{opacity:0}}
+.cur{animation:blink 1.1s steps(1) infinite}
+@media (prefers-reduced-motion: reduce){.cur{animation:none}}
+.bird{--k:#1C1C1C;--d:#444444;--m:#6B6B6B;--n:#A0A0A0;--l:#D6D6D6;--p:#E6E6E6;--w:#F5F5F5}
+.fr{position:absolute;inset:0;opacity:0}
+.fr i{position:absolute;height:2px}
+.f0{opacity:1}
+.bird.hop .fr{animation-duration:550ms;animation-timing-function:steps(1);animation-iteration-count:1}
+.bird.hop .f0{animation-name:f0}
+@keyframes f0{0%{opacity:0}100%{opacity:0}}
+.bird.hop .f1{animation-name:f1}
+@keyframes f1{0%{opacity:1}14.55%{opacity:0}100%{opacity:0}}
+.bird.hop .f2{animation-name:f2}
+@keyframes f2{0%{opacity:0}14.55%{opacity:1}23.64%{opacity:0}100%{opacity:0}}
+.bird.hop .f3{animation-name:f3}
+@keyframes f3{0%{opacity:0}23.64%{opacity:1}36.36%{opacity:0}100%{opacity:0}}
+.bird.hop .f4{animation-name:f4}
+@keyframes f4{0%{opacity:0}36.36%{opacity:1}61.82%{opacity:0}100%{opacity:0}}
+.bird.hop .f5{animation-name:f5}
+@keyframes f5{0%{opacity:0}61.82%{opacity:1}74.55%{opacity:0}100%{opacity:0}}
+.bird.hop .f6{animation-name:f6}
+@keyframes f6{0%{opacity:0}74.55%{opacity:1}90.91%{opacity:0}100%{opacity:0}}
+.bird.hop .f7{animation-name:f7}
+@keyframes f7{0%{opacity:0}90.91%{opacity:1}100.00%{opacity:0}}
+@media (prefers-reduced-motion: reduce){.bird.hop .fr{animation-name:none}}
+.title{font-size:11px;color:var(--grey)}
+.theme{white-space:nowrap;padding:4px 0 4px 12px;border:0;background:transparent;color:var(--grey);font-family:inherit;font-size:11px;line-height:1.5;cursor:pointer}
+.note{position:absolute;left:0;right:0;top:100%;margin-top:4px;font-size:11px;line-height:1.5;color:var(--grey);text-align:center;visibility:hidden}
+.btn{min-height:44px;padding:0 14px;border:1px solid var(--ink);border-radius:0;background:var(--bg);color:var(--ink);font-family:inherit;font-size:12px;letter-spacing:0.08em;cursor:pointer}
+.solid{min-width:96px;padding:0 20px;background:var(--ink);color:var(--bg);font-weight:700;font-size:15px;letter-spacing:0.1em}
+.seg{display:flex;border:1px solid var(--ink)}
+.pick{flex:1 1 0;display:flex}
+.pick+.pick{border-left:1px solid var(--ink)}
+.pick span{flex:1 1 0;display:flex;align-items:center;justify-content:center;height:26px;white-space:nowrap}
+.pick input[type=checkbox]:checked+span{background:var(--ink);color:var(--bg)}
+.wrap{flex-wrap:wrap}
+.wrap .pick{min-width:25%;box-sizing:border-box}
+.settings{box-sizing:border-box;border:1px solid var(--ink);padding:14px;display:grid;grid-template-columns:96px minmax(0,1fr);grid-template-rows:repeat(6,28px);align-items:center;align-content:start;gap:8px 14px;font-size:12px;line-height:1}
+.inbox{height:238px;box-sizing:border-box;border:1px solid var(--ink)}
+.full{grid-column:1/-1}
+.adv{display:contents}
+.toggle{justify-self:start;padding:0;border:0;background:transparent;color:var(--grey);font-family:inherit;font-size:11px;line-height:1.5;cursor:pointer}
+.threads{display:flex;align-items:center;gap:8px;color:var(--grey)}
+.threads .num{width:72px;padding-right:22px;color:var(--ink);-moz-appearance:textfield;appearance:textfield}
+.threads .num::-webkit-inner-spin-button,.threads .num::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.spin{position:relative;display:flex}
+.spin button{position:absolute;right:1px;width:18px;height:13px;padding:0;border:0;background:transparent;color:var(--ink);font-family:inherit;font-size:7px;line-height:13px;cursor:pointer}
+.spin button:hover{background:var(--track)}
+.spin .up{top:1px}
+.spin .down{bottom:1px}
+.kv{display:grid;grid-template-columns:136px minmax(0,1fr);align-items:baseline;column-gap:16px;padding:4px 6px}
+.kv div:first-child{color:var(--grey);overflow-wrap:anywhere}
+.kv div+div{overflow-wrap:anywhere}
+.num{width:100%;height:28px;box-sizing:border-box;margin:0;padding:0 8px;border:1px solid var(--ink);border-radius:0;background:var(--bg);color:var(--ink);font-family:inherit;font-size:12px}
+.protein{display:flex;flex-direction:column}
+.head{align-self:flex-start;display:flex;flex-wrap:wrap;align-items:baseline;gap:0 16px;margin:0 6px 4px;padding-bottom:3px;border-bottom:1px solid var(--ink)}
+.id{font-weight:700;overflow-wrap:anywhere}
+.len{color:var(--grey)}
+.row{display:grid;grid-template-columns:44px 120px 88px minmax(0,1fr);align-items:center;column-gap:16px;min-height:26px;padding:0 6px}
+.bar{height:8px}
+.bar div{height:8px;background:currentColor}
+.name{overflow-wrap:anywhere}
+.tlink{padding:0;border:0;background:transparent;color:var(--grey);font-family:inherit;font-size:11px;line-height:1.5;cursor:pointer}
+.ctl{container-type:inline-size;margin-top:4px}
+.controls{display:grid;grid-template-columns:auto minmax(0,1fr);grid-template-rows:44px 18px;align-items:center}
+.slot2{padding:0 0 0 16px;font-size:12px;line-height:18px;white-space:nowrap;color:var(--grey)}
+.slot1{grid-column:1/-1;font-size:11px;line-height:18px;height:18px;white-space:nowrap;color:var(--grey)}
+@container (max-width: 440px){.controls{grid-template-rows:44px 18px 18px}.controls .slot2{grid-row:2;grid-column:1/-1;padding:0}.controls .slot1{grid-row:3}}
+@media (max-width: 560px){.setcol{flex:1 1 100% !important}.theme{position:absolute;right:0;top:-26px}}
+@media (max-width: 400px){.page{padding-left:12px !important;padding-right:12px !important}.slot2{font-size:11px}}
+</style>
+</head>
+<body>
+<div style="min-height: 100vh; background: var(--bg); color: var(--ink); font-family: Consolas, Menlo, 'SF Mono', 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, monospace; font-variant-numeric: slashed-zero; font-feature-settings: 'zero' 1; font-size: 13px; line-height: 1.5">
+<div class="page" style="max-width: 820px; margin: 0 auto; padding: 28px 24px 72px; box-sizing: border-box; display: flex; flex-direction: column; gap: 28px">
+
+<header style="position: relative; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px">
+<div style="position: relative; padding-top: 36px">
+<h1 aria-label="finch" style="margin: 0; position: relative; width: 260px; height: 63px"><div class="shade" style="position: absolute; left: 20px; top: 0px; width: 5px; height: 9px"></div><div class="shade" style="position: absolute; left: 50px; top: 0px; width: 5px; height: 9px"></div><div class="shade" style="position: absolute; left: 175px; top: 0px; width: 5px; height: 63px"></div><div class="shade" style="position: absolute; left: 15px; top: 9px; width: 5px; height: 9px"></div><div class="shade" style="position: absolute; left: 0px; top: 18px; width: 5px; height: 9px"></div><div class="shade" style="position: absolute; left: 50px; top: 18px; width: 5px; height: 45px"></div><div class="shade" style="position: absolute; left: 65px; top: 18px; width: 5px; height: 45px"></div><div class="shade" style="position: absolute; left: 125px; top: 18px; width: 5px; height: 9px"></div><div class="shade cur" style="position: absolute; left: 235px; top: 18px; width: 5px; height: 45px"></div><div class="shade" style="position: absolute; left: 15px; top: 27px; width: 5px; height: 36px"></div><div class="shade" style="position: absolute; left: 100px; top: 27px; width: 5px; height: 36px"></div><div class="shade" style="position: absolute; left: 120px; top: 27px; width: 5px; height: 27px"></div><div class="shade" style="position: absolute; left: 155px; top: 27px; width: 5px; height: 9px"></div><div class="shade" style="position: absolute; left: 210px; top: 27px; width: 5px; height: 36px"></div><div class="shade" style="position: absolute; left: 155px; top: 45px; width: 5px; height: 9px"></div><div class="shade" style="position: absolute; left: 125px; top: 54px; width: 5px; height: 9px"></div><div style="position: absolute; left: 25px; top: 0px; width: 20px; height: 9px; background: var(--ink)"></div><div style="position: absolute; left: 55px; top: 0px; width: 10px; height: 9px; background: var(--ink)"></div><div style="position: absolute; left: 180px; top: 0px; width: 10px; height: 18px; background: var(--ink)"></div><div style="position: absolute; left: 20px; top: 9px; width: 10px; height: 9px; background: var(--ink)"></div><div style="position: absolute; left: 5px; top: 18px; width: 40px; height: 9px; background: var(--ink)"></div><div style="position: absolute; left: 55px; top: 18px; width: 10px; height: 45px; background: var(--ink)"></div><div style="position: absolute; left: 70px; top: 18px; width: 40px; height: 9px; background: var(--ink)"></div><div style="position: absolute; left: 130px; top: 18px; width: 35px; height: 9px; background: var(--ink)"></div><div style="position: absolute; left: 180px; top: 18px; width: 40px; height: 9px; background: var(--ink)"></div><div class="cur" style="position: absolute; left: 240px; top: 18px; width: 20px; height: 45px; background: var(--ink)"></div><div style="position: absolute; left: 20px; top: 27px; width: 10px; height: 36px; background: var(--ink)"></div><div style="position: absolute; left: 70px; top: 27px; width: 10px; height: 36px; background: var(--ink)"></div><div style="position: absolute; left: 105px; top: 27px; width: 10px; height: 36px; background: var(--ink)"></div><div style="position: absolute; left: 125px; top: 27px; width: 10px; height: 27px; background: var(--ink)"></div><div style="position: absolute; left: 160px; top: 27px; width: 10px; height: 9px; background: var(--ink)"></div><div style="position: absolute; left: 180px; top: 27px; width: 10px; height: 36px; background: var(--ink)"></div><div style="position: absolute; left: 215px; top: 27px; width: 10px; height: 36px; background: var(--ink)"></div><div style="position: absolute; left: 160px; top: 45px; width: 10px; height: 9px; background: var(--ink)"></div><div style="position: absolute; left: 130px; top: 54px; width: 35px; height: 9px; background: var(--ink)"></div></h1>
+<div class="bird" id="bird" role="img" aria-label="a finch perched on the title" style="position: absolute; left: 10px; top: 0; width: 48px; height: 36px"><div class="fr f0"><i style="left:26px;top:0px;width:10px;background:var(--k)"></i><i style="left:22px;top:2px;width:4px;background:var(--k)"></i><i style="left:26px;top:2px;width:2px;background:var(--m)"></i><i style="left:28px;top:2px;width:6px;background:var(--n)"></i><i style="left:34px;top:2px;width:2px;background:var(--m)"></i><i style="left:36px;top:2px;width:4px;background:var(--k)"></i><i style="left:20px;top:4px;width:2px;background:var(--k)"></i><i style="left:22px;top:4px;width:2px;background:var(--d)"></i><i style="left:24px;top:4px;width:16px;background:var(--m)"></i><i style="left:40px;top:4px;width:2px;background:var(--k)"></i><i style="left:18px;top:6px;width:2px;background:var(--k)"></i><i style="left:20px;top:6px;width:2px;background:var(--d)"></i><i style="left:22px;top:6px;width:4px;background:var(--m)"></i><i style="left:26px;top:6px;width:2px;background:var(--n)"></i><i style="left:28px;top:6px;width:6px;background:var(--l)"></i><i style="left:34px;top:6px;width:2px;background:var(--w)"></i><i style="left:36px;top:6px;width:2px;background:var(--k)"></i><i style="left:38px;top:6px;width:2px;background:var(--l)"></i><i style="left:40px;top:6px;width:2px;background:var(--p)"></i><i style="left:42px;top:6px;width:2px;background:var(--k)"></i><i style="left:18px;top:8px;width:2px;background:var(--k)"></i><i style="left:20px;top:8px;width:2px;background:var(--d)"></i><i style="left:22px;top:8px;width:2px;background:var(--m)"></i><i style="left:24px;top:8px;width:2px;background:var(--n)"></i><i style="left:26px;top:8px;width:8px;background:var(--l)"></i><i style="left:34px;top:8px;width:4px;background:var(--k)"></i><i style="left:38px;top:8px;width:2px;background:var(--l)"></i><i style="left:40px;top:8px;width:2px;background:var(--p)"></i><i style="left:42px;top:8px;width:2px;background:var(--k)"></i><i style="left:44px;top:8px;width:2px;background:var(--by)"></i><i style="left:46px;top:8px;width:2px;background:var(--bx)"></i><i style="left:18px;top:10px;width:2px;background:var(--k)"></i><i style="left:20px;top:10px;width:2px;background:var(--d)"></i><i style="left:22px;top:10px;width:2px;background:var(--m)"></i><i style="left:24px;top:10px;width:2px;background:var(--n)"></i><i style="left:26px;top:10px;width:8px;background:var(--l)"></i><i style="left:34px;top:10px;width:4px;background:var(--k)"></i><i style="left:38px;top:10px;width:2px;background:var(--l)"></i><i style="left:40px;top:10px;width:2px;background:var(--p)"></i><i style="left:42px;top:10px;width:2px;background:var(--k)"></i><i style="left:44px;top:10px;width:2px;background:var(--bx)"></i><i style="left:16px;top:12px;width:2px;background:var(--k)"></i><i style="left:18px;top:12px;width:2px;background:var(--d)"></i><i style="left:20px;top:12px;width:4px;background:var(--m)"></i><i style="left:24px;top:12px;width:2px;background:var(--n)"></i><i style="left:26px;top:12px;width:6px;background:var(--l)"></i><i style="left:32px;top:12px;width:2px;background:var(--p)"></i><i style="left:34px;top:12px;width:6px;background:var(--w)"></i><i style="left:40px;top:12px;width:2px;background:var(--k)"></i><i style="left:12px;top:14px;width:4px;background:var(--k)"></i><i style="left:16px;top:14px;width:2px;background:var(--d)"></i><i style="left:18px;top:14px;width:4px;background:var(--m)"></i><i style="left:22px;top:14px;width:2px;background:var(--n)"></i><i style="left:24px;top:14px;width:8px;background:var(--l)"></i><i style="left:32px;top:14px;width:2px;background:var(--p)"></i><i style="left:34px;top:14px;width:6px;background:var(--w)"></i><i style="left:40px;top:14px;width:2px;background:var(--k)"></i><i style="left:10px;top:16px;width:2px;background:var(--k)"></i><i style="left:12px;top:16px;width:2px;background:var(--d)"></i><i style="left:14px;top:16px;width:14px;background:var(--m)"></i><i style="left:28px;top:16px;width:2px;background:var(--n)"></i><i style="left:30px;top:16px;width:2px;background:var(--l)"></i><i style="left:32px;top:16px;width:2px;background:var(--p)"></i><i style="left:34px;top:16px;width:8px;background:var(--w)"></i><i style="left:42px;top:16px;width:2px;background:var(--k)"></i><i style="left:8px;top:18px;width:2px;background:var(--k)"></i><i style="left:10px;top:18px;width:2px;background:var(--d)"></i><i style="left:12px;top:18px;width:6px;background:var(--m)"></i><i style="left:18px;top:18px;width:2px;background:var(--n)"></i><i style="left:20px;top:18px;width:6px;background:var(--l)"></i><i style="left:26px;top:18px;width:2px;background:var(--n)"></i><i style="left:28px;top:18px;width:2px;background:var(--m)"></i><i style="left:30px;top:18px;width:2px;background:var(--k)"></i><i style="left:32px;top:18px;width:2px;background:var(--l)"></i><i style="left:34px;top:18px;width:2px;background:var(--p)"></i><i style="left:36px;top:18px;width:6px;background:var(--w)"></i><i style="left:42px;top:18px;width:2px;background:var(--k)"></i><i style="left:6px;top:20px;width:2px;background:var(--k)"></i><i style="left:8px;top:20px;width:2px;background:var(--d)"></i><i style="left:10px;top:20px;width:4px;background:var(--m)"></i><i style="left:14px;top:20px;width:2px;background:var(--n)"></i><i style="left:16px;top:20px;width:6px;background:var(--l)"></i><i style="left:22px;top:20px;width:2px;background:var(--n)"></i><i style="left:24px;top:20px;width:4px;background:var(--d)"></i><i style="left:28px;top:20px;width:2px;background:var(--k)"></i><i style="left:30px;top:20px;width:4px;background:var(--l)"></i><i style="left:34px;top:20px;width:2px;background:var(--p)"></i><i style="left:36px;top:20px;width:6px;background:var(--w)"></i><i style="left:42px;top:20px;width:2px;background:var(--k)"></i><i style="left:0px;top:22px;width:6px;background:var(--k)"></i><i style="left:6px;top:22px;width:18px;background:var(--d)"></i><i style="left:24px;top:22px;width:4px;background:var(--k)"></i><i style="left:28px;top:22px;width:4px;background:var(--l)"></i><i style="left:32px;top:22px;width:2px;background:var(--p)"></i><i style="left:34px;top:22px;width:6px;background:var(--w)"></i><i style="left:40px;top:22px;width:2px;background:var(--k)"></i><i style="left:2px;top:24px;width:2px;background:var(--k)"></i><i style="left:4px;top:24px;width:8px;background:var(--d)"></i><i style="left:12px;top:24px;width:12px;background:var(--k)"></i><i style="left:24px;top:24px;width:4px;background:var(--l)"></i><i style="left:28px;top:24px;width:2px;background:var(--p)"></i><i style="left:30px;top:24px;width:8px;background:var(--w)"></i><i style="left:38px;top:24px;width:2px;background:var(--k)"></i><i style="left:0px;top:26px;width:12px;background:var(--k)"></i><i style="left:14px;top:26px;width:2px;background:var(--k)"></i><i style="left:16px;top:26px;width:2px;background:var(--n)"></i><i style="left:18px;top:26px;width:4px;background:var(--l)"></i><i style="left:22px;top:26px;width:4px;background:var(--p)"></i><i style="left:26px;top:26px;width:8px;background:var(--w)"></i><i style="left:34px;top:26px;width:4px;background:var(--k)"></i><i style="left:16px;top:28px;width:18px;background:var(--k)"></i><i style="left:18px;top:30px;width:2px;background:var(--bx)"></i><i style="left:24px;top:30px;width:2px;background:var(--bx)"></i><i style="left:18px;top:32px;width:2px;background:var(--bx)"></i><i style="left:24px;top:32px;width:2px;background:var(--bx)"></i><i style="left:18px;top:34px;width:4px;background:var(--bx)"></i><i style="left:24px;top:34px;width:4px;background:var(--bx)"></i></div><div class="fr f1"><i style="left:26px;top:2px;width:10px;background:var(--k)"></i><i style="left:22px;top:4px;width:4px;background:var(--k)"></i><i style="left:26px;top:4px;width:2px;background:var(--m)"></i><i style="left:28px;top:4px;width:6px;background:var(--n)"></i><i style="left:34px;top:4px;width:2px;background:var(--m)"></i><i style="left:36px;top:4px;width:4px;background:var(--k)"></i><i style="left:20px;top:6px;width:2px;background:var(--k)"></i><i style="left:22px;top:6px;width:2px;background:var(--d)"></i><i style="left:24px;top:6px;width:16px;background:var(--m)"></i><i style="left:40px;top:6px;width:2px;background:var(--k)"></i><i style="left:18px;top:8px;width:2px;background:var(--k)"></i><i style="left:20px;top:8px;width:2px;background:var(--d)"></i><i style="left:22px;top:8px;width:4px;background:var(--m)"></i><i style="left:26px;top:8px;width:2px;background:var(--n)"></i><i style="left:28px;top:8px;width:6px;background:var(--l)"></i><i style="left:34px;top:8px;width:2px;background:var(--w)"></i><i style="left:36px;top:8px;width:2px;background:var(--k)"></i><i style="left:38px;top:8px;width:2px;background:var(--l)"></i><i style="left:40px;top:8px;width:2px;background:var(--p)"></i><i style="left:42px;top:8px;width:2px;background:var(--k)"></i><i style="left:18px;top:10px;width:2px;background:var(--k)"></i><i style="left:20px;top:10px;width:2px;background:var(--d)"></i><i style="left:22px;top:10px;width:2px;background:var(--m)"></i><i style="left:24px;top:10px;width:2px;background:var(--n)"></i><i style="left:26px;top:10px;width:8px;background:var(--l)"></i><i style="left:34px;top:10px;width:4px;background:var(--k)"></i><i style="left:38px;top:10px;width:2px;background:var(--l)"></i><i style="left:40px;top:10px;width:2px;background:var(--p)"></i><i style="left:42px;top:10px;width:2px;background:var(--k)"></i><i style="left:44px;top:10px;width:2px;background:var(--by)"></i><i style="left:46px;top:10px;width:2px;background:var(--bx)"></i><i style="left:18px;top:12px;width:2px;background:var(--k)"></i><i style="left:20px;top:12px;width:2px;background:var(--d)"></i><i style="left:22px;top:12px;width:2px;background:var(--m)"></i><i style="left:24px;top:12px;width:2px;background:var(--n)"></i><i style="left:26px;top:12px;width:8px;background:var(--l)"></i><i style="left:34px;top:12px;width:4px;background:var(--k)"></i><i style="left:38px;top:12px;width:2px;background:var(--l)"></i><i style="left:40px;top:12px;width:2px;background:var(--p)"></i><i style="left:42px;top:12px;width:2px;background:var(--k)"></i><i style="left:44px;top:12px;width:2px;background:var(--bx)"></i><i style="left:16px;top:14px;width:2px;background:var(--k)"></i><i style="left:18px;top:14px;width:2px;background:var(--d)"></i><i style="left:20px;top:14px;width:4px;background:var(--m)"></i><i style="left:24px;top:14px;width:2px;background:var(--n)"></i><i style="left:26px;top:14px;width:6px;background:var(--l)"></i><i style="left:32px;top:14px;width:2px;background:var(--p)"></i><i style="left:34px;top:14px;width:6px;background:var(--w)"></i><i style="left:40px;top:14px;width:2px;background:var(--k)"></i><i style="left:12px;top:16px;width:4px;background:var(--k)"></i><i style="left:16px;top:16px;width:2px;background:var(--d)"></i><i style="left:18px;top:16px;width:4px;background:var(--m)"></i><i style="left:22px;top:16px;width:2px;background:var(--n)"></i><i style="left:24px;top:16px;width:8px;background:var(--l)"></i><i style="left:32px;top:16px;width:2px;background:var(--p)"></i><i style="left:34px;top:16px;width:6px;background:var(--w)"></i><i style="left:40px;top:16px;width:2px;background:var(--k)"></i><i style="left:10px;top:18px;width:2px;background:var(--k)"></i><i style="left:12px;top:18px;width:2px;background:var(--d)"></i><i style="left:14px;top:18px;width:14px;background:var(--m)"></i><i style="left:28px;top:18px;width:2px;background:var(--n)"></i><i style="left:30px;top:18px;width:2px;background:var(--l)"></i><i style="left:32px;top:18px;width:2px;background:var(--p)"></i><i style="left:34px;top:18px;width:8px;background:var(--w)"></i><i style="left:42px;top:18px;width:2px;background:var(--k)"></i><i style="left:8px;top:20px;width:2px;background:var(--k)"></i><i style="left:10px;top:20px;width:2px;background:var(--d)"></i><i style="left:12px;top:20px;width:6px;background:var(--m)"></i><i style="left:18px;top:20px;width:2px;background:var(--n)"></i><i style="left:20px;top:20px;width:6px;background:var(--l)"></i><i style="left:26px;top:20px;width:2px;background:var(--n)"></i><i style="left:28px;top:20px;width:2px;background:var(--m)"></i><i style="left:30px;top:20px;width:2px;background:var(--k)"></i><i style="left:32px;top:20px;width:2px;background:var(--l)"></i><i style="left:34px;top:20px;width:2px;background:var(--p)"></i><i style="left:36px;top:20px;width:6px;background:var(--w)"></i><i style="left:42px;top:20px;width:2px;background:var(--k)"></i><i style="left:6px;top:22px;width:2px;background:var(--k)"></i><i style="left:8px;top:22px;width:2px;background:var(--d)"></i><i style="left:10px;top:22px;width:4px;background:var(--m)"></i><i style="left:14px;top:22px;width:2px;background:var(--n)"></i><i style="left:16px;top:22px;width:6px;background:var(--l)"></i><i style="left:22px;top:22px;width:2px;background:var(--n)"></i><i style="left:24px;top:22px;width:4px;background:var(--d)"></i><i style="left:28px;top:22px;width:2px;background:var(--k)"></i><i style="left:30px;top:22px;width:4px;background:var(--l)"></i><i style="left:34px;top:22px;width:2px;background:var(--p)"></i><i style="left:36px;top:22px;width:6px;background:var(--w)"></i><i style="left:42px;top:22px;width:2px;background:var(--k)"></i><i style="left:0px;top:24px;width:6px;background:var(--k)"></i><i style="left:6px;top:24px;width:18px;background:var(--d)"></i><i style="left:24px;top:24px;width:4px;background:var(--k)"></i><i style="left:28px;top:24px;width:4px;background:var(--l)"></i><i style="left:32px;top:24px;width:2px;background:var(--p)"></i><i style="left:34px;top:24px;width:6px;background:var(--w)"></i><i style="left:40px;top:24px;width:2px;background:var(--k)"></i><i style="left:2px;top:26px;width:2px;background:var(--k)"></i><i style="left:4px;top:26px;width:8px;background:var(--d)"></i><i style="left:12px;top:26px;width:12px;background:var(--k)"></i><i style="left:24px;top:26px;width:4px;background:var(--l)"></i><i style="left:28px;top:26px;width:2px;background:var(--p)"></i><i style="left:30px;top:26px;width:8px;background:var(--w)"></i><i style="left:38px;top:26px;width:2px;background:var(--k)"></i><i style="left:0px;top:28px;width:12px;background:var(--k)"></i><i style="left:14px;top:28px;width:2px;background:var(--k)"></i><i style="left:16px;top:28px;width:2px;background:var(--n)"></i><i style="left:18px;top:28px;width:4px;background:var(--l)"></i><i style="left:22px;top:28px;width:4px;background:var(--p)"></i><i style="left:26px;top:28px;width:8px;background:var(--w)"></i><i style="left:34px;top:28px;width:4px;background:var(--k)"></i><i style="left:16px;top:30px;width:18px;background:var(--k)"></i><i style="left:18px;top:32px;width:2px;background:var(--bx)"></i><i style="left:24px;top:32px;width:2px;background:var(--bx)"></i><i style="left:18px;top:34px;width:4px;background:var(--bx)"></i><i style="left:24px;top:34px;width:4px;background:var(--bx)"></i></div><div class="fr f2"><i style="left:26px;top:-2px;width:10px;background:var(--k)"></i><i style="left:22px;top:0px;width:4px;background:var(--k)"></i><i style="left:26px;top:0px;width:2px;background:var(--m)"></i><i style="left:28px;top:0px;width:6px;background:var(--n)"></i><i style="left:34px;top:0px;width:2px;background:var(--m)"></i><i style="left:36px;top:0px;width:4px;background:var(--k)"></i><i style="left:20px;top:2px;width:2px;background:var(--k)"></i><i style="left:22px;top:2px;width:2px;background:var(--d)"></i><i style="left:24px;top:2px;width:16px;background:var(--m)"></i><i style="left:40px;top:2px;width:2px;background:var(--k)"></i><i style="left:18px;top:4px;width:2px;background:var(--k)"></i><i style="left:20px;top:4px;width:2px;background:var(--d)"></i><i style="left:22px;top:4px;width:4px;background:var(--m)"></i><i style="left:26px;top:4px;width:2px;background:var(--n)"></i><i style="left:28px;top:4px;width:6px;background:var(--l)"></i><i style="left:34px;top:4px;width:2px;background:var(--w)"></i><i style="left:36px;top:4px;width:2px;background:var(--k)"></i><i style="left:38px;top:4px;width:2px;background:var(--l)"></i><i style="left:40px;top:4px;width:2px;background:var(--p)"></i><i style="left:42px;top:4px;width:2px;background:var(--k)"></i><i style="left:18px;top:6px;width:2px;background:var(--k)"></i><i style="left:20px;top:6px;width:2px;background:var(--d)"></i><i style="left:22px;top:6px;width:2px;background:var(--m)"></i><i style="left:24px;top:6px;width:2px;background:var(--n)"></i><i style="left:26px;top:6px;width:8px;background:var(--l)"></i><i style="left:34px;top:6px;width:4px;background:var(--k)"></i><i style="left:38px;top:6px;width:2px;background:var(--l)"></i><i style="left:40px;top:6px;width:2px;background:var(--p)"></i><i style="left:42px;top:6px;width:2px;background:var(--k)"></i><i style="left:44px;top:6px;width:2px;background:var(--by)"></i><i style="left:46px;top:6px;width:2px;background:var(--bx)"></i><i style="left:18px;top:8px;width:2px;background:var(--k)"></i><i style="left:20px;top:8px;width:2px;background:var(--d)"></i><i style="left:22px;top:8px;width:2px;background:var(--m)"></i><i style="left:24px;top:8px;width:2px;background:var(--n)"></i><i style="left:26px;top:8px;width:8px;background:var(--l)"></i><i style="left:34px;top:8px;width:4px;background:var(--k)"></i><i style="left:38px;top:8px;width:2px;background:var(--l)"></i><i style="left:40px;top:8px;width:2px;background:var(--p)"></i><i style="left:42px;top:8px;width:2px;background:var(--k)"></i><i style="left:44px;top:8px;width:2px;background:var(--bx)"></i><i style="left:16px;top:10px;width:2px;background:var(--k)"></i><i style="left:18px;top:10px;width:2px;background:var(--d)"></i><i style="left:20px;top:10px;width:4px;background:var(--m)"></i><i style="left:24px;top:10px;width:2px;background:var(--n)"></i><i style="left:26px;top:10px;width:6px;background:var(--l)"></i><i style="left:32px;top:10px;width:2px;background:var(--p)"></i><i style="left:34px;top:10px;width:6px;background:var(--w)"></i><i style="left:40px;top:10px;width:2px;background:var(--k)"></i><i style="left:12px;top:12px;width:4px;background:var(--k)"></i><i style="left:16px;top:12px;width:2px;background:var(--d)"></i><i style="left:18px;top:12px;width:4px;background:var(--m)"></i><i style="left:22px;top:12px;width:2px;background:var(--n)"></i><i style="left:24px;top:12px;width:8px;background:var(--l)"></i><i style="left:32px;top:12px;width:2px;background:var(--p)"></i><i style="left:34px;top:12px;width:6px;background:var(--w)"></i><i style="left:40px;top:12px;width:2px;background:var(--k)"></i><i style="left:10px;top:14px;width:2px;background:var(--k)"></i><i style="left:12px;top:14px;width:2px;background:var(--d)"></i><i style="left:14px;top:14px;width:14px;background:var(--m)"></i><i style="left:28px;top:14px;width:2px;background:var(--n)"></i><i style="left:30px;top:14px;width:2px;background:var(--l)"></i><i style="left:32px;top:14px;width:2px;background:var(--p)"></i><i style="left:34px;top:14px;width:8px;background:var(--w)"></i><i style="left:42px;top:14px;width:2px;background:var(--k)"></i><i style="left:8px;top:16px;width:2px;background:var(--k)"></i><i style="left:10px;top:16px;width:2px;background:var(--d)"></i><i style="left:12px;top:16px;width:6px;background:var(--m)"></i><i style="left:18px;top:16px;width:2px;background:var(--n)"></i><i style="left:20px;top:16px;width:6px;background:var(--l)"></i><i style="left:26px;top:16px;width:2px;background:var(--n)"></i><i style="left:28px;top:16px;width:2px;background:var(--m)"></i><i style="left:30px;top:16px;width:2px;background:var(--k)"></i><i style="left:32px;top:16px;width:2px;background:var(--l)"></i><i style="left:34px;top:16px;width:2px;background:var(--p)"></i><i style="left:36px;top:16px;width:6px;background:var(--w)"></i><i style="left:42px;top:16px;width:2px;background:var(--k)"></i><i style="left:6px;top:18px;width:2px;background:var(--k)"></i><i style="left:8px;top:18px;width:2px;background:var(--d)"></i><i style="left:10px;top:18px;width:4px;background:var(--m)"></i><i style="left:14px;top:18px;width:2px;background:var(--n)"></i><i style="left:16px;top:18px;width:6px;background:var(--l)"></i><i style="left:22px;top:18px;width:2px;background:var(--n)"></i><i style="left:24px;top:18px;width:4px;background:var(--d)"></i><i style="left:28px;top:18px;width:2px;background:var(--k)"></i><i style="left:30px;top:18px;width:4px;background:var(--l)"></i><i style="left:34px;top:18px;width:2px;background:var(--p)"></i><i style="left:36px;top:18px;width:6px;background:var(--w)"></i><i style="left:42px;top:18px;width:2px;background:var(--k)"></i><i style="left:0px;top:20px;width:6px;background:var(--k)"></i><i style="left:6px;top:20px;width:18px;background:var(--d)"></i><i style="left:24px;top:20px;width:4px;background:var(--k)"></i><i style="left:28px;top:20px;width:4px;background:var(--l)"></i><i style="left:32px;top:20px;width:2px;background:var(--p)"></i><i style="left:34px;top:20px;width:6px;background:var(--w)"></i><i style="left:40px;top:20px;width:2px;background:var(--k)"></i><i style="left:2px;top:22px;width:2px;background:var(--k)"></i><i style="left:4px;top:22px;width:8px;background:var(--d)"></i><i style="left:12px;top:22px;width:12px;background:var(--k)"></i><i style="left:24px;top:22px;width:4px;background:var(--l)"></i><i style="left:28px;top:22px;width:2px;background:var(--p)"></i><i style="left:30px;top:22px;width:8px;background:var(--w)"></i><i style="left:38px;top:22px;width:2px;background:var(--k)"></i><i style="left:0px;top:24px;width:12px;background:var(--k)"></i><i style="left:14px;top:24px;width:2px;background:var(--k)"></i><i style="left:16px;top:24px;width:2px;background:var(--n)"></i><i style="left:18px;top:24px;width:4px;background:var(--l)"></i><i style="left:22px;top:24px;width:4px;background:var(--p)"></i><i style="left:26px;top:24px;width:8px;background:var(--w)"></i><i style="left:34px;top:24px;width:4px;background:var(--k)"></i><i style="left:16px;top:26px;width:18px;background:var(--k)"></i><i style="left:18px;top:28px;width:2px;background:var(--bx)"></i><i style="left:24px;top:28px;width:2px;background:var(--bx)"></i><i style="left:18px;top:30px;width:2px;background:var(--bx)"></i><i style="left:24px;top:30px;width:2px;background:var(--bx)"></i><i style="left:18px;top:32px;width:2px;background:var(--bx)"></i><i style="left:24px;top:32px;width:2px;background:var(--bx)"></i><i style="left:18px;top:34px;width:4px;background:var(--bx)"></i><i style="left:24px;top:34px;width:4px;background:var(--bx)"></i></div><div class="fr f3"><i style="left:26px;top:-6px;width:10px;background:var(--k)"></i><i style="left:22px;top:-4px;width:4px;background:var(--k)"></i><i style="left:26px;top:-4px;width:2px;background:var(--m)"></i><i style="left:28px;top:-4px;width:6px;background:var(--n)"></i><i style="left:34px;top:-4px;width:2px;background:var(--m)"></i><i style="left:36px;top:-4px;width:4px;background:var(--k)"></i><i style="left:20px;top:-2px;width:2px;background:var(--k)"></i><i style="left:22px;top:-2px;width:2px;background:var(--d)"></i><i style="left:24px;top:-2px;width:16px;background:var(--m)"></i><i style="left:40px;top:-2px;width:2px;background:var(--k)"></i><i style="left:4px;top:0px;width:4px;background:var(--k)"></i><i style="left:18px;top:0px;width:2px;background:var(--k)"></i><i style="left:20px;top:0px;width:2px;background:var(--d)"></i><i style="left:22px;top:0px;width:4px;background:var(--m)"></i><i style="left:26px;top:0px;width:2px;background:var(--n)"></i><i style="left:28px;top:0px;width:6px;background:var(--l)"></i><i style="left:34px;top:0px;width:2px;background:var(--w)"></i><i style="left:36px;top:0px;width:2px;background:var(--k)"></i><i style="left:38px;top:0px;width:2px;background:var(--l)"></i><i style="left:40px;top:0px;width:2px;background:var(--p)"></i><i style="left:42px;top:0px;width:2px;background:var(--k)"></i><i style="left:4px;top:2px;width:2px;background:var(--k)"></i><i style="left:6px;top:2px;width:2px;background:var(--m)"></i><i style="left:8px;top:2px;width:4px;background:var(--k)"></i><i style="left:18px;top:2px;width:2px;background:var(--k)"></i><i style="left:20px;top:2px;width:2px;background:var(--d)"></i><i style="left:22px;top:2px;width:2px;background:var(--m)"></i><i style="left:24px;top:2px;width:2px;background:var(--n)"></i><i style="left:26px;top:2px;width:8px;background:var(--l)"></i><i style="left:34px;top:2px;width:4px;background:var(--k)"></i><i style="left:38px;top:2px;width:2px;background:var(--l)"></i><i style="left:40px;top:2px;width:2px;background:var(--p)"></i><i style="left:42px;top:2px;width:2px;background:var(--k)"></i><i style="left:44px;top:2px;width:2px;background:var(--by)"></i><i style="left:46px;top:2px;width:2px;background:var(--bx)"></i><i style="left:6px;top:4px;width:2px;background:var(--k)"></i><i style="left:8px;top:4px;width:4px;background:var(--m)"></i><i style="left:12px;top:4px;width:4px;background:var(--k)"></i><i style="left:18px;top:4px;width:2px;background:var(--k)"></i><i style="left:20px;top:4px;width:2px;background:var(--d)"></i><i style="left:22px;top:4px;width:2px;background:var(--m)"></i><i style="left:24px;top:4px;width:2px;background:var(--n)"></i><i style="left:26px;top:4px;width:8px;background:var(--l)"></i><i style="left:34px;top:4px;width:4px;background:var(--k)"></i><i style="left:38px;top:4px;width:2px;background:var(--l)"></i><i style="left:40px;top:4px;width:2px;background:var(--p)"></i><i style="left:42px;top:4px;width:2px;background:var(--k)"></i><i style="left:44px;top:4px;width:2px;background:var(--bx)"></i><i style="left:6px;top:6px;width:2px;background:var(--k)"></i><i style="left:8px;top:6px;width:2px;background:var(--l)"></i><i style="left:10px;top:6px;width:2px;background:var(--n)"></i><i style="left:12px;top:6px;width:4px;background:var(--m)"></i><i style="left:16px;top:6px;width:2px;background:var(--k)"></i><i style="left:18px;top:6px;width:2px;background:var(--d)"></i><i style="left:20px;top:6px;width:4px;background:var(--m)"></i><i style="left:24px;top:6px;width:2px;background:var(--n)"></i><i style="left:26px;top:6px;width:6px;background:var(--l)"></i><i style="left:32px;top:6px;width:2px;background:var(--p)"></i><i style="left:34px;top:6px;width:6px;background:var(--w)"></i><i style="left:40px;top:6px;width:2px;background:var(--k)"></i><i style="left:8px;top:8px;width:2px;background:var(--k)"></i><i style="left:10px;top:8px;width:2px;background:var(--l)"></i><i style="left:12px;top:8px;width:2px;background:var(--n)"></i><i style="left:14px;top:8px;width:8px;background:var(--m)"></i><i style="left:22px;top:8px;width:2px;background:var(--n)"></i><i style="left:24px;top:8px;width:8px;background:var(--l)"></i><i style="left:32px;top:8px;width:2px;background:var(--p)"></i><i style="left:34px;top:8px;width:6px;background:var(--w)"></i><i style="left:40px;top:8px;width:2px;background:var(--k)"></i><i style="left:10px;top:10px;width:4px;background:var(--k)"></i><i style="left:14px;top:10px;width:14px;background:var(--m)"></i><i style="left:28px;top:10px;width:2px;background:var(--n)"></i><i style="left:30px;top:10px;width:2px;background:var(--l)"></i><i style="left:32px;top:10px;width:2px;background:var(--p)"></i><i style="left:34px;top:10px;width:8px;background:var(--w)"></i><i style="left:42px;top:10px;width:2px;background:var(--k)"></i><i style="left:8px;top:12px;width:2px;background:var(--k)"></i><i style="left:10px;top:12px;width:2px;background:var(--d)"></i><i style="left:12px;top:12px;width:16px;background:var(--m)"></i><i style="left:28px;top:12px;width:2px;background:var(--n)"></i><i style="left:30px;top:12px;width:4px;background:var(--l)"></i><i style="left:34px;top:12px;width:2px;background:var(--p)"></i><i style="left:36px;top:12px;width:6px;background:var(--w)"></i><i style="left:42px;top:12px;width:2px;background:var(--k)"></i><i style="left:6px;top:14px;width:2px;background:var(--k)"></i><i style="left:8px;top:14px;width:2px;background:var(--d)"></i><i style="left:10px;top:14px;width:16px;background:var(--m)"></i><i style="left:26px;top:14px;width:2px;background:var(--n)"></i><i style="left:28px;top:14px;width:6px;background:var(--l)"></i><i style="left:34px;top:14px;width:2px;background:var(--p)"></i><i style="left:36px;top:14px;width:6px;background:var(--w)"></i><i style="left:42px;top:14px;width:2px;background:var(--k)"></i><i style="left:0px;top:16px;width:6px;background:var(--k)"></i><i style="left:6px;top:16px;width:4px;background:var(--d)"></i><i style="left:10px;top:16px;width:14px;background:var(--m)"></i><i style="left:24px;top:16px;width:2px;background:var(--n)"></i><i style="left:26px;top:16px;width:6px;background:var(--l)"></i><i style="left:32px;top:16px;width:2px;background:var(--p)"></i><i style="left:34px;top:16px;width:6px;background:var(--w)"></i><i style="left:40px;top:16px;width:2px;background:var(--k)"></i><i style="left:2px;top:18px;width:2px;background:var(--k)"></i><i style="left:4px;top:18px;width:8px;background:var(--d)"></i><i style="left:12px;top:18px;width:2px;background:var(--k)"></i><i style="left:14px;top:18px;width:6px;background:var(--m)"></i><i style="left:20px;top:18px;width:2px;background:var(--n)"></i><i style="left:22px;top:18px;width:6px;background:var(--l)"></i><i style="left:28px;top:18px;width:2px;background:var(--p)"></i><i style="left:30px;top:18px;width:8px;background:var(--w)"></i><i style="left:38px;top:18px;width:2px;background:var(--k)"></i><i style="left:0px;top:20px;width:12px;background:var(--k)"></i><i style="left:14px;top:20px;width:2px;background:var(--k)"></i><i style="left:16px;top:20px;width:2px;background:var(--n)"></i><i style="left:18px;top:20px;width:4px;background:var(--l)"></i><i style="left:22px;top:20px;width:4px;background:var(--p)"></i><i style="left:26px;top:20px;width:8px;background:var(--w)"></i><i style="left:34px;top:20px;width:4px;background:var(--k)"></i><i style="left:16px;top:22px;width:18px;background:var(--k)"></i><i style="left:18px;top:24px;width:2px;background:var(--bx)"></i><i style="left:24px;top:24px;width:2px;background:var(--bx)"></i><i style="left:18px;top:26px;width:4px;background:var(--bx)"></i><i style="left:24px;top:26px;width:4px;background:var(--bx)"></i></div><div class="fr f4"><i style="left:26px;top:-10px;width:10px;background:var(--k)"></i><i style="left:22px;top:-8px;width:4px;background:var(--k)"></i><i style="left:26px;top:-8px;width:2px;background:var(--m)"></i><i style="left:28px;top:-8px;width:6px;background:var(--n)"></i><i style="left:34px;top:-8px;width:2px;background:var(--m)"></i><i style="left:36px;top:-8px;width:4px;background:var(--k)"></i><i style="left:20px;top:-6px;width:2px;background:var(--k)"></i><i style="left:22px;top:-6px;width:2px;background:var(--d)"></i><i style="left:24px;top:-6px;width:16px;background:var(--m)"></i><i style="left:40px;top:-6px;width:2px;background:var(--k)"></i><i style="left:4px;top:-4px;width:4px;background:var(--k)"></i><i style="left:18px;top:-4px;width:2px;background:var(--k)"></i><i style="left:20px;top:-4px;width:2px;background:var(--d)"></i><i style="left:22px;top:-4px;width:4px;background:var(--m)"></i><i style="left:26px;top:-4px;width:2px;background:var(--n)"></i><i style="left:28px;top:-4px;width:12px;background:var(--l)"></i><i style="left:40px;top:-4px;width:2px;background:var(--p)"></i><i style="left:42px;top:-4px;width:2px;background:var(--k)"></i><i style="left:4px;top:-2px;width:2px;background:var(--k)"></i><i style="left:6px;top:-2px;width:2px;background:var(--m)"></i><i style="left:8px;top:-2px;width:4px;background:var(--k)"></i><i style="left:18px;top:-2px;width:2px;background:var(--k)"></i><i style="left:20px;top:-2px;width:2px;background:var(--d)"></i><i style="left:22px;top:-2px;width:2px;background:var(--m)"></i><i style="left:24px;top:-2px;width:2px;background:var(--n)"></i><i style="left:26px;top:-2px;width:8px;background:var(--l)"></i><i style="left:34px;top:-2px;width:4px;background:var(--k)"></i><i style="left:38px;top:-2px;width:2px;background:var(--l)"></i><i style="left:40px;top:-2px;width:2px;background:var(--p)"></i><i style="left:42px;top:-2px;width:2px;background:var(--k)"></i><i style="left:44px;top:-2px;width:2px;background:var(--by)"></i><i style="left:46px;top:-2px;width:2px;background:var(--bx)"></i><i style="left:6px;top:0px;width:2px;background:var(--k)"></i><i style="left:8px;top:0px;width:4px;background:var(--m)"></i><i style="left:12px;top:0px;width:4px;background:var(--k)"></i><i style="left:18px;top:0px;width:2px;background:var(--k)"></i><i style="left:20px;top:0px;width:2px;background:var(--d)"></i><i style="left:22px;top:0px;width:2px;background:var(--m)"></i><i style="left:24px;top:0px;width:2px;background:var(--n)"></i><i style="left:26px;top:0px;width:14px;background:var(--l)"></i><i style="left:40px;top:0px;width:2px;background:var(--p)"></i><i style="left:42px;top:0px;width:2px;background:var(--k)"></i><i style="left:44px;top:0px;width:2px;background:var(--bx)"></i><i style="left:6px;top:2px;width:2px;background:var(--k)"></i><i style="left:8px;top:2px;width:2px;background:var(--l)"></i><i style="left:10px;top:2px;width:2px;background:var(--n)"></i><i style="left:12px;top:2px;width:4px;background:var(--m)"></i><i style="left:16px;top:2px;width:2px;background:var(--k)"></i><i style="left:18px;top:2px;width:2px;background:var(--d)"></i><i style="left:20px;top:2px;width:4px;background:var(--m)"></i><i style="left:24px;top:2px;width:2px;background:var(--n)"></i><i style="left:26px;top:2px;width:6px;background:var(--l)"></i><i style="left:32px;top:2px;width:2px;background:var(--p)"></i><i style="left:34px;top:2px;width:6px;background:var(--w)"></i><i style="left:40px;top:2px;width:2px;background:var(--k)"></i><i style="left:8px;top:4px;width:2px;background:var(--k)"></i><i style="left:10px;top:4px;width:2px;background:var(--l)"></i><i style="left:12px;top:4px;width:2px;background:var(--n)"></i><i style="left:14px;top:4px;width:8px;background:var(--m)"></i><i style="left:22px;top:4px;width:2px;background:var(--n)"></i><i style="left:24px;top:4px;width:8px;background:var(--l)"></i><i style="left:32px;top:4px;width:2px;background:var(--p)"></i><i style="left:34px;top:4px;width:6px;background:var(--w)"></i><i style="left:40px;top:4px;width:2px;background:var(--k)"></i><i style="left:10px;top:6px;width:4px;background:var(--k)"></i><i style="left:14px;top:6px;width:14px;background:var(--m)"></i><i style="left:28px;top:6px;width:2px;background:var(--n)"></i><i style="left:30px;top:6px;width:2px;background:var(--l)"></i><i style="left:32px;top:6px;width:2px;background:var(--p)"></i><i style="left:34px;top:6px;width:8px;background:var(--w)"></i><i style="left:42px;top:6px;width:2px;background:var(--k)"></i><i style="left:8px;top:8px;width:2px;background:var(--k)"></i><i style="left:10px;top:8px;width:2px;background:var(--d)"></i><i style="left:12px;top:8px;width:16px;background:var(--m)"></i><i style="left:28px;top:8px;width:2px;background:var(--n)"></i><i style="left:30px;top:8px;width:4px;background:var(--l)"></i><i style="left:34px;top:8px;width:2px;background:var(--p)"></i><i style="left:36px;top:8px;width:6px;background:var(--w)"></i><i style="left:42px;top:8px;width:2px;background:var(--k)"></i><i style="left:6px;top:10px;width:2px;background:var(--k)"></i><i style="left:8px;top:10px;width:2px;background:var(--d)"></i><i style="left:10px;top:10px;width:16px;background:var(--m)"></i><i style="left:26px;top:10px;width:2px;background:var(--n)"></i><i style="left:28px;top:10px;width:6px;background:var(--l)"></i><i style="left:34px;top:10px;width:2px;background:var(--p)"></i><i style="left:36px;top:10px;width:6px;background:var(--w)"></i><i style="left:42px;top:10px;width:2px;background:var(--k)"></i><i style="left:0px;top:12px;width:6px;background:var(--k)"></i><i style="left:6px;top:12px;width:4px;background:var(--d)"></i><i style="left:10px;top:12px;width:14px;background:var(--m)"></i><i style="left:24px;top:12px;width:2px;background:var(--n)"></i><i style="left:26px;top:12px;width:6px;background:var(--l)"></i><i style="left:32px;top:12px;width:2px;background:var(--p)"></i><i style="left:34px;top:12px;width:6px;background:var(--w)"></i><i style="left:40px;top:12px;width:2px;background:var(--k)"></i><i style="left:2px;top:14px;width:2px;background:var(--k)"></i><i style="left:4px;top:14px;width:8px;background:var(--d)"></i><i style="left:12px;top:14px;width:2px;background:var(--k)"></i><i style="left:14px;top:14px;width:6px;background:var(--m)"></i><i style="left:20px;top:14px;width:2px;background:var(--n)"></i><i style="left:22px;top:14px;width:6px;background:var(--l)"></i><i style="left:28px;top:14px;width:2px;background:var(--p)"></i><i style="left:30px;top:14px;width:8px;background:var(--w)"></i><i style="left:38px;top:14px;width:2px;background:var(--k)"></i><i style="left:0px;top:16px;width:12px;background:var(--k)"></i><i style="left:14px;top:16px;width:2px;background:var(--k)"></i><i style="left:16px;top:16px;width:2px;background:var(--n)"></i><i style="left:18px;top:16px;width:4px;background:var(--l)"></i><i style="left:22px;top:16px;width:4px;background:var(--p)"></i><i style="left:26px;top:16px;width:8px;background:var(--w)"></i><i style="left:34px;top:16px;width:4px;background:var(--k)"></i><i style="left:16px;top:18px;width:18px;background:var(--k)"></i><i style="left:18px;top:20px;width:2px;background:var(--bx)"></i><i style="left:24px;top:20px;width:2px;background:var(--bx)"></i><i style="left:18px;top:22px;width:4px;background:var(--bx)"></i><i style="left:24px;top:22px;width:4px;background:var(--bx)"></i></div><div class="fr f5"><i style="left:26px;top:-6px;width:10px;background:var(--k)"></i><i style="left:22px;top:-4px;width:4px;background:var(--k)"></i><i style="left:26px;top:-4px;width:2px;background:var(--m)"></i><i style="left:28px;top:-4px;width:6px;background:var(--n)"></i><i style="left:34px;top:-4px;width:2px;background:var(--m)"></i><i style="left:36px;top:-4px;width:4px;background:var(--k)"></i><i style="left:20px;top:-2px;width:2px;background:var(--k)"></i><i style="left:22px;top:-2px;width:2px;background:var(--d)"></i><i style="left:24px;top:-2px;width:16px;background:var(--m)"></i><i style="left:40px;top:-2px;width:2px;background:var(--k)"></i><i style="left:4px;top:0px;width:4px;background:var(--k)"></i><i style="left:18px;top:0px;width:2px;background:var(--k)"></i><i style="left:20px;top:0px;width:2px;background:var(--d)"></i><i style="left:22px;top:0px;width:4px;background:var(--m)"></i><i style="left:26px;top:0px;width:2px;background:var(--n)"></i><i style="left:28px;top:0px;width:6px;background:var(--l)"></i><i style="left:34px;top:0px;width:2px;background:var(--w)"></i><i style="left:36px;top:0px;width:2px;background:var(--k)"></i><i style="left:38px;top:0px;width:2px;background:var(--l)"></i><i style="left:40px;top:0px;width:2px;background:var(--p)"></i><i style="left:42px;top:0px;width:2px;background:var(--k)"></i><i style="left:4px;top:2px;width:2px;background:var(--k)"></i><i style="left:6px;top:2px;width:2px;background:var(--m)"></i><i style="left:8px;top:2px;width:4px;background:var(--k)"></i><i style="left:18px;top:2px;width:2px;background:var(--k)"></i><i style="left:20px;top:2px;width:2px;background:var(--d)"></i><i style="left:22px;top:2px;width:2px;background:var(--m)"></i><i style="left:24px;top:2px;width:2px;background:var(--n)"></i><i style="left:26px;top:2px;width:8px;background:var(--l)"></i><i style="left:34px;top:2px;width:4px;background:var(--k)"></i><i style="left:38px;top:2px;width:2px;background:var(--l)"></i><i style="left:40px;top:2px;width:2px;background:var(--p)"></i><i style="left:42px;top:2px;width:2px;background:var(--k)"></i><i style="left:44px;top:2px;width:2px;background:var(--by)"></i><i style="left:46px;top:2px;width:2px;background:var(--bx)"></i><i style="left:6px;top:4px;width:2px;background:var(--k)"></i><i style="left:8px;top:4px;width:4px;background:var(--m)"></i><i style="left:12px;top:4px;width:4px;background:var(--k)"></i><i style="left:18px;top:4px;width:2px;background:var(--k)"></i><i style="left:20px;top:4px;width:2px;background:var(--d)"></i><i style="left:22px;top:4px;width:2px;background:var(--m)"></i><i style="left:24px;top:4px;width:2px;background:var(--n)"></i><i style="left:26px;top:4px;width:8px;background:var(--l)"></i><i style="left:34px;top:4px;width:4px;background:var(--k)"></i><i style="left:38px;top:4px;width:2px;background:var(--l)"></i><i style="left:40px;top:4px;width:2px;background:var(--p)"></i><i style="left:42px;top:4px;width:2px;background:var(--k)"></i><i style="left:44px;top:4px;width:2px;background:var(--bx)"></i><i style="left:6px;top:6px;width:2px;background:var(--k)"></i><i style="left:8px;top:6px;width:2px;background:var(--l)"></i><i style="left:10px;top:6px;width:2px;background:var(--n)"></i><i style="left:12px;top:6px;width:4px;background:var(--m)"></i><i style="left:16px;top:6px;width:2px;background:var(--k)"></i><i style="left:18px;top:6px;width:2px;background:var(--d)"></i><i style="left:20px;top:6px;width:4px;background:var(--m)"></i><i style="left:24px;top:6px;width:2px;background:var(--n)"></i><i style="left:26px;top:6px;width:6px;background:var(--l)"></i><i style="left:32px;top:6px;width:2px;background:var(--p)"></i><i style="left:34px;top:6px;width:6px;background:var(--w)"></i><i style="left:40px;top:6px;width:2px;background:var(--k)"></i><i style="left:8px;top:8px;width:2px;background:var(--k)"></i><i style="left:10px;top:8px;width:2px;background:var(--l)"></i><i style="left:12px;top:8px;width:2px;background:var(--n)"></i><i style="left:14px;top:8px;width:8px;background:var(--m)"></i><i style="left:22px;top:8px;width:2px;background:var(--n)"></i><i style="left:24px;top:8px;width:8px;background:var(--l)"></i><i style="left:32px;top:8px;width:2px;background:var(--p)"></i><i style="left:34px;top:8px;width:6px;background:var(--w)"></i><i style="left:40px;top:8px;width:2px;background:var(--k)"></i><i style="left:10px;top:10px;width:4px;background:var(--k)"></i><i style="left:14px;top:10px;width:14px;background:var(--m)"></i><i style="left:28px;top:10px;width:2px;background:var(--n)"></i><i style="left:30px;top:10px;width:2px;background:var(--l)"></i><i style="left:32px;top:10px;width:2px;background:var(--p)"></i><i style="left:34px;top:10px;width:8px;background:var(--w)"></i><i style="left:42px;top:10px;width:2px;background:var(--k)"></i><i style="left:8px;top:12px;width:2px;background:var(--k)"></i><i style="left:10px;top:12px;width:2px;background:var(--d)"></i><i style="left:12px;top:12px;width:16px;background:var(--m)"></i><i style="left:28px;top:12px;width:2px;background:var(--n)"></i><i style="left:30px;top:12px;width:4px;background:var(--l)"></i><i style="left:34px;top:12px;width:2px;background:var(--p)"></i><i style="left:36px;top:12px;width:6px;background:var(--w)"></i><i style="left:42px;top:12px;width:2px;background:var(--k)"></i><i style="left:6px;top:14px;width:2px;background:var(--k)"></i><i style="left:8px;top:14px;width:2px;background:var(--d)"></i><i style="left:10px;top:14px;width:16px;background:var(--m)"></i><i style="left:26px;top:14px;width:2px;background:var(--n)"></i><i style="left:28px;top:14px;width:6px;background:var(--l)"></i><i style="left:34px;top:14px;width:2px;background:var(--p)"></i><i style="left:36px;top:14px;width:6px;background:var(--w)"></i><i style="left:42px;top:14px;width:2px;background:var(--k)"></i><i style="left:0px;top:16px;width:6px;background:var(--k)"></i><i style="left:6px;top:16px;width:4px;background:var(--d)"></i><i style="left:10px;top:16px;width:14px;background:var(--m)"></i><i style="left:24px;top:16px;width:2px;background:var(--n)"></i><i style="left:26px;top:16px;width:6px;background:var(--l)"></i><i style="left:32px;top:16px;width:2px;background:var(--p)"></i><i style="left:34px;top:16px;width:6px;background:var(--w)"></i><i style="left:40px;top:16px;width:2px;background:var(--k)"></i><i style="left:2px;top:18px;width:2px;background:var(--k)"></i><i style="left:4px;top:18px;width:8px;background:var(--d)"></i><i style="left:12px;top:18px;width:2px;background:var(--k)"></i><i style="left:14px;top:18px;width:6px;background:var(--m)"></i><i style="left:20px;top:18px;width:2px;background:var(--n)"></i><i style="left:22px;top:18px;width:6px;background:var(--l)"></i><i style="left:28px;top:18px;width:2px;background:var(--p)"></i><i style="left:30px;top:18px;width:8px;background:var(--w)"></i><i style="left:38px;top:18px;width:2px;background:var(--k)"></i><i style="left:0px;top:20px;width:12px;background:var(--k)"></i><i style="left:14px;top:20px;width:2px;background:var(--k)"></i><i style="left:16px;top:20px;width:2px;background:var(--n)"></i><i style="left:18px;top:20px;width:4px;background:var(--l)"></i><i style="left:22px;top:20px;width:4px;background:var(--p)"></i><i style="left:26px;top:20px;width:8px;background:var(--w)"></i><i style="left:34px;top:20px;width:4px;background:var(--k)"></i><i style="left:16px;top:22px;width:18px;background:var(--k)"></i><i style="left:18px;top:24px;width:2px;background:var(--bx)"></i><i style="left:24px;top:24px;width:2px;background:var(--bx)"></i><i style="left:18px;top:26px;width:2px;background:var(--bx)"></i><i style="left:24px;top:26px;width:2px;background:var(--bx)"></i><i style="left:18px;top:28px;width:4px;background:var(--bx)"></i><i style="left:24px;top:28px;width:4px;background:var(--bx)"></i></div><div class="fr f6"><i style="left:26px;top:2px;width:10px;background:var(--k)"></i><i style="left:22px;top:4px;width:4px;background:var(--k)"></i><i style="left:26px;top:4px;width:2px;background:var(--m)"></i><i style="left:28px;top:4px;width:6px;background:var(--n)"></i><i style="left:34px;top:4px;width:2px;background:var(--m)"></i><i style="left:36px;top:4px;width:4px;background:var(--k)"></i><i style="left:20px;top:6px;width:2px;background:var(--k)"></i><i style="left:22px;top:6px;width:2px;background:var(--d)"></i><i style="left:24px;top:6px;width:16px;background:var(--m)"></i><i style="left:40px;top:6px;width:2px;background:var(--k)"></i><i style="left:18px;top:8px;width:2px;background:var(--k)"></i><i style="left:20px;top:8px;width:2px;background:var(--d)"></i><i style="left:22px;top:8px;width:4px;background:var(--m)"></i><i style="left:26px;top:8px;width:2px;background:var(--n)"></i><i style="left:28px;top:8px;width:12px;background:var(--l)"></i><i style="left:40px;top:8px;width:2px;background:var(--p)"></i><i style="left:42px;top:8px;width:2px;background:var(--k)"></i><i style="left:18px;top:10px;width:2px;background:var(--k)"></i><i style="left:20px;top:10px;width:2px;background:var(--d)"></i><i style="left:22px;top:10px;width:2px;background:var(--m)"></i><i style="left:24px;top:10px;width:2px;background:var(--n)"></i><i style="left:26px;top:10px;width:8px;background:var(--l)"></i><i style="left:34px;top:10px;width:4px;background:var(--k)"></i><i style="left:38px;top:10px;width:2px;background:var(--l)"></i><i style="left:40px;top:10px;width:2px;background:var(--p)"></i><i style="left:42px;top:10px;width:2px;background:var(--k)"></i><i style="left:44px;top:10px;width:2px;background:var(--by)"></i><i style="left:46px;top:10px;width:2px;background:var(--bx)"></i><i style="left:18px;top:12px;width:2px;background:var(--k)"></i><i style="left:20px;top:12px;width:2px;background:var(--d)"></i><i style="left:22px;top:12px;width:2px;background:var(--m)"></i><i style="left:24px;top:12px;width:2px;background:var(--n)"></i><i style="left:26px;top:12px;width:14px;background:var(--l)"></i><i style="left:40px;top:12px;width:2px;background:var(--p)"></i><i style="left:42px;top:12px;width:2px;background:var(--k)"></i><i style="left:44px;top:12px;width:2px;background:var(--bx)"></i><i style="left:16px;top:14px;width:2px;background:var(--k)"></i><i style="left:18px;top:14px;width:2px;background:var(--d)"></i><i style="left:20px;top:14px;width:4px;background:var(--m)"></i><i style="left:24px;top:14px;width:2px;background:var(--n)"></i><i style="left:26px;top:14px;width:6px;background:var(--l)"></i><i style="left:32px;top:14px;width:2px;background:var(--p)"></i><i style="left:34px;top:14px;width:6px;background:var(--w)"></i><i style="left:40px;top:14px;width:2px;background:var(--k)"></i><i style="left:12px;top:16px;width:4px;background:var(--k)"></i><i style="left:16px;top:16px;width:2px;background:var(--d)"></i><i style="left:18px;top:16px;width:4px;background:var(--m)"></i><i style="left:22px;top:16px;width:2px;background:var(--n)"></i><i style="left:24px;top:16px;width:8px;background:var(--l)"></i><i style="left:32px;top:16px;width:2px;background:var(--p)"></i><i style="left:34px;top:16px;width:6px;background:var(--w)"></i><i style="left:40px;top:16px;width:2px;background:var(--k)"></i><i style="left:10px;top:18px;width:2px;background:var(--k)"></i><i style="left:12px;top:18px;width:2px;background:var(--d)"></i><i style="left:14px;top:18px;width:14px;background:var(--m)"></i><i style="left:28px;top:18px;width:2px;background:var(--n)"></i><i style="left:30px;top:18px;width:2px;background:var(--l)"></i><i style="left:32px;top:18px;width:2px;background:var(--p)"></i><i style="left:34px;top:18px;width:8px;background:var(--w)"></i><i style="left:42px;top:18px;width:2px;background:var(--k)"></i><i style="left:8px;top:20px;width:2px;background:var(--k)"></i><i style="left:10px;top:20px;width:2px;background:var(--d)"></i><i style="left:12px;top:20px;width:6px;background:var(--m)"></i><i style="left:18px;top:20px;width:2px;background:var(--n)"></i><i style="left:20px;top:20px;width:6px;background:var(--l)"></i><i style="left:26px;top:20px;width:2px;background:var(--n)"></i><i style="left:28px;top:20px;width:2px;background:var(--m)"></i><i style="left:30px;top:20px;width:2px;background:var(--k)"></i><i style="left:32px;top:20px;width:2px;background:var(--l)"></i><i style="left:34px;top:20px;width:2px;background:var(--p)"></i><i style="left:36px;top:20px;width:6px;background:var(--w)"></i><i style="left:42px;top:20px;width:2px;background:var(--k)"></i><i style="left:6px;top:22px;width:2px;background:var(--k)"></i><i style="left:8px;top:22px;width:2px;background:var(--d)"></i><i style="left:10px;top:22px;width:4px;background:var(--m)"></i><i style="left:14px;top:22px;width:2px;background:var(--n)"></i><i style="left:16px;top:22px;width:6px;background:var(--l)"></i><i style="left:22px;top:22px;width:2px;background:var(--n)"></i><i style="left:24px;top:22px;width:4px;background:var(--d)"></i><i style="left:28px;top:22px;width:2px;background:var(--k)"></i><i style="left:30px;top:22px;width:4px;background:var(--l)"></i><i style="left:34px;top:22px;width:2px;background:var(--p)"></i><i style="left:36px;top:22px;width:6px;background:var(--w)"></i><i style="left:42px;top:22px;width:2px;background:var(--k)"></i><i style="left:0px;top:24px;width:6px;background:var(--k)"></i><i style="left:6px;top:24px;width:18px;background:var(--d)"></i><i style="left:24px;top:24px;width:4px;background:var(--k)"></i><i style="left:28px;top:24px;width:4px;background:var(--l)"></i><i style="left:32px;top:24px;width:2px;background:var(--p)"></i><i style="left:34px;top:24px;width:6px;background:var(--w)"></i><i style="left:40px;top:24px;width:2px;background:var(--k)"></i><i style="left:2px;top:26px;width:2px;background:var(--k)"></i><i style="left:4px;top:26px;width:8px;background:var(--d)"></i><i style="left:12px;top:26px;width:12px;background:var(--k)"></i><i style="left:24px;top:26px;width:4px;background:var(--l)"></i><i style="left:28px;top:26px;width:2px;background:var(--p)"></i><i style="left:30px;top:26px;width:8px;background:var(--w)"></i><i style="left:38px;top:26px;width:2px;background:var(--k)"></i><i style="left:0px;top:28px;width:12px;background:var(--k)"></i><i style="left:14px;top:28px;width:2px;background:var(--k)"></i><i style="left:16px;top:28px;width:2px;background:var(--n)"></i><i style="left:18px;top:28px;width:4px;background:var(--l)"></i><i style="left:22px;top:28px;width:4px;background:var(--p)"></i><i style="left:26px;top:28px;width:8px;background:var(--w)"></i><i style="left:34px;top:28px;width:4px;background:var(--k)"></i><i style="left:16px;top:30px;width:18px;background:var(--k)"></i><i style="left:18px;top:32px;width:2px;background:var(--bx)"></i><i style="left:24px;top:32px;width:2px;background:var(--bx)"></i><i style="left:18px;top:34px;width:4px;background:var(--bx)"></i><i style="left:24px;top:34px;width:4px;background:var(--bx)"></i></div><div class="fr f7"><i style="left:26px;top:-2px;width:10px;background:var(--k)"></i><i style="left:22px;top:0px;width:4px;background:var(--k)"></i><i style="left:26px;top:0px;width:2px;background:var(--m)"></i><i style="left:28px;top:0px;width:6px;background:var(--n)"></i><i style="left:34px;top:0px;width:2px;background:var(--m)"></i><i style="left:36px;top:0px;width:4px;background:var(--k)"></i><i style="left:20px;top:2px;width:2px;background:var(--k)"></i><i style="left:22px;top:2px;width:2px;background:var(--d)"></i><i style="left:24px;top:2px;width:16px;background:var(--m)"></i><i style="left:40px;top:2px;width:2px;background:var(--k)"></i><i style="left:18px;top:4px;width:2px;background:var(--k)"></i><i style="left:20px;top:4px;width:2px;background:var(--d)"></i><i style="left:22px;top:4px;width:4px;background:var(--m)"></i><i style="left:26px;top:4px;width:2px;background:var(--n)"></i><i style="left:28px;top:4px;width:6px;background:var(--l)"></i><i style="left:34px;top:4px;width:2px;background:var(--w)"></i><i style="left:36px;top:4px;width:2px;background:var(--k)"></i><i style="left:38px;top:4px;width:2px;background:var(--l)"></i><i style="left:40px;top:4px;width:2px;background:var(--p)"></i><i style="left:42px;top:4px;width:2px;background:var(--k)"></i><i style="left:18px;top:6px;width:2px;background:var(--k)"></i><i style="left:20px;top:6px;width:2px;background:var(--d)"></i><i style="left:22px;top:6px;width:2px;background:var(--m)"></i><i style="left:24px;top:6px;width:2px;background:var(--n)"></i><i style="left:26px;top:6px;width:8px;background:var(--l)"></i><i style="left:34px;top:6px;width:4px;background:var(--k)"></i><i style="left:38px;top:6px;width:2px;background:var(--l)"></i><i style="left:40px;top:6px;width:2px;background:var(--p)"></i><i style="left:42px;top:6px;width:2px;background:var(--k)"></i><i style="left:44px;top:6px;width:2px;background:var(--by)"></i><i style="left:46px;top:6px;width:2px;background:var(--bx)"></i><i style="left:18px;top:8px;width:2px;background:var(--k)"></i><i style="left:20px;top:8px;width:2px;background:var(--d)"></i><i style="left:22px;top:8px;width:2px;background:var(--m)"></i><i style="left:24px;top:8px;width:2px;background:var(--n)"></i><i style="left:26px;top:8px;width:8px;background:var(--l)"></i><i style="left:34px;top:8px;width:4px;background:var(--k)"></i><i style="left:38px;top:8px;width:2px;background:var(--l)"></i><i style="left:40px;top:8px;width:2px;background:var(--p)"></i><i style="left:42px;top:8px;width:2px;background:var(--k)"></i><i style="left:44px;top:8px;width:2px;background:var(--bx)"></i><i style="left:16px;top:10px;width:2px;background:var(--k)"></i><i style="left:18px;top:10px;width:2px;background:var(--d)"></i><i style="left:20px;top:10px;width:4px;background:var(--m)"></i><i style="left:24px;top:10px;width:2px;background:var(--n)"></i><i style="left:26px;top:10px;width:6px;background:var(--l)"></i><i style="left:32px;top:10px;width:2px;background:var(--p)"></i><i style="left:34px;top:10px;width:6px;background:var(--w)"></i><i style="left:40px;top:10px;width:2px;background:var(--k)"></i><i style="left:12px;top:12px;width:4px;background:var(--k)"></i><i style="left:16px;top:12px;width:2px;background:var(--d)"></i><i style="left:18px;top:12px;width:4px;background:var(--m)"></i><i style="left:22px;top:12px;width:2px;background:var(--n)"></i><i style="left:24px;top:12px;width:8px;background:var(--l)"></i><i style="left:32px;top:12px;width:2px;background:var(--p)"></i><i style="left:34px;top:12px;width:6px;background:var(--w)"></i><i style="left:40px;top:12px;width:2px;background:var(--k)"></i><i style="left:10px;top:14px;width:2px;background:var(--k)"></i><i style="left:12px;top:14px;width:2px;background:var(--d)"></i><i style="left:14px;top:14px;width:14px;background:var(--m)"></i><i style="left:28px;top:14px;width:2px;background:var(--n)"></i><i style="left:30px;top:14px;width:2px;background:var(--l)"></i><i style="left:32px;top:14px;width:2px;background:var(--p)"></i><i style="left:34px;top:14px;width:8px;background:var(--w)"></i><i style="left:42px;top:14px;width:2px;background:var(--k)"></i><i style="left:8px;top:16px;width:2px;background:var(--k)"></i><i style="left:10px;top:16px;width:2px;background:var(--d)"></i><i style="left:12px;top:16px;width:6px;background:var(--m)"></i><i style="left:18px;top:16px;width:2px;background:var(--n)"></i><i style="left:20px;top:16px;width:6px;background:var(--l)"></i><i style="left:26px;top:16px;width:2px;background:var(--n)"></i><i style="left:28px;top:16px;width:2px;background:var(--m)"></i><i style="left:30px;top:16px;width:2px;background:var(--k)"></i><i style="left:32px;top:16px;width:2px;background:var(--l)"></i><i style="left:34px;top:16px;width:2px;background:var(--p)"></i><i style="left:36px;top:16px;width:6px;background:var(--w)"></i><i style="left:42px;top:16px;width:2px;background:var(--k)"></i><i style="left:6px;top:18px;width:2px;background:var(--k)"></i><i style="left:8px;top:18px;width:2px;background:var(--d)"></i><i style="left:10px;top:18px;width:4px;background:var(--m)"></i><i style="left:14px;top:18px;width:2px;background:var(--n)"></i><i style="left:16px;top:18px;width:6px;background:var(--l)"></i><i style="left:22px;top:18px;width:2px;background:var(--n)"></i><i style="left:24px;top:18px;width:4px;background:var(--d)"></i><i style="left:28px;top:18px;width:2px;background:var(--k)"></i><i style="left:30px;top:18px;width:4px;background:var(--l)"></i><i style="left:34px;top:18px;width:2px;background:var(--p)"></i><i style="left:36px;top:18px;width:6px;background:var(--w)"></i><i style="left:42px;top:18px;width:2px;background:var(--k)"></i><i style="left:0px;top:20px;width:6px;background:var(--k)"></i><i style="left:6px;top:20px;width:18px;background:var(--d)"></i><i style="left:24px;top:20px;width:4px;background:var(--k)"></i><i style="left:28px;top:20px;width:4px;background:var(--l)"></i><i style="left:32px;top:20px;width:2px;background:var(--p)"></i><i style="left:34px;top:20px;width:6px;background:var(--w)"></i><i style="left:40px;top:20px;width:2px;background:var(--k)"></i><i style="left:2px;top:22px;width:2px;background:var(--k)"></i><i style="left:4px;top:22px;width:8px;background:var(--d)"></i><i style="left:12px;top:22px;width:12px;background:var(--k)"></i><i style="left:24px;top:22px;width:4px;background:var(--l)"></i><i style="left:28px;top:22px;width:2px;background:var(--p)"></i><i style="left:30px;top:22px;width:8px;background:var(--w)"></i><i style="left:38px;top:22px;width:2px;background:var(--k)"></i><i style="left:0px;top:24px;width:12px;background:var(--k)"></i><i style="left:14px;top:24px;width:2px;background:var(--k)"></i><i style="left:16px;top:24px;width:2px;background:var(--n)"></i><i style="left:18px;top:24px;width:4px;background:var(--l)"></i><i style="left:22px;top:24px;width:4px;background:var(--p)"></i><i style="left:26px;top:24px;width:8px;background:var(--w)"></i><i style="left:34px;top:24px;width:4px;background:var(--k)"></i><i style="left:16px;top:26px;width:18px;background:var(--k)"></i><i style="left:18px;top:28px;width:2px;background:var(--bx)"></i><i style="left:24px;top:28px;width:2px;background:var(--bx)"></i><i style="left:18px;top:30px;width:2px;background:var(--bx)"></i><i style="left:24px;top:30px;width:2px;background:var(--bx)"></i><i style="left:18px;top:32px;width:2px;background:var(--bx)"></i><i style="left:24px;top:32px;width:2px;background:var(--bx)"></i><i style="left:18px;top:34px;width:4px;background:var(--bx)"></i><i style="left:24px;top:34px;width:4px;background:var(--bx)"></i></div></div>
+</div>
+<div style="align-self: stretch; display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end"><button type="button" id="theme" class="theme quiet" aria-pressed="false">dark mode: off</button><div id="version" class="theme" style="cursor: default; padding: 0; line-height: 1"></div></div>
+</header>
+
+<section style="display: flex; flex-direction: column; gap: 10px">
+<div style="display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px">
+<div style="flex: 1 1 380px; min-width: 0; align-self: flex-start; display: flex; flex-direction: column; gap: 6px">
+<div class="title" style="display: flex; justify-content: space-between; align-items: baseline; gap: 12px"><span>input</span><span style="display: flex; gap: 12px"><label for="file" class="quiet tlink">open</label><button type="button" id="clear" class="quiet tlink">clear</button></span></div>
+<div class="inbox">
+<textarea id="seq" rows="8" spellcheck="false" aria-label="Sequence or FASTA" placeholder="paste a protein sequence or FASTA" style="display: block; width: 100%; height: 100%; box-sizing: border-box; border: 0; border-radius: 0; background: transparent; color: var(--ink); padding: 10px 12px; resize: none; overflow-wrap: anywhere; font-family: inherit; font-size: 12.5px; line-height: 1.55"></textarea>
+</div>
+<div class="ctl"><div class="controls">
+<button type="button" id="predict" class="btn solid">RUN</button>
+<div id="status" role="status" class="slot2">or drop, paste or open a .fasta file</div>
+<input id="file" type="file" style="position: absolute; width: 1px; height: 1px; opacity: 0">
+<div id="note" class="slot1" aria-live="polite"></div>
+</div></div>
+</div>
+<div class="setcol" style="flex: 0 0 280px; display: flex; flex-direction: column; gap: 6px">
+<div class="title">settings</div>
+<div class="settings">
+<div id="l-model">model</div><div role="radiogroup" aria-labelledby="l-model" class="seg"><label class="pick"><input type="radio" name="model" value="650M" checked><span>650M</span></label><label class="pick"><input type="radio" name="model" value="3B"><span>3B</span></label></div>
+<div id="l-device">device</div><div role="radiogroup" aria-labelledby="l-device" class="seg"><label class="pick"><input type="radio" name="device" value="auto" checked><span>auto</span></label><label class="pick"><input type="radio" name="device" value="cpu"><span>cpu</span></label><label class="pick"><input type="radio" name="device" value="gpu"><span>gpu</span></label></div>
+<div id="l-spec">specific only</div><div role="radiogroup" aria-labelledby="l-spec" class="seg"><label class="pick"><input type="radio" name="spec" value="on" checked><span>on</span></label><label class="pick"><input type="radio" name="spec" value="off"><span>off</span></label></div>
+<label for="min">min score</label><input id="min" class="num" type="text" inputmode="decimal" value="0.01">
+<label for="top">top terms</label><input id="top" class="num" type="text" inputmode="decimal" value="20">
+<button type="button" id="advanced" class="toggle quiet full" aria-expanded="false" aria-controls="adv">advanced</button>
+<div id="adv" class="adv" style="display: none">
+<div id="l-tool" class="full">run</div><div role="radiogroup" aria-labelledby="l-tool" class="seg full"><label class="pick"><input type="radio" name="tool" value="predict" checked><span>predict</span></label><label class="pick"><input type="radio" name="tool" value="info"><span>info</span></label><label class="pick"><input type="radio" name="tool" value="test"><span>test</span></label><label class="pick"><input type="radio" name="tool" value="bench"><span>bench</span></label></div>
+<div id="l-cards" class="full" style="display: none">cards</div><div id="cards" role="group" aria-labelledby="l-cards" class="seg wrap full" style="display: none"><label class="pick"><input type="radio" name="cards" value="auto" checked><span>auto</span></label><label class="pick"><input type="radio" name="cards" value="all"><span>all</span></label></div>
+<label for="threads" id="l-threads">CPU threads</label><div class="threads" id="threads-row"><span class="spin"><input id="threads" class="num" type="number" min="1" step="1" value=""><button class="up" id="thr-up" type="button" tabindex="-1" aria-label="more threads">&#9650;</button><button class="down" id="thr-down" type="button" tabindex="-1" aria-label="fewer threads">&#9660;</button></span><span id="cpus"></span></div>
+</div>
+</div>
+</div>
+</div>
+</section>
+
+<section id="results" style="display: none; flex-direction: column; gap: 10px">
+<div id="rhead" style="display: none; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 8px 16px">
+<div id="rtitle" class="title">results</div>
+<div id="ractions" style="display: flex; align-items: center; gap: 8px 16px">
+<div id="time" style="font-size: 12px; color: var(--grey)"></div>
+<span style="position: relative; display: inline-flex"><button type="button" id="copy" class="btn">COPY</button><span id="copied" class="note" aria-live="polite">copied</span></span>
+<button type="button" id="save" class="btn">SAVE</button>
+</div>
+</div>
+<div id="said" style="display: none; margin: 0 6px; font-size: 12px; overflow-wrap: anywhere"></div>
+<div id="progress" aria-hidden="true" style="display: none; align-items: center; gap: 12px; margin: 0 6px"><div class="bar dither" style="flex: 1 1 auto"><div id="fill" style="width: 0"></div></div><div id="eta" style="flex: 0 0 12ch; text-align: right; font-size: 12px; line-height: 1; color: var(--grey)"></div><div id="pct" style="flex: 0 0 4ch; text-align: right; font-size: 12px; line-height: 1; color: var(--grey)">0%</div></div>
+<div id="live" style="display: none; white-space: nowrap; margin: -4px 6px 0; font-size: 12px; color: var(--grey)"></div>
+<div id="list" style="display: flex; flex-direction: column; gap: 22px"></div>
+</section>
+
+</div>
+</div>
+<script>
+// Plain ES5 on purpose (it is checked with an ES5 parser at build time, tools/gui_check.sh).
+(function () {
+'use strict';
+/* pure:begin: functions without the page, run by tools/gui_check.sh */
+var MAX_BYTES = 200 * 1024 * 1024;
+
+// Rust's char::is_whitespace (Unicode White_Space), as seq::clean and seq::read_fasta use it
+function isSpace(c) {
+  return c === 32 || (c >= 9 && c <= 13) || c === 0x85 || c === 0xA0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+    c === 0x2028 || c === 0x2029 || c === 0x202F || c === 0x205F || c === 0x3000;
+}
+
+function trim(s) {
+  var a = 0, b = s.length;
+  while (a < b && isSpace(s.charCodeAt(a))) a++;
+  while (b > a && isSpace(s.charCodeAt(b - 1))) b--;
+  return s.substring(a, b);
+}
+
+// seq::clean(s) as finch reads a sequence (upper case; whitespace, digits and gaps '-', '.' removed; one trailing
+// '*' removed), counted in characters: {n: residues, aa: any amino-acid letter, nucleotide: DNA or RNA (seq::nucleotide)}
+function cleanInfo(s) {
+  var t = s.toUpperCase(), n = 0, aa = 0, nuc = 0, last = -1, i, c, base = { A: 0, C: 0, G: 0, T: 0 }, ch, three = 0;
+  for (i = 0; i < t.length; i++) {
+    c = t.charCodeAt(i);
+    if (c >= 0xDC00 && c <= 0xDFFF) continue; // second half of a character outside the BMP
+    if (isSpace(c) || (c >= 48 && c <= 57) || c === 45 || c === 46) continue;
+    n++;
+    last = c;
+    if ('ACDEFGHIKLMNPQRSTVWY'.indexOf(t.charAt(i)) >= 0) aa++;
+    ch = t.charAt(i);
+    if ('ACGTUN'.indexOf(ch) >= 0) nuc++;
+    if (ch === 'U') ch = 'T';
+    if (base[ch] !== undefined) base[ch]++;
+  }
+  if (last === 42) n--;
+  for (ch in base) if (base[ch] * 20 >= n) three++;
+  return { n: n, aa: aa > 0, nucleotide: n >= 20 && nuc * 10 >= n * 9 && three >= 3 };
+}
+
+// the sequences of a UniProt/EMBL text entry (after SQ) or a GenBank/GenPept entry (after ORIGIN), as
+// seq::flat_file; null if the text is neither
+function flatFile(lines) {
+  var i, first = null, genbank, out = [], cur = null, line, any = false;
+  for (i = 0; i < lines.length && first === null; i++) if (trim(lines[i]) !== '') first = lines[i];
+  if (first === null) return null;
+  genbank = first.indexOf('LOCUS ') === 0;
+  if (!genbank && first.indexOf('ID   ') !== 0) return null;
+  for (i = 0; i < lines.length; i++) {
+    line = lines[i];
+    if (line.indexOf('//') === 0) {
+      if (cur !== null || any) out.push(cur === null ? '' : cur.join(''));
+      cur = null;
+      any = false;
+    } else if (cur !== null) {
+      cur.push(line);
+    } else if (line.indexOf(genbank ? 'ORIGIN' : 'SQ   ') === 0) {
+      cur = [];
+    } else if (line.indexOf('LOCUS ') === 0 || line.indexOf('ID   ') === 0 || line.indexOf('AC   ') === 0) {
+      any = true;
+    }
+  }
+  if (cur !== null || any) out.push(cur === null ? '' : cur.join(''));
+  return out.length ? out : null;
+}
+
+// What finch will read from a text (seq::read_records, then seq::proteins: lines end at LF, CRLF or a lone CR; empty
+// sequences and DNA/RNA are skipped): {sequences, residues} or {error}
+function countFasta(text) {
+  var lines = text.split(/\r\n|\r|\n/), i, c, header = false, list = [], cur = null, seqs = 0, residues = 0, nuc = 0, info;
+  if (text.charCodeAt(0) === 0x1f && text.charCodeAt(1) === 0x8b) return { error: 'a gzip-compressed file: unzip it first' };
+  if (text.indexOf('\u0000') >= 0) return { error: 'not a text file; give a plain FASTA file' };
+  for (i = 0; i < lines.length; i++) {
+    if (trim(lines[i]).charAt(0) === '>') { header = true; break; }
+  }
+  if (!header) {
+    list = flatFile(lines);
+    if (!list) {
+      for (i = 0; i < text.length; i++) {
+        c = text.charCodeAt(i);
+        if (c < 128 && !isSpace(c) && !(c >= 48 && c <= 57) && !((c | 32) >= 97 && (c | 32) <= 122) && c !== 42 && c !== 45 && c !== 46) {
+          return { error: "not a FASTA file and not a sequence" };
+        }
+      }
+      list = [text];
+    }
+  } else {
+    for (i = 0; i <= lines.length; i++) {
+      var line = i < lines.length ? trim(lines[i]) : '>';
+      if (line === '') continue;
+      if (line.charAt(0) === '>') {
+        if (cur !== null) list.push(cur.join(''));
+        cur = [];
+      } else if (cur === null) {
+        return { error: "sequence data before the first '>' header" };
+      } else {
+        cur.push(line);
+      }
+    }
+  }
+  for (i = 0; i < list.length; i++) {
+    info = cleanInfo(list[i]);
+    if (!info.aa) continue;
+    if (info.nucleotide) { nuc++; continue; }
+    seqs++;
+    residues += info.n;
+  }
+  if (!seqs && nuc) return { error: 'DNA or RNA: finch takes protein sequences' };
+  return { sequences: seqs, residues: residues };
+}
+
+function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+
+function countText(c) {
+  return c.error ? c.error : plural(c.sequences, 'sequence') + ', ' + plural(c.residues, 'residue');
+}
+
+// the response arrives in pieces: complete lines, and the rest for the next piece
+function splitLines(rest, piece) {
+  var parts = (rest + piece).split('\n');
+  return { lines: parts.slice(0, parts.length - 1), rest: parts[parts.length - 1] };
+}
+
+// the table that `finch FASTA -o out.tsv` writes (out.csv with csv: comma-separated, a field with a comma, quote or
+// line break quoted as the command line quotes it); terms: [GO id, name, score (3 decimals), score, raw score]
+function buildTable(proteins, csv) {
+  var sep = csv ? ',' : '\t', i, j, p, t;
+  function f(x) { return csv && /[,"\n]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x; }
+  function row(fields) { var k, o = []; for (k = 0; k < fields.length; k++) o.push(f(fields[k])); return o.join(sep) + '\n'; }
+  var out = [row(['protein_id', 'go_id', 'go_name', 'score', 'raw_score'])];
+  for (i = 0; i < proteins.length; i++) {
+    p = proteins[i];
+    for (j = 0; j < p.terms.length; j++) {
+      t = p.terms[j];
+      out.push(row([p.id, t[0], t[1], t[3], t[4]]));
+    }
+  }
+  return out.join('');
+}
+
+function buildTsv(proteins) { return buildTable(proteins, false); }
+
+// what a SAVE of results from `name` (the file they came from; '' for typed input) is first called
+function suggestedName(name) {
+  var base = name ? name.replace(/\.(fasta|fa|faa|fas|txt|gz)$/i, '').replace(/\.(fasta|fa|faa)$/i, '') : '';
+  return (base || 'finch-results') + '.tsv';
+}
+
+// The line beside RUN has room for LINE characters, at every width (the page's layout guarantees it), so a message
+// is never cut: one longer than that shows its head there (finch's messages say the main thing first, then
+// " (why)" or "; what to do"), and the whole of it goes above the results.
+var LINE = 44;
+function lineOf(msg) {
+  if (msg.length <= LINE) return msg;
+  var i = msg.search(/ \(|; /);
+  return i > 0 && i <= LINE ? msg.slice(0, i) : 'finch says (below):';
+}
+
+// the box as a command: the whole of it (spaces aside, any case) info, test, bench or benchmark; else ''
+function commandOf(text) {
+  var c = trim(text).toLowerCase();
+  return c === 'benchmark' ? 'bench' : (c === 'info' || c === 'test' || c === 'bench') ? c : '';
+}
+
+// a tool's output as COPY gives it: its name, then a line per row (the first: model and device)
+function outputText(o) {
+  var width = 0, i, out = [o.title];
+  for (i = 0; i < o.rows.length; i++) width = Math.max(width, o.rows[i][0].length);
+  for (i = 0; i < o.rows.length; i++) out.push('  ' + o.rows[i][0] + new Array(width - o.rows[i][0].length + 3).join(' ') + o.rows[i][1]);
+  return out.join('\n') + '\n';
+}
+
+// the cards switch as finch's cards= takes it: the cards picked one by one ("0,2"), else auto or all
+function cardsValue(picked, choice) {
+  return picked.length ? picked.join(',') : choice;
+}
+
+// CPU threads as typed: a whole number from 1 to the processor's threads, else null
+function threadsValue(text, most) {
+  var t = trim(text);
+  if (!/^[0-9]+$/.test(t)) return null;
+  var n = parseInt(t, 10);
+  return n >= 1 && n <= most ? n : null;
+}
+
+function timeText(seconds, device) {
+  return seconds.toFixed(seconds < 10 ? 2 : 1) + ' s' + (device ? ' on ' + device : '');
+}
+
+// the time left, for the bar: seconds under 90, then minutes, then hours
+function etaText(seconds) {
+  if (!(seconds >= 0) || !isFinite(seconds)) return '';
+  if (seconds < 90) return Math.max(1, Math.ceil(seconds)) + ' s left';
+  if (seconds < 5400) return Math.round(seconds / 60) + ' min left';
+  return (seconds / 3600).toFixed(1) + ' h left';
+}
+
+function barWidth(score) {
+  return Math.max(0, Math.min(100, Math.round(parseFloat(score) * 100))) + '%';
+}
+
+function megabytes(n) { return (n / 1048576).toFixed(1) + ' MB'; }
+/* pure:end */
+
+var $ = function (id) { return document.getElementById(id); };
+var token = new URLSearchParams(location.search).get('t') || '';
+var box = $('seq'), statusEl = $('status');
+var dropped = null;      // {file, name}: a file dropped on the page, sent instead of the box's text
+var count = { sequences: 0, residues: 0 };
+var error = '';          // shown beside RUN until the input changes or the next run
+var busy = '';           // a model being loaded, a file being read
+var note = '';           // a word under RUN for two seconds (see say)
+var noteTimer = 0;
+var running = null;      // {kind, ctrl, visible, ...} while a request runs (see predict, tool)
+var ran = null;          // {body, name, model, dev, spec, min, top} of the predictions on the page
+var timeLine = '';       // the time and device of the results on the page (their head line)
+var speeds = {};         // residues per ms of the runs so far, per model|device (the progress bar's estimate)
+var results = [];        // proteins received: {id, header, length, terms}
+var output = null;       // or a tool's output: {title, subtitle, rows: [[label, value], ...]}
+var savedName = '';      // the file the results on the page came from ('' for typed input)
+var pending = [];        // proteins not yet drawn
+var frame = 0;
+var countTimer = 0;
+var cpus = 1;            // the processor's threads (/info)
+var mode = 'predict';    // what RUN runs: predict, info, test or bench. One mode, which the run row shows, a command
+                         // typed as the whole input sets, and the line beside RUN names (see setMode)
+
+function query(extra) {
+  return '?t=' + encodeURIComponent(token) + extra;
+}
+
+function radio(name) {
+  var r = document.querySelector('input[name="' + name + '"]:checked');
+  return r ? r.value : '';
+}
+
+// the device as finch is asked for it: device, cards and CPU threads (the advanced rows), as a query and as a key
+function deviceQuery() {
+  var picked = [], el = document.querySelectorAll('input[name="card"]:checked'), i, t = threadsValue($('threads').value, cpus);
+  for (i = 0; i < el.length; i++) picked.push(el[i].value);
+  return '&device=' + encodeURIComponent(radio('device')) + '&cards=' + encodeURIComponent(cardsValue(picked, radio('cards'))) +
+    (t ? '&threads=' + t : '');
+}
+
+var TOOL_NAMES = { info: 'info', test: 'test', bench: 'benchmark' };
+
+// the mode, and the run row showing it
+function setMode(m) {
+  mode = m;
+  var el = document.querySelectorAll('input[name="tool"]'), i;
+  for (i = 0; i < el.length; i++) el[i].checked = el[i].value === m;
+}
+
+// the input as it is now decides the mode: a command typed as the whole of it is that mode; sequences or a file are
+// predict; an empty box leaves the mode as it is (the run row's choice)
+function modeFromInput() {
+  var c = !dropped && commandOf(box.value);
+  if (c) setMode(c);
+  else if (dropped || trim(box.value) !== '') setMode('predict');
+}
+
+// the line beside RUN for a tool: what it runs on, from the moment it is chosen until another mode is
+function modeText(m) {
+  if (m === 'info') return 'info: this computer';
+  var d = radio('device');
+  return TOOL_NAMES[m] + ': ' + radio('model') + (d === 'auto' ? '' : ' on ' + d);
+}
+
+// The one place the page is drawn from the state: status, note, RUN or STOP, the bar, results and their head. Each
+// message has a slot of fixed size (tools/gui_dom_test.js, the layout check in the browser), so none moves a control.
+function put(el, value) { if (el.textContent !== value) el.textContent = value; }
+function setDisplay(el, value) { if (el.style.display !== value) el.style.display = value; }
+function refresh() {
+  var active = !!running && running.visible, text, pct = 0, bar = false, shown = results.length > 0 || !!output;
+  if (active && running.kind === 'tool') text = modeText(running.mode);
+  else if (active) text = running.total === null ? 'starting' : 'predicting ' + plural(running.total, 'sequence');
+  else if (busy) text = busy;
+  else if (error) text = error;
+  else if (mode !== 'predict') text = modeText(mode);
+  else if (!dropped && trim(box.value) === '') text = 'or drop, paste or open a .fasta file';
+  else if (!dropped && !count.error && count.sequences === 0) text = 'no protein sequences (no amino-acid letters)';
+  else text = countText(count);
+  var whole = text;
+  text = lineOf(text);
+  put(statusEl, text);
+  put($('said'), whole !== text ? whole : '');
+  setDisplay($('said'), whole !== text ? 'block' : 'none');
+  put($('note'), note);
+  put($('predict'), active ? 'STOP' : 'RUN');
+  if (active && running.kind === 'predict') {
+    bar = true;
+    pct = running.resTotal ? Math.floor(10000 * running.shown / running.resTotal) / 100 : 0;
+  } else if (active && running.fraction !== null) {
+    bar = true;
+    pct = Math.floor(10000 * running.fraction) / 100;
+  }
+  setDisplay($('progress'), bar ? 'flex' : 'none');
+  // the time left: from the pace since the bar first moved (not the loading before it), once it has moved 5% and for
+  // two seconds (the first proteins may be quicker than the rest); eased so it counts down rather than jitters
+  var eta = '';
+  if (bar) {
+    var f = pct / 100, now = Date.now();
+    if (f > 0 && !running.tFirst) { running.tFirst = now; running.fFirst = f; }
+    if (running.tFirst && f - running.fFirst >= 0.05 && now - running.tFirst >= 2000 && f < 1) {
+      var left = (now - running.tFirst) / 1000 * (1 - f) / (f - running.fFirst);
+      if (running.left === undefined) running.left = left;
+      else {
+        var a = Math.min(1, (now - running.leftAt) / 1500);
+        running.left = Math.max(0, running.left - (now - running.leftAt) / 1000) * (1 - a) + left * a;
+      }
+      running.leftAt = now;
+      eta = etaText(running.left);
+    }
+  }
+  put($('eta'), eta);
+  $('fill').style.width = pct.toFixed(2) + '%';
+  put($('pct'), Math.floor(pct) + '%');
+  put($('live'), active && running.kind === 'tool' ? running.line : '');
+  setDisplay($('live'), active && running.kind === 'tool' && running.line ? 'block' : 'none');
+  // the head (title, time, COPY, SAVE) comes with the results, not with the bar; a tool's name is the title
+  setDisplay($('results'), shown || bar || whole !== text ? 'flex' : 'none');
+  // CPU threads only when the processor runs the model: device cpu, or auto without a usable GPU
+  var onCpu = radio('device') === 'cpu' || (radio('device') === 'auto' && !gpuHere);
+  setDisplay($('l-threads'), onCpu ? '' : 'none');
+  setDisplay($('threads-row'), onCpu ? 'flex' : 'none');
+  setDisplay($('rhead'), shown && !active ? 'flex' : 'none');
+  put($('rtitle'), output ? output.title : 'results');
+  setDisplay($('save'), results.length ? '' : 'none');
+  put($('time'), timeLine);
+}
+
+// a short word under RUN, for two seconds; another press while one shows keeps it (a double-click after a
+// rewrite says "updated", not "same input")
+function say(text) {
+  note = text;
+  clearTimeout(noteTimer);
+  noteTimer = setTimeout(function () { note = ''; refresh(); }, 2000);
+  refresh();
+}
+
+// The input changed (typed, dropped, pasted, opened, cleared): its error and note go. The results on the page, and a
+// run still going, stay: only RUN replaces them (and ran keeps their input, so text edited back is the same input
+// again). The callers draw.
+function inputChanged() {
+  error = '';
+  note = '';
+}
+
+function recount() {
+  if (dropped) return; // counted when it was read
+  count = countFasta(box.value);
+  refresh();
+}
+
+function decodeBytes(buf) {
+  var b = new Uint8Array(buf);
+  if (b.length >= 2 && b[0] === 0xFF && b[1] === 0xFE) return new TextDecoder('utf-16le').decode(b.subarray(2));
+  if (b.length >= 2 && b[0] === 0xFE && b[1] === 0xFF) return new TextDecoder('utf-16be').decode(b.subarray(2));
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(b);
+  } catch (e) {
+    return new TextDecoder('latin1').decode(b);
+  }
+}
+
+function takeFile(f) {
+  inputChanged();
+  dropped = { file: f, name: f.name };
+  box.value = f.name;
+  setMode('predict');
+  error = '';
+  count = { sequences: 0, residues: 0 };
+  if (f.size > MAX_BYTES) {
+    error = 'the file is ' + megabytes(f.size) + '; at most ' + megabytes(MAX_BYTES);
+    refresh();
+    return;
+  }
+  busy = 'reading the file';
+  refresh();
+  var mine = dropped;
+  f.arrayBuffer().then(function (buf) {
+    if (dropped !== mine) return;
+    busy = '';
+    count = countFasta(decodeBytes(buf));
+    refresh();
+  }, function (e) {
+    if (dropped !== mine) return;
+    busy = '';
+    error = 'cannot read the file (' + e.message + ')';
+    refresh();
+  });
+}
+
+// draws the proteins received and not yet drawn
+function draw() {
+  frame = 0;
+  var list = $('list'), frag = document.createDocumentFragment(), i, j, p, t, el, head, d, row, bar, a;
+  var some = pending.splice(0, pending.length);
+  for (i = 0; i < some.length; i++) {
+    p = some[i];
+    el = document.createElement('div');
+    el.className = 'protein';
+    head = document.createElement('div');
+    head.className = 'head';
+    d = document.createElement('div');
+    d.className = 'id';
+    d.textContent = '>' + p.header;
+    head.appendChild(d);
+    d = document.createElement('div');
+    d.className = 'len';
+    d.textContent = p.length + ' aa';
+    head.appendChild(d);
+    el.appendChild(head);
+    for (j = 0; j < p.terms.length; j++) {
+      t = p.terms[j];
+      row = document.createElement('div');
+      row.className = 'row';
+      d = document.createElement('div');
+      d.textContent = t[2];
+      row.appendChild(d);
+      bar = document.createElement('div');
+      bar.className = 'bar dither';
+      bar.setAttribute('aria-hidden', 'true');
+      d = document.createElement('div');
+      d.style.width = barWidth(t[2]);
+      bar.appendChild(d);
+      row.appendChild(bar);
+      a = document.createElement('a');
+      a.href = 'https://www.ebi.ac.uk/QuickGO/term/' + (/^GO:\d+$/.test(t[0]) ? t[0] : encodeURIComponent(t[0]));
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = t[0];
+      row.appendChild(a);
+      d = document.createElement('div');
+      d.className = 'name';
+      d.textContent = t[1];
+      row.appendChild(d);
+      el.appendChild(row);
+    }
+    frag.appendChild(el);
+  }
+  list.appendChild(frag);
+  refresh();
+}
+
+// tool output: a header (title, subtitle) and rows (grey label, value), in the proteins' style
+function drawOutput(o) {
+  var list = $('list'), el = document.createElement('div'), d, i, row;
+  el.className = 'protein';
+  for (i = 0; i < o.rows.length; i++) {
+    row = document.createElement('div');
+    row.className = 'kv';
+    d = document.createElement('div');
+    d.textContent = o.rows[i][0];
+    row.appendChild(d);
+    d = document.createElement('div');
+    d.textContent = o.rows[i][1];
+    row.appendChild(d);
+    el.appendChild(row);
+  }
+  list.appendChild(el);
+}
+
+function clearResults() {
+  results = [];
+  output = null;
+  pending = [];
+  timeLine = '';
+  $('list').textContent = '';
+}
+
+// POSTs to finch and hands each line of the answer to `line` as it arrives; the promise ends when the answer is
+// complete (its "done" line), or fails with finch's message
+function request(url, body, run, line) {
+  var finished = false;
+  return fetch(url, { method: 'POST', body: body, signal: run.ctrl.signal }).then(function (r) {
+    if (!r.ok) {
+      return r.text().then(function (t) {
+        var msg;
+        try { msg = JSON.parse(t).error; } catch (e) { msg = ''; }
+        throw new Error(msg || 'finch answered ' + r.status);
+      });
+    }
+    var reader = r.body.getReader(), dec = new TextDecoder(), rest = '';
+    function pump() {
+      return reader.read().then(function (x) {
+        var s = splitLines(rest, x.done ? dec.decode() + '\n' : dec.decode(x.value, { stream: true })), i, o;
+        rest = s.rest;
+        for (i = 0; i < s.lines.length; i++) {
+          if (s.lines[i] === '') continue;
+          o = JSON.parse(s.lines[i]);
+          if (o.error) throw new Error(o.error);
+          if (o.done) finished = true;
+          line(o);
+        }
+        if (x.done) {
+          if (!finished) throw new Error('the connection to finch was lost');
+          return null;
+        }
+        return pump();
+      });
+    }
+    return pump();
+  });
+}
+
+// a run that started: quiet (RUN stays, no bar) until it shows (visible), which a run does once finch says it is
+// working (a prediction without kept scores, a bench's progress) or after 400 ms
+function start(kind) {
+  if (running) running.ctrl.abort();
+  var run = { kind: kind, ctrl: new AbortController(), visible: false, begun: Date.now(), started: 0, tick: 0, total: null, fraction: null, line: '', label: '' };
+  running = run;
+  error = '';
+  busy = '';
+  setTimeout(function () { if (running === run && !run.answered) visible(run); }, 400);
+  return run;
+}
+
+function visible(run) {
+  if (run.visible) return;
+  run.visible = true;
+  run.started = Date.now();
+  if (run.onVisible) run.onVisible();
+  refresh();
+}
+
+function failed(run, e) {
+  if (running !== run) return; // stopped, or a newer run
+  error = e.name === 'TypeError' ? 'cannot reach finch (is it still running?)' : e.message;
+  run.time = '';
+  if (run.got && !run.rewrite) show(run); // what arrived can still be read, copied and saved
+  else { running = null; clearInterval(run.tick); refresh(); } // nothing arrived, or a rewrite: the results before stay
+}
+
+function go() {
+  var tool = mode, t = trim($('threads').value);
+  if (t !== '' && threadsValue(t, cpus) === null) {
+    error = 'CPU threads: a whole number from 1 to ' + cpus;
+    refresh();
+    return;
+  }
+  if (tool === 'predict') predict(); else runTool(tool);
+}
+
+// info, test or bench: the results before go at once (as for a new input), the output comes when it is complete
+function runTool(tool) {
+  note = '';
+  clearResults();
+  ran = null;
+  var run = start('tool');
+  run.mode = tool;
+  if (tool === 'bench') { run.fraction = 0; run.line = 'starting'; }
+  if (tool !== 'info') visible(run);
+  run.answered = false;
+  refresh();
+  request('/tool' + query('&tool=' + tool + '&model=' + encodeURIComponent(radio('model')) + deviceQuery()), null, run, function (o) {
+    if (running !== run) return;
+    if (o.title !== undefined) {
+      run.title = o.title;
+      run.subtitle = o.subtitle;
+      run.label = o.title + ': ' + o.subtitle;
+    }
+    if (o.progress !== undefined) {
+      // finch says where the bench is and where the piece now running takes it, in how long: the bar heads there by
+      // the clock and eases towards it (a correction glides rather than jumps), never back
+      run.line = o.line;
+      run.lo = Math.max(run.lo || 0, o.progress); run.to = Math.max(run.lo, o.next || 0); run.eta = o.eta || 0; run.tAt = Date.now();
+      if (!run.tick) {
+        run.tick = setInterval(function () {
+          if (running !== run) return clearInterval(run.tick);
+          var f = run.eta > 0 ? Math.min(1, (Date.now() - run.tAt) / (1000 * run.eta)) : 0;
+          var goal = run.lo + (run.to - run.lo) * f;
+          var d = goal - run.fraction;
+          if (d > 0) run.fraction += d < 0.003 ? d : d * 0.25;
+          refresh();
+        }, 50);
+      }
+      visible(run);
+    }
+    if (o.rows !== undefined) run.output = { title: run.title, subtitle: run.subtitle, rows: (run.title === 'info' ? [] : [['model, device', run.subtitle]]).concat(o.rows) };
+    if (o.done) {
+      run.answered = true;
+      run.time = timeText(o.seconds, '');
+    }
+    refresh();
+  }).then(function () {
+    if (running !== run) return;
+    // a bench whose bar fell short of the end: fill it quickly (at most 0.3 s), then the results
+    if (run.tick && run.fraction < 1) {
+      clearInterval(run.tick);
+      var from = run.fraction, t0 = Date.now();
+      run.tick = setInterval(function () {
+        if (running !== run) return clearInterval(run.tick);
+        run.fraction = Math.min(1, from + (1 - from) * (Date.now() - t0) / 300);
+        refresh();
+        if (run.fraction >= 1) {
+          clearInterval(run.tick);
+          setTimeout(function () { if (running === run) show(run); }, 60);
+        }
+      }, 30);
+      return;
+    }
+    show(run);
+  }, function (e) { failed(run, e); });
+}
+
+function predict() {
+  var body = dropped ? dropped.file : box.value;
+  if (!dropped && trim(body) === '') {
+    box.focus();
+    return;
+  }
+  var size = dropped ? dropped.file.size : new Blob([body]).size;
+  if (size > MAX_BYTES) {
+    error = 'the input is ' + megabytes(size) + '; at most ' + megabytes(MAX_BYTES);
+    refresh();
+    return;
+  }
+  var dev = deviceQuery();
+  var settings = { body: body, name: dropped ? dropped.name : '', model: radio('model'), dev: dev, spec: radio('spec'), min: $('min').value, top: $('top').value };
+  // The same input, model and device as the results on the page: finch selects the terms again from the scores it
+  // kept (milliseconds), quietly: RUN stays, no bar, the old results stay until the new ones are complete. With the
+  // same settings too there is nothing to do.
+  var rewrite = !!ran && ran.body === body && ran.model === settings.model && ran.dev === settings.dev;
+  if (rewrite && ran.spec === settings.spec && ran.min === settings.min && ran.top === settings.top) {
+    if (running) { running.ctrl.abort(); running = null; }
+    error = '';
+    say(note || 'same input');
+    return;
+  }
+  note = '';
+  // Every run starts quiet: RUN stays, no bar. It shows as a prediction (STOP, the bar) once finch's first line
+  // says it did not keep the scores, or if that line takes 400 ms (a model loading, a large input): so an answer from
+  // kept scores never flashes STOP, whatever the page remembers (a reload, an input typed again).
+  // The results are drawn when the run is complete. The bar moves in residues: what has arrived, and between
+  // arrivals an estimate at the speed this model and device ran at before (this session) or so far, never more than
+  // one wave of batches ahead of what has arrived; before anything is known it eases towards most of the first wave.
+  // The bar glides to that value, so it neither waits at 0 nor jumps.
+  if (!rewrite) {
+    clearResults(); // a new input: the old results go at once, when RUN is pressed (the only thing that clears them)
+    ran = null;
+  }
+  var run = start('predict');
+  run.rewrite = rewrite;
+  run.name = settings.name;
+  run.resTotal = 0; run.wave = 0; run.res = 0; run.t0 = Date.now(); run.tl = 0; run.shown = 0;
+  run.key = settings.model + '|' + dev;
+  run.answered = false;
+  run.onVisible = function () { // a prediction after all: STOP, the bar; the results before go (they are for other settings)
+    if (run.rewrite) {
+      run.rewrite = false;
+      clearResults();
+      ran = null;
+    }
+    run.tick = setInterval(tick, 50);
+  };
+  refresh();
+  function tick() {
+    if (running !== run) return clearInterval(run.tick);
+    if (!run.resTotal) return;
+    var now = Date.now(), rate = speeds[run.key] || (run.res ? run.res / Math.max(run.tl - run.t0, 1) : 0), est;
+    if (rate) est = Math.min(rate * (now - run.t0), run.res + run.wave);
+    else est = 0.9 * run.wave * (1 - Math.exp(-(now - run.t0) / 1500));
+    est = Math.min(Math.max(est, run.res), 0.98 * run.resTotal);
+    run.shown += Math.max(0, est - run.shown) * 0.2;
+    refresh();
+  }
+  var url = '/predict' + query('&model=' + encodeURIComponent(settings.model) + dev +
+    '&specific=' + encodeURIComponent(settings.spec) + '&min=' + encodeURIComponent(settings.min) + '&top=' + encodeURIComponent(settings.top));
+  request(url, body, run, function (o) {
+    if (o.total !== undefined) {
+      run.answered = true;
+      run.total = o.total;
+      run.device = o.device;
+      run.resTotal = o.residues || 1;
+      run.wave = Math.min(o.batch || run.resTotal, run.resTotal);
+      run.t0 = Date.now();
+      run.kept = o.kept === true;
+      if (!run.kept) visible(run);
+      refresh();
+    }
+    if (o.id !== undefined) {
+      if (!run.got) { run.got = []; }
+      run.got.push(o);
+      run.res += o.length || 0;
+      run.tl = Date.now();
+    }
+    if (o.done) {
+      run.time = timeText(o.seconds, run.device);
+      if (!run.kept && o.seconds > 0.2) speeds[run.key] = o.residues / (o.seconds * 1000);
+    }
+  }).then(function () {
+    if (running !== run) return;
+    show(run);
+    ran = settings;
+    if (run.rewrite) say('updated with the new settings');
+  }, function (e) { failed(run, e); });
+}
+
+// the run's results (proteins, or a tool's output) replace the ones on the page, all at once
+function show(run) {
+  clearInterval(run.tick);
+  running = null;
+  clearResults();
+  timeLine = run.time || '';
+  if (run.output) {
+    output = run.output;
+    drawOutput(output);
+    refresh();
+    return;
+  }
+  results = run.got || [];
+  savedName = run.name || '';
+  pending = results.slice();
+  draw();
+}
+
+// STOP: the run ends (finch stops working on it); what arrived stays, and can be copied and saved
+function stop() {
+  var run = running;
+  if (!run) return;
+  run.ctrl.abort();
+  run.time = '';
+  if (run.got) show(run); else { clearInterval(run.tick); running = null; refresh(); }
+}
+
+// RUN turns into STOP under the pointer: a double-click (or a second click on a slow start) would stop the run
+// it had just started, so STOP takes effect only once it has shown for 0.3 s. A quiet run has no STOP; a press on it
+// starts again with what the settings say now, once it is 0.3 s old.
+function predictOrStop() {
+  if (!running) return go();
+  if (Date.now() - (running.visible ? running.started : running.begun) <= 300) return;
+  if (running.visible) stop(); else go();
+}
+
+function preload(quiet) {
+  if (running) return; // the next run loads what the switches say
+  var model = radio('model'), device = radio('device');
+  busy = quiet === true ? '' : 'loading ' + model + (device === 'auto' ? '' : ' on ' + device);
+  error = '';
+  refresh();
+  var mine = busy;
+  fetch('/load' + query('&model=' + encodeURIComponent(model) + deviceQuery()), { method: 'POST' })
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      if (busy === mine) busy = '';
+      if (quiet === true && j.error && running) return; // a run has begun since, and says it itself
+      if (j.error) error = j.error;
+      refresh();
+    }, function () {
+      if (busy === mine) busy = '';
+      error = 'cannot reach finch (is it still running?)';
+      refresh();
+    });
+}
+
+var copiedTimer = 0;
+var gpuHere = false; // a usable GPU (from /info): auto runs on it, and CPU threads mean nothing there
+function copied() {
+  var note = $('copied');
+  note.style.visibility = 'visible';
+  clearTimeout(copiedTimer);
+  copiedTimer = setTimeout(function () { note.style.visibility = 'hidden'; }, 1500);
+}
+
+function copy() {
+  var tsv = output ? outputText(output) : buildTsv(results), button = $('copy');
+  function fallback() {
+    var ta = document.createElement('textarea');
+    ta.value = tsv;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { if (document.execCommand('copy')) copied(); } catch (e) { /* nothing more to try */ }
+    document.body.removeChild(ta);
+    button.focus();
+  }
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(tsv).then(copied, fallback);
+  } else {
+    fallback();
+  }
+}
+
+function themeIsDark() {
+  var t = document.documentElement.getAttribute('data-theme');
+  if (t) return t === 'dark';
+  return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+}
+
+function showTheme() {
+  var dark = themeIsDark(), b = $('theme');
+  b.textContent = 'dark mode: ' + (dark ? 'on' : 'off');
+  b.setAttribute('aria-pressed', dark ? 'true' : 'false');
+}
+
+function toggleTheme() {
+  var next = themeIsDark() ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  document.cookie = 'finch_theme=' + next + '; path=/; max-age=31536000; SameSite=Strict';
+  showTheme();
+}
+
+// SAVE: the system's Save As (Chrome, Edge), the name first offered from the input file; a name ending in .csv saves
+// comma-separated. Elsewhere (Firefox, Safari) the browser's download, under that name.
+function save() {
+  var name = suggestedName(savedName), proteins = results;
+  if (window.showSaveFilePicker) {
+    window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'table (.tsv, or .csv for comma-separated)',
+      accept: { 'text/tab-separated-values': ['.tsv'], 'text/csv': ['.csv'] } }] }).then(function (h) {
+      var text = buildTable(proteins, /\.csv$/i.test(h.name));
+      return h.createWritable().then(function (w) { return w.write(text).then(function () { return w.close(); }); });
+    }).then(null, function (e) {
+      if (e && e.name === 'AbortError') return; // cancelled in the dialog
+      error = 'cannot save (' + (e && e.message ? e.message : e) + ')';
+      refresh();
+    });
+    return;
+  }
+  var url = URL.createObjectURL(new Blob([buildTable(proteins, false)], { type: 'text/tab-separated-values' }));
+  var a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 1000);
+}
+
+// advanced: the run row, the cards and the CPU threads, under the settings in the same box; whether it is open and
+// the cards and threads are remembered as the theme is (a cookie)
+function remember() {
+  var picked = [], el = document.querySelectorAll('input[name="card"]:checked'), i;
+  for (i = 0; i < el.length; i++) picked.push(el[i].value);
+  var v = ($('adv').style.display === 'none' ? '0' : '1') + '|' + cardsValue(picked, radio('cards')).replace(/,/g, '.') + '|' + trim($('threads').value);
+  document.cookie = 'finch_adv=' + v + '; path=/; max-age=31536000; SameSite=Strict';
+}
+
+function showAdvanced(open) {
+  $('adv').style.display = open ? 'contents' : 'none';
+  $('advanced').setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function toggleAdvanced() {
+  showAdvanced($('adv').style.display === 'none');
+  remember();
+}
+
+// the threads box: a whole number from 1 to the processor's threads (a wrong one is said when RUN is pressed)
+function threadsChanged() {
+  remember();
+  preload(true);
+}
+
+// a card picked one by one leaves auto and all; none picked is auto again
+function cardsChanged(e) {
+  var t = e.target, el = document.querySelectorAll('input[name="card"]'), i, any = false;
+  if (t.name === 'cards') for (i = 0; i < el.length; i++) el[i].checked = false;
+  for (i = 0; i < el.length; i++) any = any || el[i].checked;
+  if (t.name === 'card') {
+    document.querySelector('input[name="cards"][value="auto"]').checked = !any;
+    if (any) document.querySelector('input[name="cards"][value="all"]').checked = false;
+    if (any) document.querySelector('input[name="cards"][value="auto"]').checked = false;
+  }
+  remember();
+  preload(true);
+}
+
+function clearAll() {
+  inputChanged();
+  if (running) { running.ctrl.abort(); clearInterval(running.tick); running = null; }
+  clearResults();
+  ran = null;
+  dropped = null;
+  busy = '';
+  box.value = '';
+  recount();
+  box.focus();
+}
+
+box.addEventListener('input', function () {
+  inputChanged();
+  if (dropped && box.value !== dropped.name) {
+    dropped = null;
+    busy = '';
+  }
+  if (!dropped && trim(box.value) === '') count = { sequences: 0, residues: 0 };
+  modeFromInput();
+  refresh();
+  clearTimeout(countTimer);
+  countTimer = setTimeout(recount, box.value.length > 100000 ? 300 : 0);
+});
+box.addEventListener('keydown', function (e) {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    go();
+  }
+});
+$('predict').addEventListener('click', predictOrStop);
+$('file').addEventListener('change', function () {
+  if (this.files && this.files.length) takeFile(this.files[0]);
+  this.value = '';
+});
+$('clear').addEventListener('click', clearAll);
+$('copy').addEventListener('click', copy);
+$('save').addEventListener('click', save);
+$('theme').addEventListener('click', toggleTheme);
+$('advanced').addEventListener('click', toggleAdvanced);
+$('threads').addEventListener('change', threadsChanged);
+// the triangles in the box: one thread more or fewer, within 1 to all; held down, they keep going (after 0.4 s, 15 a
+// second), and finch is told the number once they are let go
+function stepThreads(d) {
+  var v = threadsValue(trim($('threads').value), cpus);
+  if (v === null) v = cpus;
+  $('threads').value = String(Math.max(1, Math.min(cpus, v + d)));
+}
+function holdable(button, d) {
+  var delay = 0, again = 0;
+  function begin(e) {
+    if (e.type === 'mousedown' && e.button !== 0) return;
+    e.preventDefault();
+    if (delay || again) return;
+    stepThreads(d);
+    delay = setTimeout(function () { again = setInterval(function () { stepThreads(d); }, 66); }, 400);
+  }
+  function end() {
+    if (!delay && !again) return;
+    clearTimeout(delay);
+    clearInterval(again);
+    delay = again = 0;
+    threadsChanged();
+  }
+  button.addEventListener('mousedown', begin);
+  button.addEventListener('touchstart', begin);
+  button.addEventListener('mouseup', end);
+  button.addEventListener('mouseleave', end);
+  button.addEventListener('touchend', end);
+  button.addEventListener('touchcancel', end);
+}
+holdable($('thr-up'), 1);
+holdable($('thr-down'), -1);
+$('cards').addEventListener('change', cardsChanged);
+(function () {
+  var el = document.querySelectorAll('input[name="tool"]'), i;
+  for (i = 0; i < el.length; i++) el[i].addEventListener('change', function () { error = ''; setMode(this.value); refresh(); });
+})();
+(function () { // the finch hops once when the cursor arrives (or on a tap), and always finishes the hop
+  var b = $('bird'), t = 0;
+  if (!b) return;
+  function hop() {
+    if (t) return;
+    b.className = 'bird hop';
+    t = setTimeout(function () { b.className = 'bird'; t = 0; }, 580);
+  }
+  b.addEventListener('mouseenter', hop);
+  b.addEventListener('click', hop);
+})();
+(function () {
+  var m = /(?:^|; )finch_theme=(dark|light)/.exec(document.cookie || '');
+  if (m) document.documentElement.setAttribute('data-theme', m[1]);
+  showTheme();
+  if (window.matchMedia) {
+    var q = window.matchMedia('(prefers-color-scheme: dark)');
+    if (q.addEventListener) q.addEventListener('change', showTheme);
+  }
+})();
+var i, radios = document.querySelectorAll('input[name="model"], input[name="device"]');
+for (i = 0; i < radios.length; i++) radios[i].addEventListener('change', preload);
+document.addEventListener('dragover', function (e) {
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+});
+document.addEventListener('drop', function (e) {
+  e.preventDefault();
+  var dt = e.dataTransfer, text;
+  if (!dt) return;
+  if (dt.files && dt.files.length) {
+    takeFile(dt.files[0]);
+  } else {
+    text = dt.getData('text');
+    if (text) {
+      inputChanged();
+      dropped = null;
+      busy = '';
+      box.value = text;
+      modeFromInput();
+      recount();
+    }
+  }
+});
+
+// a file copied in the file manager and pasted (Ctrl+V anywhere on the page): taken as if dropped; text and pictures
+// are left to the box
+document.addEventListener('paste', function (e) {
+  var cd = e.clipboardData, f = null, i;
+  if (!cd) return;
+  if (cd.files && cd.files.length) f = cd.files[0];
+  else if (cd.items) {
+    for (i = 0; i < cd.items.length && !f; i++) if (cd.items[i].kind === 'file') f = cd.items[i].getAsFile();
+  }
+  if (!f || /^image\//.test(f.type)) return;
+  e.preventDefault();
+  takeFile(f);
+});
+
+// the cards switch set to a value (auto, all, or card numbers such as 0,2); numbers this computer lacks are left out
+function pickCards(v) {
+  var el = document.querySelectorAll('input[name="card"]'), i, any = false, list = ',' + v + ',';
+  for (i = 0; i < el.length; i++) {
+    el[i].checked = list.indexOf(',' + el[i].value + ',') >= 0;
+    any = any || el[i].checked;
+  }
+  var r = document.querySelector('input[name="cards"][value="' + (v === 'all' ? 'all' : 'auto') + '"]');
+  if (r) r.checked = !any;
+  if (any) { document.querySelector('input[name="cards"][value="auto"]').checked = false; document.querySelector('input[name="cards"][value="all"]').checked = false; }
+}
+
+// which models and devices this computer has, and the ones finch was started with
+fetch('/info' + query('')).then(function (r) { return r.json(); }).then(function (info) {
+  var k, el;
+  for (k = 0; k < info.models.length; k++) {
+    el = document.querySelector('input[name="model"][value="' + info.models[k].name + '"]');
+    if (el) el.disabled = !info.models[k].file;
+  }
+  document.querySelector('input[name="device"][value="gpu"]').disabled = !info.gpu;
+  gpuHere = !!info.gpu;
+  el = document.querySelector('input[name="model"][value="' + info.model + '"]');
+  if (el) el.checked = true;
+  el = document.querySelector('input[name="device"][value="' + info.device + '"]');
+  if (el) el.checked = true;
+  if (info.error) error = info.error;
+  cpus = info.cpus || 1;
+  $('version').textContent = info.version ? 'finch ' + info.version : '';
+  $('threads').max = String(cpus);
+  $('threads').value = String(info.threads || cpus);
+  $('cpus').textContent = 'of ' + cpus;
+  var cards = info.cards || [], group = $('cards'), label, input, span;
+  for (k = 0; k < cards.length && cards.length > 1; k++) {
+    label = document.createElement('label');
+    label.className = 'pick';
+    label.title = cards[k].name;
+    input = document.createElement('input');
+    input.type = 'checkbox';
+    input.name = 'card';
+    input.value = String(cards[k].index);
+    span = document.createElement('span');
+    span.textContent = 'GPU ' + cards[k].index;
+    label.appendChild(input);
+    label.appendChild(span);
+    group.appendChild(label);
+  }
+  setDisplay(group, cards.length > 1 ? 'flex' : 'none');
+  setDisplay($('l-cards'), cards.length > 1 ? 'block' : 'none');
+  if (info.gpus && info.gpus !== 'auto') pickCards(info.gpus);
+  var m = /(?:^|; )finch_adv=([01])\|([a-z0-9.]*)\|([0-9]*)/.exec(document.cookie || '');
+  if (m) {
+    showAdvanced(m[1] === '1');
+    if (m[2]) pickCards(m[2].replace(/\./g, ','));
+    if (threadsValue(m[3], cpus)) $('threads').value = m[3];
+  }
+  refresh();
+}, function () {
+  error = 'cannot reach finch (is it still running?)';
+  refresh();
+});
+recount();
+})();
+</script>
+</body>
+</html>

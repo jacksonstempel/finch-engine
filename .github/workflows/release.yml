@@ -1,0 +1,109 @@
+# Builds the finch-engine wheels (Linux x86-64, Windows x86-64), tests them on both systems, and publishes them.
+#   push a tag v*            -> TestPyPI
+#   Actions > release > "Run workflow", target pypi (on a tag) -> PyPI
+# Publishing uses PyPI's trusted publishing (no tokens): environments "testpypi" and "pypi".
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "where to publish"
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-gnu,x86_64-pc-windows-gnu
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: the tag is the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "v$v" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} but Cargo.toml says $v"; exit 1; }
+      - name: unit tests (CPU; the tiny model)
+        run: cargo test --release -q
+      - name: "wheels (built with zig, as the downloadable programs: glibc 2.17, Windows GNU)"
+        run: |
+          pip install "maturin>=1.5,<2" ziglang
+          maturin build --zig --target x86_64-unknown-linux-gnu --out dist
+          maturin build --zig --target x86_64-pc-windows-gnu --out dist
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels
+          path: dist/*.whl
+
+  test:
+    needs: build
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels
+          path: dist
+      - name: install the wheel and use it (the tiny model, CPU)
+        shell: bash
+        run: |
+          pip install --no-index --find-links dist finch-engine
+          finch --version
+          python -m finch_engine --version
+          finch test --model testdata/tiny/finch-tiny.safetensors --device cpu
+          finch MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ --model testdata/tiny/finch-tiny.safetensors --device cpu --format jsonl --top 3
+          python -c "
+          import finch_engine as f
+          r = f.predict({'a': 'MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ', 'b c': 'MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF'}, model='testdata/tiny/finch-tiny.safetensors', device='cpu', top=3)
+          assert [x['id'] for x in r] == ['a', 'b c'] and all(len(x['terms']) == 3 for x in r), r
+          print('python ok', f.__version__)
+          "
+
+  testpypi:
+    needs: test
+    if: github.event_name == 'push' || inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  pypi:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

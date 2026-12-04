@@ -1,0 +1,38 @@
+#version 450
+// Self-attention within each window, after rotary.comp: for one (token, head) the softmax(q . k)-weighted mean of v
+// over the keys of the token's window. The softmax is computed on the fly (running maximum, weights rescaled when
+// it grows), so no score matrix is stored. One invocation per (head, token): dispatch (heads, rows / 32); the 32
+// invocations of a workgroup are neighbouring tokens of one head and read the same keys and values.
+layout(local_size_x = 1, local_size_y = 32) in;
+layout(constant_id = 0) const uint HD4 = 16;                         // head_dim / 4, 16 at most
+layout(std430, binding = 0) readonly buffer QKV { vec4 qkv[]; };     // (tokens, 3 width): q | k | v
+layout(std430, binding = 1) readonly buffer Tok { uvec2 tok[]; };    // per token: (start, length) of its window
+layout(std430, binding = 2) writeonly buffer Out { vec4 ctx[]; };    // (tokens, width)
+layout(push_constant) uniform P { uint row0, rows, width4; };        // width4 = width / 4
+void main() {
+    uint h = gl_GlobalInvocationID.x, t = row0 + gl_GlobalInvocationID.y;
+    if (gl_GlobalInvocationID.y >= rows) return;
+    uvec2 span = tok[t];
+    vec4 q[16], acc[16];
+    for (uint i = 0; i < HD4; i++) {
+        q[i] = qkv[t * 3 * width4 + h * HD4 + i];
+        acc[i] = vec4(0.0);
+    }
+    float top = -1e30, total = 0.0;
+    for (uint j = span.x; j < span.x + span.y; j++) {
+        uint k = j * 3 * width4 + width4 + h * HD4, v = k + width4;
+        float s = 0.0;
+        for (uint i = 0; i < HD4; i++) s += dot(q[i], qkv[k + i]);
+        if (s > top) {   // a new maximum: rescale what was accumulated (the clamp keeps the first factor finite)
+            float f = exp(max(top - s, -80.0));
+            total *= f;
+            for (uint i = 0; i < HD4; i++) acc[i] *= f;
+            top = s;
+        }
+        float p = exp(s - top);
+        total += p;
+        for (uint i = 0; i < HD4; i++) acc[i] += p * qkv[v + i];
+    }
+    float inv = 1.0 / total;
+    for (uint i = 0; i < HD4; i++) ctx[t * width4 + h * HD4 + i] = acc[i] * inv;
+}

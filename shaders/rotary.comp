@@ -1,0 +1,18 @@
+#version 450
+// Rotary position embedding, in place, on the q and k parts of qkv (tokens, 3 width): within each head the pairs
+// (d, d + pairs), pairs = head_dim / 2, are rotated by the token's position in its window. One invocation per pair:
+// dispatch (width / 64, rows); element i of a row = (q or k, head, d).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer QKV { float qkv[]; };
+layout(std430, binding = 1) readonly buffer Rot { float rot[]; };    // cos (1024, pairs), then sin
+layout(std430, binding = 2) readonly buffer Tok { uvec2 tok[]; };    // per token: (start, length) of its window
+layout(push_constant) uniform P { uint row0, rows, width, pairs; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, t = row0 + gl_GlobalInvocationID.y;
+    if (i >= width || gl_GlobalInvocationID.y >= rows) return;
+    uint d = i % pairs, at = t * 3 * width + (i / pairs) * 2 * pairs + d;   // i / pairs = head, over q then k
+    uint p = (t - tok[t].x) * pairs + d;
+    float c = rot[p], s = rot[1024 * pairs + p], a = qkv[at], b = qkv[at + pairs];
+    qkv[at] = a * c - b * s;
+    qkv[at + pairs] = b * c + a * s;
+}

@@ -1,0 +1,30 @@
+[package]
+name = "finch"
+version = "0.7.0"
+edition = "2021"
+publish = false
+
+# No dependencies on purpose: the engine is one self-contained binary.
+
+[features]
+devtools = []                # the developer's programs (vkcheck); not in the downloads or the Python wheels
+
+[[bin]]
+name = "vkcheck"
+path = "src/bin/vkcheck.rs"
+required-features = ["devtools"]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+debug = "line-tables-only"   # symbols for profilers (perf, Nsight); does not slow the code
+
+[profile.dist]               # the programs people download: release, without symbols
+inherits = "release"
+debug = false
+strip = true
+
+[profile.quick]              # tools/quick_check.sh: as release, but compiled in parallel and incrementally (fast rebuilds)
+inherits = "release"
+codegen-units = 16
+incremental = true

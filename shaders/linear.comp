@@ -1,0 +1,52 @@
+#version 450
+// y[t][o] = act(scale[o] * sum_k w[o][k] x[t][k] + bias[o]), stored or added to y. The weights are int8, four per
+// uint word (n_in is a multiple of 4), unpacked with shifts. Each invocation computes a block of 8 rows x 4 outputs
+// with its 32 sums in registers: per weight word it unpacks 4 weights for each of its 4 outputs once and uses them
+// for its 8 rows. A workgroup is 8 x 4 blocks = 32 rows x 32 outputs, whose invocations read the same weight rows
+// and input rows. Dispatch (n_out / 32, rows / 32): LINEAR_GROUP in src/vk.rs.
+// The 8 rows are written out with macros, not as arrays in loops: compilers keep that in registers for sure
+// (measured on an H100, TFLOP/s: arrays 4 rows 19.5, 8 rows 6.5; written out 8 rows 21.9, 16 rows 11; a version
+// with the tiles in shared memory, as a CUDA matrix product would do, 5.6).
+layout(local_size_x = 8, local_size_y = 4) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };     // (tokens, n_in)
+layout(std430, binding = 1) readonly buffer W { uint w[]; };     // (n_out, n_in) int8
+layout(std430, binding = 2) readonly buffer S { float sb[]; };   // scale (n_out), then bias (n_out)
+layout(std430, binding = 3) buffer Y { float y[]; };             // (tokens, n_out)
+layout(push_constant) uniform P { uint row0, rows, n_in4, n_out, flags; };   // flags: 1 = tanh-GELU, 2 = add to y
+
+// The four int8 of a word, lowest byte first.
+vec4 unpack(uint u) {
+    return vec4((ivec4(int(u)) << ivec4(24, 16, 8, 0)) >> 24);
+}
+
+// Finishes and stores the outputs o0 .. o0 + 4 of row r (those that exist).
+void store(uint r, uint o0, vec4 sum) {
+    if (r >= rows) return;
+    for (uint o = 0; o < 4 && o0 + o < n_out; o++) {
+        float v = sum[o] * sb[o0 + o] + sb[n_out + o0 + o];
+        // tanh(10) is 1 in FP32; the clamp keeps tanh away from overflow in its exponentials
+        if ((flags & 1) != 0) v = 0.5 * v * (1.0 + tanh(clamp(0.7978845608028654 * (v + 0.044715 * v * v * v), -10.0, 10.0)));
+        uint at = (row0 + r) * n_out + o0 + o;
+        if ((flags & 2) != 0) v += y[at];
+        y[at] = v;
+    }
+}
+
+// Rows and outputs past the end are clamped to the last one: computed again, never stored.
+#define ROW(i) uint x##i = (row0 + min(r0 + i, rows - 1)) * n_in4; vec4 s##i = vec4(0.0);
+#define OUT(i) uint w##i = min(o0 + i, n_out - 1) * n_in4;
+#define ADD(i) s##i += m * x[x##i + k];
+#define STORE(i) store(r0 + i, o0, s##i);
+
+void main() {
+    uint o0 = gl_GlobalInvocationID.x * 4, r0 = gl_GlobalInvocationID.y * 8;
+    if (o0 >= n_out || r0 >= rows) return;
+    OUT(0) OUT(1) OUT(2) OUT(3)
+    ROW(0) ROW(1) ROW(2) ROW(3) ROW(4) ROW(5) ROW(6) ROW(7)
+    for (uint k = 0; k < n_in4; k++) {
+        // column j of m: the weights of input 4 k + j for the four outputs
+        mat4 m = transpose(mat4(unpack(w[w0 + k]), unpack(w[w1 + k]), unpack(w[w2 + k]), unpack(w[w3 + k])));
+        ADD(0) ADD(1) ADD(2) ADD(3) ADD(4) ADD(5) ADD(6) ADD(7)
+    }
+    STORE(0) STORE(1) STORE(2) STORE(3) STORE(4) STORE(5) STORE(6) STORE(7)
+}

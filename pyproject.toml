@@ -1,0 +1,33 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "finch-engine"
+dynamic = ["version"]
+description = "GO molecular-function predictions for protein sequences: one program, CPU or GPU, no dependencies"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "Jackson Stempel" }]
+keywords = ["protein", "gene ontology", "function prediction", "bioinformatics"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[project.urls]
+Source = "https://github.com/jacksonstempel/finch-engine"
+Weights = "https://huggingface.co/ut-ornl-cmb/finch-engine"
+
+[tool.maturin]
+# the finch program goes into the wheel as a command (Scripts/finch.exe, bin/finch), next to the finch_engine package
+bindings = "bin"
+python-source = "python"
+module-name = "finch_engine"
+profile = "dist"
+compatibility = "manylinux2014"

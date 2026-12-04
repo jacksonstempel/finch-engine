@@ -1,0 +1,906 @@
+//! The CUDA backend: the whole pass, tokens to scores, on an NVIDIA card, as kernels/DESIGN.md lays it out. The
+//! kernels are PTX text compiled from kernels/*.cu by `./dev.sh ptx` and embedded here; the driver's library is
+//! opened at run time (cuda/ffi.rs). Weights stay int8 on the card (widened to FP16 before each use), activations are
+//! FP16, sums FP32. A batch is whole proteins: every kernel of the pass is queued, and the one wait is the download
+//! of the scores.
+//!
+//! Every CUDA failure is an Err(String): the caller falls back to another device or reports it.
+#[path = "cuda/ffi.rs"]
+mod ffi;
+
+use crate::weights::{Linear, Model, Norm};
+use ffi::*;
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::time::Instant;
+
+pub const BATCH_TOKENS: usize = 32768; // tokens per batch (a longer protein is a batch of its own)
+pub const BATCH_PROTEINS: usize = 512; // proteins per batch at most
+const SLACK: usize = 128; // spare rows after every FP16 matrix (DESIGN.md: kernels may read and write them)
+const ALIGN: usize = 256; // of every pointer handed to a kernel
+
+/// The entry points, in the order of DESIGN.md.
+const ENTRIES: [&str; 8] = ["embed", "layernorm", "widen", "linear", "attention", "blend", "pool", "sigmoid"];
+const EMBED: usize = 0;
+const LAYERNORM: usize = 1;
+const WIDEN: usize = 2;
+const LINEAR: usize = 3;
+const ATTENTION: usize = 4;
+const BLEND: usize = 5;
+const POOL: usize = 6;
+const SIGMOID: usize = 7;
+
+/// The two sets of PTX files: for compute capability 9.0 (H100), and for 8.0 and later.
+const SETS: [&str; 2] = ["sm_90a", "sm_80"];
+
+/// One kernel file of one set: its machine code (kernels/cubins.sh; for compute capability 9.0, resp. every 8.x) and
+/// its PTX text (for every other card, and a driver that rejects the machine code).
+struct Image {
+    cubin: &'static [u8],
+    ptx: &'static str,
+}
+
+macro_rules! image {
+    ($name:literal, $set:literal) => {
+        Image { cubin: include_bytes!(concat!("../kernels/cubin/", $name, "_", $set, ".cubin")),
+                ptx: concat!(include_str!(concat!("../kernels/ptx/", $name, "_", $set, ".ptx")), "\0") }
+    };
+}
+macro_rules! file {
+    ($name:literal) => {
+        ($name, [image!($name, "sm90a"), image!($name, "sm80")])
+    };
+}
+
+/// The kernel source files (kernels/NAME.cu), each compiled for both sets and loaded as a module of its own when a
+/// row of the set's table names it. File 0 is the reference kernels.
+static FILES: [(&str, [Image; 2]); 5] = [file!("reference"), file!("rows"), file!("linear_mma"), file!("attention"), file!("linear_sm90")];
+
+/// One implementation of an entry point: where it is and how it is launched. The grid is
+/// (ceil(X / per.0), ceil(Y / per.1)) blocks of `block` threads, 1 in a dimension whose `per` is 0; X and Y are the
+/// entry point's extents (DESIGN.md: tokens or rows; columns, outputs or heads).
+#[derive(Clone, Copy)]
+struct Kernel {
+    file: usize,                 // index into FILES
+    block: (u32, u32),           // threads per block
+    shared: u32,                 // bytes of dynamic shared memory
+    per: (u32, u32),             // X and Y covered by one block
+    maps: bool,                  // the H100 multiply's launch (see LINEAR_SM90)
+    tiled: bool,                 // attention over the batch's tile list: grid (tiles * heads, 1) (see ATTENTION_TILES)
+    usable: fn(&[u32]) -> bool,  // on the call's sizes (the u32 arguments, in order); else the next kernel of the row runs
+}
+
+fn always(_: &[u32]) -> bool {
+    true
+}
+
+const fn reference(block: (u32, u32), per: (u32, u32)) -> Kernel {
+    Kernel { file: 0, block, shared: 0, per, maps: false, tiled: false, usable: always }
+}
+
+/// The reference kernel of every entry point (kernels/reference.cu).
+const REFERENCE: [Kernel; 8] = [
+    reference((8, 32), (8, 32)),   // embed: one thread per element
+    reference((64, 1), (64, 0)),   // layernorm: one thread per row
+    reference((256, 1), (256, 0)), // widen
+    reference((8, 32), (8, 32)),   // linear: one thread per output element (a warp: 8 rows x 4 outputs)
+    reference((16, 4), (16, 4)),   // attention: one thread per (token, head)
+    reference((64, 1), (64, 0)),   // blend: one thread per residue row
+    reference((1, 256), (1, 256)), // pool: one thread per output element
+    reference((256, 1), (256, 0)), // sigmoid
+];
+
+/// An optimized kernel: FILES[file], blocks of `threads`, and the sizes it takes (`usable` sees the call's u32
+/// arguments in the order of the signature).
+const fn kernel(file: usize, threads: u32, per: (u32, u32), usable: fn(&[u32]) -> bool) -> Kernel {
+    Kernel { file, block: (threads, 1), shared: 0, per, maps: false, tiled: false, usable }
+}
+
+/// linear(n, in, out, act) with `mma.sync` (kernels/linear_mma.cu), for every card; its grid must be exactly
+/// (ceil(n / 128), ceil(out / 128)).
+const LINEAR_MMA: Kernel = kernel(2, 128, (128, 128), |s| s[1] % 16 == 0 && s[2] % 16 == 0);
+
+/// The H100's linear (kernels/linear_sm90.cu, `wgmma`): its header is the contract. `maps`: four tensor maps (X, Wt,
+/// R, Y) follow the arguments of the signature, and the grid is one row of persistent blocks that share the tiles of
+/// `per`, at most one block per multiprocessor. It takes in and out that are multiples of 16, the last tile of an
+/// out that is not a multiple of 256 by a slow path: those calls (the head's last layer) are left to LINEAR_MMA.
+const LINEAR_SM90: Kernel = Kernel { file: 4, block: (320, 1), shared: 217176, per: (128, 256), maps: true, tiled: false, usable: |s| s[1] % 16 == 0 && s[2] % 256 == 0 };
+
+/// attention(T, S, W, heads) of kernels/attention.cu, heads of 64: one block per (tile, head) of the batch's tile list
+/// (`attention_tiles`), so its grid is (tiles * heads, 1) whatever the extents of the call.
+const ATTENTION_TILES: Kernel = Kernel { file: 3, block: (256, 1), shared: 0, per: (0, 0), maps: false, tiled: true, usable: |s| s[2] == 64 * s[3] };
+
+/// Rows of query tokens per attention block (ATT_ROWS in kernels/attention.cu).
+const ATTENTION_ROWS: u32 = 128;
+
+/// The tile list of kernels/attention.cu for windows `win` (first token of each, then T): pairs (first token, rows).
+/// A window of ATTENTION_ROWS tokens or more is cut from its first token into tiles of ATTENTION_ROWS rows (the last
+/// one shorter); a run of consecutive shorter windows is packed into one tile while it fits. Ordered by the keys a
+/// tile's block walks (the span of its windows), most first, so the long blocks start first and short ones fill in.
+fn attention_tiles(win: &[u32]) -> Vec<u32> {
+    let mut tiles: Vec<(u32, u32, u32)> = Vec::new(); // (keys, first token, rows)
+    let mut i = 0;
+    while i + 1 < win.len() {
+        let a = win[i];
+        if win[i + 1] - a >= ATTENTION_ROWS {
+            let b = win[i + 1];
+            tiles.extend((a..b).step_by(ATTENTION_ROWS as usize).map(|t| (b - a, t, (b - t).min(ATTENTION_ROWS))));
+            i += 1;
+        } else {
+            let mut j = i + 1;
+            while j + 1 < win.len() && win[j + 1] - a <= ATTENTION_ROWS {
+                j += 1;
+            }
+            tiles.push((win[j] - a, a, win[j] - a));
+            i = j;
+        }
+    }
+    tiles.sort_by_key(|&(keys, t, _)| (std::cmp::Reverse(keys), t));
+    tiles.iter().flat_map(|&(_, t, n)| [t, n]).collect()
+}
+
+/// In both sets: this kernel, else the reference kernel.
+const fn both(k: Kernel, entry: usize) -> [[Kernel; 2]; 2] {
+    [[k, REFERENCE[entry]]; 2]
+}
+
+/// THE KERNEL TABLE: per entry point, for the [sm_90a, sm_80] set, the kernel to run and the one to run when the
+/// first refuses the call's sizes; the reference kernel takes what both refuse. The rows are those of
+/// kernels/KERNELS.md. To switch an entry point to another kernel, add its source file to FILES and change the row
+/// here (a file is loaded only in a set that names it). FINCH_CUDA_REF=1 (or a list of entry names) runs the
+/// reference kernels throughout, for comparison.
+const KERNELS: [[[Kernel; 2]; 2]; 8] = [
+    both(kernel(1, 256, (8, 0), |s| s[1] % 8 == 0), EMBED),                                // embed(T, W)
+    both(kernel(1, 256, (8, 0), |s| s[1] % 8 == 0), LAYERNORM),                            // layernorm(n, W)
+    both(kernel(1, 256, (4096, 0), always), WIDEN),                                        // widen(n)
+    [[LINEAR_SM90, LINEAR_MMA], [LINEAR_MMA, REFERENCE[LINEAR]]],
+    both(ATTENTION_TILES, ATTENTION),                                                       // attention(T, S, W, heads): heads of 64
+    both(kernel(1, 256, (64, 0), |s| s[2] % 8 == 0), BLEND),                               // blend(T, R, W)
+    both(kernel(1, 320, (1, 0), |s| s[1] % 8 == 0 && s[1] <= 2560 && s[2] <= 4), POOL),    // pool(P, W, pool_heads)
+    both(kernel(1, 256, (2048, 0), always), SIGMOID),                                      // sigmoid(n)
+];
+
+/// f32 -> the bits of the nearest FP16 number (ties to even, overflow to infinity), as the card converts.
+pub fn f16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    let (sign, exp, man) = (((b >> 16) & 0x8000) as u16, ((b >> 23) & 0xff) as i32, b & 0x7f_ffff);
+    // the upper `keep` bits of `m`, rounded to nearest even
+    let round = |m: u32, drop: u32| (m >> drop) + (((m & ((1 << drop) - 1)) + ((m >> drop) & 1) > 1 << (drop - 1)) as u32);
+    let e = exp - 112; // the FP16 exponent field
+    if exp == 255 {
+        sign | 0x7c00 | if man != 0 { 0x200 } else { 0 }
+    } else if e >= 31 {
+        sign | 0x7c00
+    } else if e >= 1 {
+        sign | (((e as u32) << 10) + round(man, 13)) as u16 // a carry out of the fraction raises the exponent
+    } else if e >= -10 {
+        sign | round(man | 0x80_0000, (14 - e) as u32) as u16 // subnormal
+    } else {
+        sign
+    }
+}
+
+/// The value of FP16 bits.
+pub fn f16_value(h: u16) -> f32 {
+    let (exp, man) = ((h >> 10) as u32 & 31, h as u32 & 0x3ff);
+    let v = match exp {
+        0 => man as f32 * (1.0 / 16777216.0),
+        31 => if man == 0 { f32::INFINITY } else { f32::NAN },
+        _ => f32::from_bits((exp + 112) << 23 | man << 13),
+    };
+    if h & 0x8000 != 0 { -v } else { v }
+}
+
+struct Card {
+    dev: i32,
+    name: String,
+    mem: usize,
+    cc: (i32, i32), // compute capability
+    sms: i32,       // multiprocessors
+}
+
+unsafe fn cards(f: &Fns) -> Result<Vec<Card>, String> {
+    let mut n = 0;
+    f.check((f.cuDeviceGetCount)(&mut n), "cuDeviceGetCount")?;
+    let mut all = Vec::new();
+    for i in 0..n {
+        let (mut dev, mut name, mut mem, mut cc, mut sms) = (0, [0u8; 128], 0usize, (0, 0), 0);
+        f.check((f.cuDeviceGet)(&mut dev, i), "cuDeviceGet")?;
+        f.check((f.cuDeviceGetName)(name.as_mut_ptr() as _, 127, dev), "cuDeviceGetName")?;
+        f.check((f.cuDeviceTotalMem_v2)(&mut mem, dev), "cuDeviceTotalMem")?;
+        f.check((f.cuDeviceGetAttribute)(&mut cc.0, ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "cuDeviceGetAttribute")?;
+        f.check((f.cuDeviceGetAttribute)(&mut cc.1, ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev), "cuDeviceGetAttribute")?;
+        f.check((f.cuDeviceGetAttribute)(&mut sms, ATTRIBUTE_MULTIPROCESSOR_COUNT, dev), "cuDeviceGetAttribute")?;
+        let end = name.iter().position(|&b| b == 0).unwrap_or(0);
+        all.push(Card { dev, name: String::from_utf8_lossy(&name[..end]).into_owned(), mem, cc, sms });
+    }
+    Ok(all)
+}
+
+/// The CUDA devices on this computer (for `finch info`): "index: name (memory, compute capability)", and the CUDA
+/// version the driver implements. Err: why there is none.
+pub fn devices() -> Result<(Vec<String>, String), String> {
+    let f = Fns::open()?;
+    // SAFETY: the driver is initialized; these calls only read
+    unsafe {
+        let mut v = 0;
+        f.check((f.cuDriverGetVersion)(&mut v), "cuDriverGetVersion")?;
+        let list = cards(&f)?.iter().enumerate().map(|(i, c)| format!("{i}: {} ({:.1} GB, compute capability {}.{})", c.name,
+            c.mem as f64 / (1u64 << 30) as f64, c.cc.0, c.cc.1)).collect();
+        Ok((list, format!("driver implements CUDA {}.{}", v / 1000, v % 1000 / 10)))
+    }
+}
+
+/// The cards for several at once (gpus.rs): (index, name, compute capability), best first: as `Gpu::open` picks one
+/// (highest compute capability, then most memory, then the lowest index). Err: why there is none.
+pub fn order() -> Result<Vec<(usize, String, (i32, i32))>, String> {
+    let f = Fns::open()?;
+    // SAFETY: the driver is initialized; these calls only read
+    let all = unsafe { cards(&f)? };
+    let mut list: Vec<usize> = (0..all.len()).collect();
+    list.sort_by_key(|&i| std::cmp::Reverse((all[i].cc, all[i].mem, std::cmp::Reverse(i))));
+    Ok(list.into_iter().map(|i| (i, all[i].name.clone(), all[i].cc)).collect())
+}
+
+/// A context on one card: it owns everything allocated through it (the driver frees it all with the context).
+struct Ctx {
+    f: Fns,
+    ctx: Ptr,
+}
+
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        // SAFETY: the context was created by cuCtxCreate and is destroyed once
+        unsafe { (self.f.cuCtxDestroy_v2)(self.ctx) };
+    }
+}
+
+impl Ctx {
+    unsafe fn alloc(&self, bytes: usize) -> Result<DevPtr, String> {
+        let mut p = 0;
+        self.f.check((self.f.cuMemAlloc_v2)(&mut p, bytes.max(1)), "cuMemAlloc").map_err(|e| format!("{e} ({} MB asked)", bytes >> 20))?;
+        if p % ALIGN as u64 != 0 {
+            return Err("cuMemAlloc: memory that is not aligned to 256 bytes".into()); // the kernels are promised it
+        }
+        Ok(p)
+    }
+    unsafe fn upload<T: Copy>(&self, to: DevPtr, data: &[T]) -> Result<(), String> {
+        self.f.check((self.f.cuMemcpyHtoD_v2)(to, data.as_ptr() as _, std::mem::size_of_val(data)), "cuMemcpyHtoD")
+    }
+    /// `n` values from the card; waits for the kernels queued before.
+    unsafe fn download<T: Copy + Default>(&self, from: DevPtr, n: usize) -> Result<Vec<T>, String> {
+        let mut out = vec![T::default(); n];
+        self.f.check((self.f.cuMemcpyDtoH_v2)(out.as_mut_ptr() as _, from, n * std::mem::size_of::<T>()), "cuMemcpyDtoH")?;
+        Ok(out)
+    }
+    /// Makes memory for the blob, zeroed, and copies each of its arrays there straight from where it is (the int8
+    /// matrices: from the mapped weights file); the address of the blob.
+    unsafe fn store(&self, blob: &Blob) -> Result<DevPtr, String> {
+        let p = self.alloc(blob.len)?;
+        self.f.check((self.f.cuMemsetD8_v2)(p, 0, blob.len), "cuMemsetD8")?;
+        for &(at, data) in &blob.parts {
+            self.upload(p + at as u64, data)?;
+        }
+        Ok(p)
+    }
+}
+
+/// Arrays laid out for one allocation, each at a multiple of ALIGN; the arrays themselves are not copied here.
+struct Blob<'a> {
+    len: usize,
+    parts: Vec<(usize, &'a [u8])>,
+}
+
+impl<'a> Blob<'a> {
+    fn new() -> Blob<'a> {
+        Blob { len: 0, parts: Vec::new() }
+    }
+    /// Places the array, followed by `zeros` zero bytes; its offset.
+    fn add_padded<T: Copy>(&mut self, data: &'a [T], zeros: usize) -> u64 {
+        let at = self.len;
+        // SAFETY: plain numbers viewed as bytes
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data)) };
+        if !bytes.is_empty() {
+            self.parts.push((at, bytes));
+        }
+        self.len = (at + bytes.len() + zeros).next_multiple_of(ALIGN);
+        at as u64
+    }
+    fn add<T: Copy>(&mut self, data: &'a [T]) -> u64 {
+        self.add_padded(data, 0)
+    }
+    fn linear(&mut self, l: &'a Linear) -> Lin {
+        Lin { w: self.add(&l.w[..]), scale: self.add(&l.scale), bias: self.add(&l.bias), n_in: l.n_in as u32, n_out: l.n_out as u32, w16: 0 }
+    }
+    /// The linear layer with `extra` zero rows after its outputs.
+    fn linear_padded(&mut self, l: &'a Linear, extra: usize) -> Lin {
+        Lin { w: self.add_padded(&l.w[..], extra * l.n_in), scale: self.add_padded(&l.scale, 4 * extra), bias: self.add_padded(&l.bias, 4 * extra),
+              n_in: l.n_in as u32, n_out: (l.n_out + extra) as u32, w16: 0 }
+    }
+    fn norm(&mut self, n: &'a Norm) -> Nrm {
+        Nrm { gain: self.add(&n.gain), bias: self.add(&n.bias) }
+    }
+}
+
+/// A linear layer on the card: int8 weights (n_out, n_in), f32 scale and bias. (Offsets in a Blob until `at`.)
+/// `w16`: the weights widened to FP16 once, when the card has room for all of them (`Gpu::resident`); else 0 and
+/// they are widened into the scratch `Gpu::w16` before every use.
+#[derive(Clone, Copy)]
+struct Lin {
+    w: DevPtr,
+    scale: DevPtr,
+    bias: DevPtr,
+    n_in: u32,
+    n_out: u32,
+    w16: DevPtr,
+}
+
+#[derive(Clone, Copy)]
+struct Nrm {
+    gain: DevPtr,
+    bias: DevPtr,
+}
+
+impl Lin {
+    fn at(self, base: DevPtr) -> Lin {
+        Lin { w: self.w + base, scale: self.scale + base, bias: self.bias + base, ..self }
+    }
+}
+
+impl Nrm {
+    fn at(self, base: DevPtr) -> Nrm {
+        Nrm { gain: self.gain + base, bias: self.bias + base }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Layer {
+    ln1: Nrm,
+    qkv: Lin,
+    out: Lin,
+    ln2: Nrm,
+    fc1: Lin,
+    fc2: Lin,
+}
+
+/// The inputs of one pass (DESIGN.md, "Data on the card"): whole proteins, their windows concatenated.
+pub struct Batch {
+    pub ids: Vec<u32>,     // token ids: every window as <cls> residues <eos>
+    pub pos: Vec<u16>,     // position of each token in its window
+    pub win: Vec<u32>,     // first token of each window
+    pub tok_res: Vec<u32>, // residue row each token blends into
+    pub tok_w: Vec<f32>,   // ... and its weight (cls, eos: 0)
+    pub res: Vec<u32>,     // first residue row of each protein, and the number of rows
+}
+
+impl Batch {
+    pub fn new() -> Batch {
+        Batch { ids: Vec::new(), pos: Vec::new(), win: Vec::new(), tok_res: Vec::new(), tok_w: Vec::new(), res: vec![0] }
+    }
+    /// Adds a protein: its residues' tokens, and its windows as (first residue, blend weight of each of the window's
+    /// residues).
+    pub fn add(&mut self, m: &Model, tokens: &[u32], windows: &[(usize, Vec<f32>)]) {
+        let first = self.res[self.res.len() - 1];
+        let row = |i: usize| first + i as u32;
+        for (start, weights) in windows {
+            let n = weights.len();
+            self.win.push(self.ids.len() as u32);
+            self.ids.push(m.cls);
+            self.ids.extend_from_slice(&tokens[*start..start + n]);
+            self.ids.push(m.eos);
+            self.pos.extend(0..n as u16 + 2);
+            self.tok_res.push(row(*start));
+            self.tok_res.extend((0..n).map(|i| row(start + i)));
+            self.tok_res.push(row(start + n - 1));
+            self.tok_w.push(0.0);
+            self.tok_w.extend_from_slice(weights);
+            self.tok_w.push(0.0);
+        }
+        self.res.push(row(tokens.len()));
+    }
+    pub fn proteins(&self) -> usize {
+        self.res.len() - 1
+    }
+    /// The batch of proteins `range` of this one alone, as `add` would have made it (gpus.rs halves a batch that
+    /// does not fit on a card). A window belongs to the protein whose residue rows hold its first token's row.
+    pub fn part(&self, range: std::ops::Range<usize>) -> Batch {
+        let (r0, r1) = (self.res[range.start], self.res[range.end]);
+        let mut b = Batch::new();
+        let mut tokens = None::<(usize, usize)>; // the part's tokens: its windows are consecutive
+        for (i, &start) in self.win.iter().enumerate() {
+            let row = self.tok_res[start as usize];
+            if row >= r0 && row < r1 {
+                let end = self.win.get(i + 1).map_or(self.ids.len(), |&e| e as usize);
+                let first = tokens.map_or(start as usize, |t| t.0);
+                b.win.push((start as usize - first) as u32);
+                tokens = Some((first, end));
+            }
+        }
+        if let Some((a, z)) = tokens {
+            b.ids.extend_from_slice(&self.ids[a..z]);
+            b.pos.extend_from_slice(&self.pos[a..z]);
+            b.tok_res.extend(self.tok_res[a..z].iter().map(|&row| row - r0));
+            b.tok_w.extend_from_slice(&self.tok_w[a..z]);
+        }
+        b.res = self.res[range.start..=range.end].iter().map(|&row| row - r0).collect();
+        b
+    }
+}
+
+// the buffers of a pass, in the order of `sizes`
+const IDS: usize = 0;
+const POS: usize = 1;
+const WIN: usize = 2;
+const TOK_RES: usize = 3;
+const TOK_W: usize = 4;
+const RES: usize = 5;
+const H: usize = 6;
+const X: usize = 7;
+const QKV: usize = 8;
+const CTX: usize = 9;
+const FF: usize = 10;
+const HB: usize = 11;
+const POOLED: usize = 12;
+const NORMED: usize = 13;
+const HIDDEN: usize = 14;
+const LOGITS: usize = 15;
+const SCORES: usize = 16;
+const TILES: usize = 17;
+
+pub struct Gpu {
+    pub name: String,
+    pub startup: String, // how long the driver and its context, the kernels, and the weights took
+    c: Ctx,
+    kernels: [[(Kernel, Ptr); 3]; 8], // per entry point: the table's two kernels in the loaded set, the reference kernel
+    sms: u32,             // the card's multiprocessors
+    force: [bool; 8],     // FINCH_CUDA_REF: run the reference kernel
+    width: usize,
+    ffn: usize,
+    heads: usize,
+    pool_heads: usize,
+    vocab: usize,
+    terms: usize,
+    eps: f32,
+    table: DevPtr, // embeddings, FP16
+    cos: DevPtr,
+    sin: DevPtr,
+    key: DevPtr,
+    layers: Vec<Layer>,
+    final_ln: Nrm,
+    head_ln: Nrm,
+    head_dense: Lin,
+    head_out: Lin,    // its outputs padded to a multiple of 16
+    w16: DevPtr,      // one layer's weights widened to FP16
+    bufs: [DevPtr; 18],
+    tiles: usize,        // tiles of the present batch's attention (attention_tiles)
+    cap: (usize, usize), // tokens and proteins the buffers hold
+    free: usize,         // bytes of card memory left after the weights
+    timers: bool,
+    times: [f64; 10],    // with timers: seconds per entry point, then uploads, downloads
+    calls: [[u32; 3]; 8], // launches of each of `kernels`
+}
+
+impl Gpu {
+    /// Opens a card and uploads the weights. `pick`: None = the card with the highest compute capability (then the
+    /// most memory); Some(text) = the card with that index, or whose name contains the text.
+    pub fn open(m: &Model, pick: Option<&str>) -> Result<Gpu, String> {
+        let (w, hd) = (m.width, m.head_dim);
+        let sizes = [w, m.ffn, m.head_dense.n_out, m.head_dense.n_in];
+        if w == 0 || sizes.iter().any(|s| s % 16 != 0) || hd % 2 != 0 || hd > 64 || m.heads * hd != w || m.cos.len() != 1024 * hd / 2 || m.window + 2 > 1024 {
+            return Err("the CUDA backend needs layer widths that are multiples of 16 and a head size of 64 at most".into());
+        }
+        let timers = std::env::var_os("FINCH_TIMERS").is_some();
+        let start = Instant::now();
+        let f = Fns::open()?;
+        // SAFETY: the driver is called as cuda.h documents; `c` owns the context and everything in it, and all calls
+        // are made on this thread, where the new context is current
+        unsafe {
+            let mut all = cards(&f)?;
+            let index = match pick {
+                Some(text) => {
+                    let lower = text.to_lowercase();
+                    text.parse().ok().filter(|&i: &usize| i < all.len()).or_else(|| all.iter().position(|c| c.name.to_lowercase().contains(&lower)))
+                        .ok_or_else(|| format!("no CUDA device matches {text}"))?
+                }
+                None => (0..all.len()).max_by_key(|&i| (all[i].cc, all[i].mem, std::cmp::Reverse(i))).ok_or("no CUDA device on this computer")?,
+            };
+            let card = all.swap_remove(index);
+            let mut ctx = null_mut();
+            f.check((f.cuCtxCreate_v2)(&mut ctx, if timers { CTX_SCHED_SPIN } else { CTX_SCHED_BLOCKING_SYNC }, card.dev), "cuCtxCreate")?;
+            let c = Ctx { f, ctx };
+
+            // the kernels: the set for this card first, then the other one, each as a whole
+            let (context, start) = (start.elapsed().as_secs_f64(), Instant::now());
+            let order = match std::env::var("FINCH_CUDA_SET").ok().and_then(|s| SETS.iter().position(|&n| n == s)) {
+                Some(set) => vec![set],
+                None => if card.cc == (9, 0) { vec![0, 1] } else { vec![1, 0] },
+            };
+            let (mut loaded, mut errors) = (None, Vec::new());
+            for set in order {
+                match load(&c, set, card.cc) {
+                    Ok(funcs) => {
+                        loaded = Some((set, funcs));
+                        break;
+                    }
+                    Err(e) => errors.push(e),
+                }
+            }
+            let (set, funcs) = loaded.ok_or_else(|| format!("{}: {}", card.name, errors.join("; ")))?;
+            let (kernels, start) = (start.elapsed().as_secs_f64(), Instant::now());
+            let refs = std::env::var("FINCH_CUDA_REF").unwrap_or_default();
+            let force = std::array::from_fn(|e| refs == "1" || refs.split(',').any(|n| n == ENTRIES[e]));
+
+            // the weights: model-wide tables in one allocation, then one per layer, then the head
+            let embed: Vec<u16> = m.embed.iter().map(|&x| f16_bits(x)).collect();
+            let mut blob = Blob::new();
+            let (table, cos, sin, key) = (blob.add(&embed), blob.add(&m.cos), blob.add(&m.sin), blob.add(&m.pool));
+            let (final_ln, head_ln) = (blob.norm(&m.final_ln), blob.norm(&m.head_ln));
+            let base = c.store(&blob)?;
+            let mut layers = Vec::new();
+            for l in &m.layers {
+                let mut blob = Blob::new();
+                let layer = (blob.norm(&l.ln1), blob.linear(&l.qkv), blob.linear(&l.out), blob.norm(&l.ln2), blob.linear(&l.fc1), blob.linear(&l.fc2));
+                let at = c.store(&blob)?;
+                layers.push(Layer { ln1: layer.0.at(at), qkv: layer.1.at(at), out: layer.2.at(at), ln2: layer.3.at(at), fc1: layer.4.at(at), fc2: layer.5.at(at) });
+            }
+            // the last layer's outputs padded to a multiple of 16 with zero rows (their logits are 0, and dropped)
+            let terms = m.terms.len();
+            let extra = terms.next_multiple_of(16) - terms;
+            let mut blob = Blob::new();
+            let head = (blob.linear(&m.head_dense), blob.linear_padded(&m.head_out, extra));
+            let at = c.store(&blob)?;
+            let widest = m.layers.iter().flat_map(|l| [&l.qkv, &l.out, &l.fc1, &l.fc2]).map(|l| (l.n_out + SLACK) * l.n_in)
+                .chain([(m.head_dense.n_out + SLACK) * m.head_dense.n_in, (terms + extra + SLACK) * m.head_out.n_in]).max().unwrap_or(0);
+            let w16 = c.alloc(2 * widest)?;
+            let (mut free, mut total) = (0, 0);
+            c.f.check((c.f.cuMemGetInfo_v2)(&mut free, &mut total), "cuMemGetInfo")?;
+            if std::env::var_os("FINCH_DEBUG").is_some() {
+                eprintln!("{}: kernels {}, {} MB of {} MB free after the weights", card.name, SETS[set], free >> 20, total >> 20);
+            }
+            let startup = format!("driver and context {context:.2} s, kernels {kernels:.2} s, weights to the card {:.2} s", start.elapsed().as_secs_f64());
+            let mut g = Gpu { name: format!("{} (CUDA)", card.name), startup, c, kernels: funcs, sms: card.sms.max(1) as u32, force, width: w, ffn: m.ffn, heads: m.heads,
+                pool_heads: m.pool_heads, vocab: m.embed.len() / w, terms, eps: m.eps, table: base + table, cos: base + cos, sin: base + sin,
+                key: base + key, layers, final_ln: final_ln.at(base), head_ln: head_ln.at(base), head_dense: head.0.at(at), head_out: head.1.at(at),
+                w16, bufs: [0; 18], tiles: 0, cap: (0, 0), free, timers, times: [0.0; 10], calls: [[0; 3]; 8] };
+            g.resident(total)?;
+            g.reserve(g.batch_tokens(), 64)?;
+            Ok(g)
+        }
+    }
+
+    /// Keeps every linear layer's weights on the card as FP16 (widened once, here) when they fit with room to spare:
+    /// the full batch's buffers and a margin (1 GB, a tenth of the card or the buffers again, whichever is most) must
+    /// remain free.
+    /// Otherwise (small cards, FINCH_CUDA_RESIDENT=0) the weights are widened into `w16` before every use.
+    unsafe fn resident(&mut self, total: usize) -> Result<(), String> {
+        let bytes = |l: &Lin| (2 * (l.n_out as usize + SLACK) * l.n_in as usize).next_multiple_of(ALIGN);
+        let lins: Vec<Lin> = self.layers.iter().flat_map(|l| [l.qkv, l.out, l.fc1, l.fc2]).chain([self.head_dense, self.head_out]).collect();
+        let need: usize = lins.iter().map(bytes).sum();
+        let buffers: usize = self.sizes(BATCH_TOKENS, BATCH_PROTEINS).iter().sum();
+        // batch_tokens() takes half of what is free afterwards: the margin is at least the buffers, so the batch stays whole
+        let margin = (1usize << 30).max(total / 10).max(buffers);
+        let wanted = std::env::var("FINCH_CUDA_RESIDENT").map_or(true, |v| v != "0");
+        let fits = need + buffers + margin <= self.free;
+        if std::env::var_os("FINCH_DEBUG").is_some() {
+            eprintln!("FP16 weights: {} MB, {} (free {} MB, batch buffers {} MB, margin {} MB)", need >> 20,
+                if wanted && fits { "kept on the card" } else { "widened before every use" }, self.free >> 20, buffers >> 20, margin >> 20);
+        }
+        if !(wanted && fits) {
+            return Ok(());
+        }
+        let mut at = self.c.alloc(need)?;
+        let mut all: Vec<&mut Lin> = self.layers.iter_mut().flat_map(|l| [&mut l.qkv, &mut l.out, &mut l.fc1, &mut l.fc2]).collect();
+        all.push(&mut self.head_dense);
+        all.push(&mut self.head_out);
+        for l in all {
+            l.w16 = at;
+            at += bytes(l) as u64;
+        }
+        let lins: Vec<Lin> = self.layers.iter().flat_map(|l| [l.qkv, l.out, l.fc1, l.fc2]).chain([self.head_dense, self.head_out]).collect();
+        for l in lins {
+            let n = (l.n_out * l.n_in) as usize;
+            self.launch(WIDEN, n, 1, &[l.w, l.w16], &[n as u32], None)?;
+        }
+        self.c.f.check((self.c.f.cuCtxSynchronize)(), "widen")?;
+        (self.times, self.calls) = ([0.0; 10], [[0; 3]; 8]); // start-up work: not booked with the passes
+        let (mut free, mut all) = (0, 0);
+        self.c.f.check((self.c.f.cuMemGetInfo_v2)(&mut free, &mut all), "cuMemGetInfo")?;
+        self.free = free;
+        Ok(())
+    }
+
+    /// Bytes of each buffer of a pass of `t` tokens and `p` proteins, in the order of the buffer constants.
+    fn sizes(&self, t: usize, p: usize) -> [usize; 18] {
+        let (w, e, terms) = (self.width, (1 + self.pool_heads) * self.width, self.head_out.n_out as usize);
+        let rows = |n: usize, cols: usize| 2 * (n + SLACK) * cols;
+        [4 * t, 2 * t, 4 * (t + 1), 4 * t, 4 * t, 4 * (p + 1), rows(t, w), rows(t, w), rows(t, 3 * w), rows(t, w), rows(t, self.ffn), rows(t, w),
+         rows(p, e), rows(p, e), rows(p, self.head_dense.n_out as usize), rows(p, terms), 4 * p * terms, 8 * t]
+    }
+
+    /// Tokens per batch: BATCH_TOKENS, or what half of the card's free memory holds (a window at least).
+    pub fn batch_tokens(&self) -> usize {
+        let per_token = self.sizes(1024, 0).iter().sum::<usize>() / 1024;
+        (self.free / 2 / per_token).clamp(1024, BATCH_TOKENS)
+    }
+
+    /// Makes the buffers hold `t` tokens and `p` proteins.
+    unsafe fn reserve(&mut self, t: usize, p: usize) -> Result<(), String> {
+        if t > self.cap.0 || p > self.cap.1 {
+            for b in self.bufs {
+                if b != 0 {
+                    self.c.f.check((self.c.f.cuMemFree_v2)(b), "cuMemFree")?;
+                }
+            }
+            let cap = (t.max(self.cap.0), p.max(self.cap.1));
+            (self.bufs, self.cap) = ([0; 18], (0, 0));
+            for (i, bytes) in self.sizes(cap.0, cap.1).into_iter().enumerate() {
+                self.bufs[i] = self.c.alloc(bytes)?;
+            }
+            self.cap = cap;
+        }
+        Ok(())
+    }
+
+    /// Queues entry point `e` over the extents (x, y) with these arguments: the pointers, then the sizes, then
+    /// layernorm's eps, as in DESIGN.md. With timers it waits for the kernel and books its time.
+    unsafe fn launch(&mut self, e: usize, x: usize, y: usize, pointers: &[DevPtr], sizes: &[u32], eps: Option<f32>) -> Result<(), String> {
+        let which = if self.force[e] { 2 } else { (0..2).find(|&i| (self.kernels[e][i].0.usable)(sizes)).unwrap_or(2) };
+        let (k, func) = self.kernels[e][which];
+        self.calls[e][which] += 1;
+        let blocks = |n: usize, per: u32| if per == 0 { 1 } else { n.div_ceil(per as usize).max(1) as u32 };
+        let mut grid = if k.tiled { ((self.tiles * y) as u32, 1) } else { (blocks(x, k.per.0), blocks(y, k.per.1)) };
+        // every argument in a 64-bit slot: the driver reads as many bytes as the kernel's parameter has (little-endian)
+        let mut slots: Vec<u64> = pointers.iter().copied().chain(sizes.iter().map(|&s| s as u64)).chain(eps.map(|x| x.to_bits() as u64)).collect();
+        let mut args: Vec<*mut c_void> = slots.iter_mut().map(|s| s as *mut u64 as *mut c_void).collect();
+        let start = Instant::now();
+        let mut maps = [TMap([0; 16]); 4];
+        if k.maps {
+            // linear_sm90.cu: X, Wt, R and Y as tensor maps of (address, rows, row length), with the rows a copy takes
+            // the fewest blocks that leave no block more tiles than one block per multiprocessor would
+            let tiles = grid.0 * grid.1;
+            grid = (tiles.div_ceil(tiles.div_ceil(self.sms)), 1);
+            let (n, n_in, n_out) = (sizes[0] as u64, sizes[1] as u64, sizes[2] as u64);
+            let tensors = [(pointers[0], n, n_in, 128u32), (pointers[1], n_out, n_in, 256), (pointers[4], n, n_out, 64), (pointers[5], n, n_out, 64)];
+            for (map, (address, rows, cols, box_rows)) in maps.iter_mut().zip(tensors) {
+                if address != 0 {
+                    let r = (self.c.f.cuTensorMapEncodeTiled)(map, TENSOR_MAP_DATA_TYPE_FLOAT16, 2, address as *mut c_void, [cols, rows].as_ptr(), [2 * cols].as_ptr(),
+                        [64, box_rows].as_ptr(), [1u32, 1].as_ptr(), 0, TENSOR_MAP_SWIZZLE_128B, 0, 0);
+                    self.c.f.check(r, "cuTensorMapEncodeTiled")?;
+                }
+                args.push(map as *mut TMap as *mut c_void); // passed by value: the driver copies the 128 bytes
+            }
+        }
+        let r = (self.c.f.cuLaunchKernel)(func, grid.0, grid.1, 1, k.block.0, k.block.1, 1, k.shared, null_mut(), args.as_mut_ptr(), null_mut());
+        self.c.f.check(r, ENTRIES[e])?;
+        if self.timers {
+            self.c.f.check((self.c.f.cuCtxSynchronize)(), ENTRIES[e])?;
+            self.times[e] += start.elapsed().as_secs_f64();
+        }
+        Ok(())
+    }
+
+    unsafe fn layernorm(&mut self, from: usize, n: &Nrm, to: usize, rows: usize, width: usize, eps: f32) -> Result<(), String> {
+        self.launch(LAYERNORM, rows, width, &[self.bufs[from], n.gain, n.bias, self.bufs[to]], &[rows as u32, width as u32], Some(eps))
+    }
+
+    /// to = act(from x l) (+ `residual`), over `rows` rows; the weights are widened into w16 first unless they are
+    /// kept on the card as FP16.
+    unsafe fn linear(&mut self, from: usize, l: &Lin, act: u32, residual: Option<usize>, to: usize, rows: usize) -> Result<(), String> {
+        let w16 = if l.w16 != 0 {
+            l.w16
+        } else {
+            let n = (l.n_out * l.n_in) as usize;
+            self.launch(WIDEN, n, 1, &[l.w, self.w16], &[n as u32], None)?;
+            self.w16
+        };
+        let r = residual.map_or(0, |b| self.bufs[b]);
+        self.launch(LINEAR, rows, l.n_out as usize, &[self.bufs[from], w16, l.scale, l.bias, r, self.bufs[to]], &[rows as u32, l.n_in, l.n_out, act], None)
+    }
+
+    /// The scores (proteins x terms, before the ontology) of a batch. `tap` is given only when the intermediate
+    /// tensors are wanted (--dump): it sees "emb", every "layerNN", "final_ln" (tokens x width), "pooled" and "logits"
+    /// (one row per protein), as FP32.
+    pub fn forward(&mut self, b: &Batch, mut tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<Vec<f32>, String> {
+        let (t, s, p, r) = (b.ids.len(), b.win.len(), b.proteins(), b.res[b.res.len() - 1] as usize);
+        // FINCH_CUDA_OOM_TOKENS=N (testing, as FINCH_CUDA_FAIL): a batch of more than N tokens runs out of memory
+        if std::env::var("FINCH_CUDA_OOM_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| t > n) {
+            return Err(format!("forward: out of GPU memory ({t} tokens; FINCH_CUDA_OOM_TOKENS)"));
+        }
+        let (w, terms16) = (self.width, self.head_out.n_out as usize);
+        let e = (1 + self.pool_heads) * w;
+        let mut win = b.win.clone();
+        win.push(t as u32);
+        // what the kernels rely on: tokens in the vocabulary, windows of 1024 tokens at most, every residue row
+        // covered by 1 to 8 tokens
+        let mut cover = vec![0u8; r];
+        for (&row, &weight) in b.tok_res.iter().zip(&b.tok_w) {
+            if weight != 0.0 && (row as usize) < r {
+                cover[row as usize] = cover[row as usize].saturating_add(1);
+            }
+        }
+        if t == 0 || b.ids.iter().any(|&id| id as usize >= self.vocab) || win.windows(2).any(|x| x[1] <= x[0] || x[1] - x[0] > 1024)
+            || b.tok_res.iter().any(|&row| row as usize >= r) || cover.iter().any(|&n| n == 0 || n > 8) || b.res.windows(2).any(|x| x[1] <= x[0]) {
+            return Err("a batch the CUDA kernels cannot take (tokens, windows or blend rows out of range)".into());
+        }
+        // SAFETY: as in open; every buffer holds what the kernels are told to read and write (reserve)
+        unsafe {
+            self.reserve(t, p)?;
+            let start = Instant::now();
+            self.c.upload(self.bufs[IDS], &b.ids)?;
+            self.c.upload(self.bufs[POS], &b.pos)?;
+            self.c.upload(self.bufs[WIN], &win)?;
+            self.c.upload(self.bufs[TOK_RES], &b.tok_res)?;
+            self.c.upload(self.bufs[TOK_W], &b.tok_w)?;
+            self.c.upload(self.bufs[RES], &b.res)?;
+            let tiles = attention_tiles(&win);
+            self.c.upload(self.bufs[TILES], &tiles)?;
+            self.tiles = tiles.len() / 2;
+            self.times[8] += start.elapsed().as_secs_f64();
+            // a tapped tensor: `rows` rows of the first `keep` of `cols` FP16 columns
+            let mut tap = |g: &mut Gpu, name: &str, buffer: usize, rows: usize, cols: usize, keep: usize| -> Result<(), String> {
+                if let Some(tap) = tap.as_mut() {
+                    let half: Vec<u16> = g.c.download(g.bufs[buffer], rows * cols)?;
+                    let x: Vec<f32> = half.chunks_exact(cols).flat_map(|row| row[..keep].iter().map(|&h| f16_value(h))).collect();
+                    tap(name, &x);
+                }
+                Ok(())
+            };
+            let bufs = self.bufs;
+            self.launch(EMBED, t, w, &[bufs[IDS], self.table, bufs[H]], &[t as u32, w as u32], None)?;
+            tap(self, "emb", H, t, w, w)?;
+            for i in 0..self.layers.len() {
+                let Layer { ln1, qkv, out, ln2, fc1, fc2 } = self.layers[i];
+                self.layernorm(H, &ln1, X, t, w, self.eps)?;
+                self.linear(X, &qkv, 0, None, QKV, t)?;
+                self.launch(ATTENTION, t, self.heads, &[bufs[QKV], bufs[POS], bufs[WIN], self.cos, self.sin, bufs[CTX], bufs[TILES]], &[t as u32, s as u32, w as u32, self.heads as u32], None)?;
+                self.linear(CTX, &out, 0, Some(H), H, t)?;
+                self.layernorm(H, &ln2, X, t, w, self.eps)?;
+                self.linear(X, &fc1, 1, None, FF, t)?;
+                self.linear(FF, &fc2, 0, Some(H), H, t)?;
+                tap(self, &format!("layer{i:02}"), H, t, w, w)?;
+            }
+            let (final_ln, head_ln, dense, out) = (self.final_ln, self.head_ln, self.head_dense, self.head_out);
+            self.layernorm(H, &final_ln, X, t, w, self.eps)?;
+            tap(self, "final_ln", X, t, w, w)?;
+            self.launch(BLEND, r, w, &[bufs[X], bufs[TOK_RES], bufs[TOK_W], bufs[HB]], &[t as u32, r as u32, w as u32], None)?;
+            self.launch(POOL, p, e, &[bufs[HB], bufs[RES], self.key, bufs[POOLED]], &[p as u32, w as u32, self.pool_heads as u32], None)?;
+            tap(self, "pooled", POOLED, p, e, e)?;
+            self.layernorm(POOLED, &head_ln, NORMED, p, e, 1e-5)?;
+            self.linear(NORMED, &dense, 2, None, HIDDEN, p)?;
+            self.linear(HIDDEN, &out, 0, None, LOGITS, p)?;
+            tap(self, "logits", LOGITS, p, terms16, self.terms)?;
+            self.launch(SIGMOID, p * terms16, 1, &[bufs[LOGITS], bufs[SCORES]], &[(p * terms16) as u32], None)?;
+            let start = Instant::now();
+            let scores: Vec<f32> = self.c.download(bufs[SCORES], p * terms16)?;
+            self.times[9] += start.elapsed().as_secs_f64();
+            Ok(scores.chunks_exact(terms16).flat_map(|row| row[..self.terms].iter().copied()).collect())
+        }
+    }
+}
+
+/// Loads the kernel files a set uses and looks up the entry points: per entry, the table's two kernels and the
+/// reference.
+/// Loads the set's kernels: its machine code where it is for this card (`cc`: compute capability; FINCH_CUDA_PTX=1:
+/// never), else (or if the driver rejects it) its PTX text.
+unsafe fn load(c: &Ctx, set: usize, cc: (i32, i32)) -> Result<[[(Kernel, Ptr); 3]; 8], String> {
+    let native = std::env::var("FINCH_CUDA_PTX").map_or(true, |v| v != "1") && if set == 0 { cc == (9, 0) } else { cc.0 == 8 };
+    let mut modules: [Ptr; FILES.len()] = [null_mut(); FILES.len()];
+    let mut funcs = [[(REFERENCE[0], null_mut()); 3]; 8];
+    for (e, entry) in ENTRIES.iter().enumerate() {
+        for (i, k) in [KERNELS[e][set][0], KERNELS[e][set][1], REFERENCE[e]].into_iter().enumerate() {
+            let file = k.file;
+            if modules[file].is_null() {
+                let (image, what) = (&FILES[file].1[set], format!("kernels {} ({})", FILES[file].0, SETS[set]));
+                modules[file] = match native.then(|| c.f.module(image.cubin, &what)) {
+                    Some(Ok(m)) => m,
+                    _ => c.f.module(image.ptx.as_bytes(), &what)?,
+                };
+            }
+            funcs[e][i].0 = k;
+            let name = format!("{entry}\0");
+            let what = format!("{entry} in kernels {} ({})", FILES[file].0, SETS[set]);
+            c.f.check((c.f.cuModuleGetFunction)(&mut funcs[e][i].1, modules[file], name.as_ptr() as _), &what)?;
+            if k.shared > 0 {
+                c.f.check((c.f.cuFuncSetAttribute)(funcs[e][i].1, FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, k.shared as i32), &what)?;
+            }
+        }
+    }
+    Ok(funcs)
+}
+
+impl Drop for Gpu {
+    /// With FINCH_TIMERS: wall time per entry point (each kernel waited for), uploads and the scores' download.
+    /// With FINCH_DEBUG: which kernels ran.
+    fn drop(&mut self) {
+        if std::env::var_os("FINCH_DEBUG").is_some() {
+            let list: Vec<String> = (0..8).map(|e| format!("{}: {}", ENTRIES[e], (0..3).filter(|&i| self.calls[e][i] > 0)
+                .map(|i| format!("{} x {}", FILES[self.kernels[e][i].0.file].0, self.calls[e][i])).collect::<Vec<_>>().join(", "))).collect();
+            eprintln!("CUDA kernels launched: {}", list.join("; "));
+        }
+        if self.timers {
+            for (name, s) in ENTRIES.iter().chain(&["upload", "download"]).zip(self.times) {
+                eprintln!("TIMER cuda_{name} {:.3}", s * 1e3);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_of_a_batch_is_the_batch_of_those_proteins() {
+        let m = Model::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"))).unwrap();
+        let lengths = [5usize, 1, 1022, 1023, 2600, 40, 3, 1500];
+        let seqs: Vec<String> = lengths.iter().enumerate().map(|(i, &n)| (0..n).map(|j| b"ACDEFGHIKLMNPQRSTVWY"[(i * 7 + j * 13) % 20] as char).collect()).collect();
+        let batch_of = |range: std::ops::Range<usize>| {
+            let mut b = Batch::new();
+            for s in &seqs[range] {
+                let windows = crate::seq::windows(s.len(), m.window);
+                let plan: Vec<(usize, Vec<f32>)> = windows.iter().map(|w| w.0).zip(crate::seq::join_weights(&windows)).collect();
+                b.add(&m, &crate::seq::tokens(&m, s), &plan);
+            }
+            b
+        };
+        let all = batch_of(0..seqs.len());
+        for range in [0..1, 0..4, 4..8, 2..3, 3..6, 7..8, 0..8] {
+            let (a, b) = (all.part(range.clone()), batch_of(range.clone()));
+            assert!(a.ids == b.ids && a.pos == b.pos && a.win == b.win && a.tok_res == b.tok_res && a.res == b.res, "part {range:?}");
+            assert!(a.tok_w.iter().map(|x| x.to_bits()).eq(b.tok_w.iter().map(|x| x.to_bits())), "part {range:?}: weights");
+        }
+    }
+
+    #[test]
+    fn attention_tiles_cover_every_token_once() {
+        let lens = [3u32, 1, 127, 128, 129, 300, 2, 64, 64, 1, 1024, 5, 122, 7];
+        let mut win = vec![0u32];
+        for n in lens {
+            win.push(win[win.len() - 1] + n);
+        }
+        let t = attention_tiles(&win);
+        let mut seen = vec![0u8; win[win.len() - 1] as usize];
+        let mut last_keys = u32::MAX;
+        for pair in t.chunks_exact(2) {
+            let (a, n) = (pair[0], pair[1]);
+            assert!(n >= 1 && n <= ATTENTION_ROWS);
+            // the windows the tile touches: one window, or whole short windows only
+            let first = win.iter().rposition(|&w| w <= a).unwrap();
+            let last = win.iter().rposition(|&w| w <= a + n - 1).unwrap();
+            assert!(first == last || (win[first] == a && win[last + 1] == a + n && win[last + 1] - win[first] <= ATTENTION_ROWS));
+            let keys = win[last + 1] - win[first];
+            assert!(keys <= last_keys, "ordered by keys, most first");
+            last_keys = keys;
+            for i in a..a + n {
+                seen[i as usize] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&c| c == 1));
+        assert_eq!(attention_tiles(&[0, 300]), vec![0, 128, 128, 128, 256, 44]);
+        assert_eq!(attention_tiles(&[0, 3, 100, 140]), vec![0, 100, 100, 40]); // windows 3 + 97 packed, then 40
+    }
+
+    #[test]
+    fn f16_rounds_to_nearest_even() {
+        let cases: [(f32, u16); 14] = [(0.0, 0), (1.0, 0x3c00), (-2.0, 0xc000), (65504.0, 0x7bff), (65519.9, 0x7bff), (65520.0, 0x7c00), (1e9, 0x7c00),
+            (1.0 + 1.0 / 2048.0, 0x3c00), (1.0 + 3.0 / 2048.0, 0x3c02), (1.0 + 1.1 / 2048.0, 0x3c01), (5.9604645e-8, 1), (2.9802322e-8, 0),
+            (4.5e-8, 1), (6.1035156e-5, 0x0400)];
+        for (x, bits) in cases {
+            assert_eq!(f16_bits(x), bits, "{x}");
+        }
+        assert_eq!(f16_bits(f32::NEG_INFINITY), 0xfc00);
+        assert!(f16_value(f16_bits(f32::NAN)).is_nan());
+        // every FP16 number survives the round trip; a value just above the midpoint to the next one rounds up
+        for h in 0..=0xffffu16 {
+            let v = f16_value(h);
+            if !v.is_nan() {
+                assert_eq!(f16_bits(v), h);
+                if h & 0x7fff < 0x7bff {
+                    let mid = (v as f64 + f16_value(h + 1) as f64) / 2.0;
+                    assert_eq!(f16_bits((mid * (1.0 + 1e-7)) as f32), h + 1, "{h:#x}");
+                    assert_eq!(f16_bits(mid as f32), h + (h & 1), "{h:#x}");
+                }
+            }
+        }
+    }
+}
