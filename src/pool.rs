@@ -13,7 +13,7 @@
 //!   dropped and the results of its running jobs are recognized and dropped when they arrive.
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -62,9 +62,22 @@ pub struct Pool<J, R> {
     shared: Arc<Shared<J>>,
     results: Receiver<Done<J, R>>,
     alive: Vec<Arc<AtomicBool>>,
+    exited: Arc<AtomicUsize>,
     threads: Vec<JoinHandle<()>>,
     pub names: Vec<String>, // per worker, for messages
     run: u64,
+}
+
+struct AliveGuard {
+    flag: Arc<AtomicBool>,
+    exited: Arc<AtomicUsize>,
+}
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+        self.exited.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
@@ -76,7 +89,7 @@ struct Clear<J>(Arc<Shared<J>>, u64);
 
 impl<J> Drop for Clear<J> {
     fn drop(&mut self) {
-        self.0.queue.lock().unwrap().tasks.retain(|t| t.run != self.1);
+        self.0.queue.lock().unwrap_or_else(|e| e.into_inner()).tasks.retain(|t| t.run != self.1);
     }
 }
 
@@ -89,12 +102,15 @@ impl<J: Send + 'static, R: Send + 'static> Pool<J, R> {
         let (tx, results) = channel();
         let (open_tx, open_rx) = channel();
         let (mut alive, mut threads) = (Vec::new(), Vec::new());
+        let exited = Arc::new(AtomicUsize::new(0));
         for w in 0..n {
             let (shared, tx, open_tx, make) = (shared.clone(), tx.clone(), open_tx.clone(), make.clone());
             let flag = Arc::new(AtomicBool::new(true));
+            let exited_w = exited.clone();
             let fail_at = fail_at.get(w).copied().flatten();
             alive.push(flag.clone());
             threads.push(std::thread::spawn(move || {
+                let _guard = AliveGuard { flag: flag.clone(), exited: exited_w };
                 let made = catch_unwind(AssertUnwindSafe(|| make(w))).unwrap_or_else(|p| Err(panic_text(&*p)));
                 drop(make);
                 let mut work = match made {
@@ -149,7 +165,7 @@ impl<J: Send + 'static, R: Send + 'static> Pool<J, R> {
             infos[w] = Some(info);
         }
         let infos = infos.into_iter().map(|i| i.unwrap_or_else(|| Err("its thread stopped".into()))).collect();
-        (Pool { shared, results, alive, threads, names: (0..n).map(|w| format!("device {w}")).collect(), run: 0 }, infos)
+        (Pool { shared, results, alive, exited, threads, names: (0..n).map(|w| format!("device {w}")).collect(), run: 0 }, infos)
     }
 
     pub fn is_alive(&self, w: usize) -> bool {
@@ -162,8 +178,7 @@ impl<J: Send + 'static, R: Send + 'static> Pool<J, R> {
 
     /// Stops worker `w` (its device is closed on its thread).
     pub fn retire(&mut self, w: usize) {
-        if self.is_alive(w) {
-            self.alive[w].store(false, Ordering::SeqCst);
+        if self.alive[w].swap(false, Ordering::SeqCst) {
             self.shared.push(Task { run: 0, index: 0, only: Some(w), job: None }, true);
         }
     }
@@ -191,8 +206,19 @@ impl<J: Send + 'static, R: Send + 'static> Pool<J, R> {
                 return true;
             }
             if self.alive() == 0 {
-                // the last failures' messages may not have been read yet
-                while let Ok(d) = self.results.recv_timeout(Duration::from_millis(20)) {
+                // Wait until all workers have exited (after sending their final Done message), then drain errors.
+                while self.exited.load(Ordering::SeqCst) < self.alive.len() {
+                    match self.results.recv_timeout(Duration::from_millis(10)) {
+                        Ok(d) => {
+                            if let Err(e) = d.result {
+                                eprintln!("{}: {e}; no card left", self.names[d.worker]);
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                while let Ok(d) = self.results.try_recv() {
                     if let Err(e) = d.result {
                         eprintln!("{}: {e}; no card left", self.names[d.worker]);
                     }
@@ -272,7 +298,7 @@ impl<J: Send + 'static, R: Send + 'static> Pool<J, R> {
 
 impl<J, R> Drop for Pool<J, R> {
     fn drop(&mut self) {
-        self.shared.queue.lock().unwrap().closed = true;
+        self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         self.shared.ready.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();

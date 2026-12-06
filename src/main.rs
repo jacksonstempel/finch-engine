@@ -76,6 +76,7 @@ Scores are propagated up the ontology: a term scores at least as much as its mor
 
 pub(crate) struct Args {
     input: Option<String>,
+    literal_input: bool, // true when `--` preceded the input (never interpret as a subcommand)
     more: Vec<String>, // more input files after the first
     out: Option<PathBuf>,
     top: Option<usize>,
@@ -114,7 +115,7 @@ impl Format {
 }
 
 /// The table being written (FILE.partial until the run is over), removed when finch stops on an error.
-static PARTIAL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static PARTIAL: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 /// A message for people: "No such file or directory (os error 2)" without the system's error number.
 pub fn plain(msg: &str) -> String {
@@ -127,7 +128,7 @@ pub fn plain(msg: &str) -> String {
 fn fail(msg: &str) -> ! {
     let msg = plain(msg);
     eprintln!("finch: {msg}");
-    if let Some(p) = PARTIAL.get() {
+    if let Some(p) = PARTIAL.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = std::fs::remove_file(p);
     }
     if gui::ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -148,15 +149,26 @@ fn written(r: std::io::Result<()>) {
 }
 
 fn parse(argv: &[String]) -> Args {
-    let mut a = Args { input: None, more: Vec::new(), out: None, top: None, min_score: None, no_parents: false, model: None,
+    let mut a = Args { input: None, literal_input: false, more: Vec::new(), out: None, top: None, min_score: None, no_parents: false, model: None,
                        device: "auto".into(), gpus: "auto".into(), threads: 0, isa: "auto".into(), dump: None, scores: None, batch_tokens: 0, format: None };
     let mut it = argv.iter();
+    let mut after_dashdash = false;
     while let Some(arg) = it.next() {
+        if after_dashdash {
+            if a.input.is_none() {
+                a.input = Some(arg.to_string());
+                a.literal_input = true;
+            } else {
+                a.more.push(arg.to_string());
+            }
+            continue;
+        }
         let mut val = || it.next().cloned().unwrap_or_else(|| fail(&format!("{arg} needs a value")));
         fn num<T: std::str::FromStr>(s: String, arg: &str) -> T {
             s.parse().unwrap_or_else(|_| fail(&format!("{arg}: bad value {s}")))
         }
         match arg.as_str() {
+            "--" => after_dashdash = true,
             "-h" | "--help" => {
                 println!("{HELP}");
                 exit(0)
@@ -310,7 +322,7 @@ impl Device {
                     let found_in = t.elapsed().as_secs_f64();
                     found.and_then(|list| {
                         // one card, or --dump (one card's tensors): on this thread, as finch always ran
-                        if list.len() == 1 || args.dump.is_some() { one(&list[0].to_string()) } else { gpus::Gpus::open(m, &list).map(|g| (None, Some(g))) }
+                        if list.len() == 1 || args.dump.is_some() { cuda::Gpu::open_index(m, list[0]).map(|g| (Some(g), None)) } else { gpus::Gpus::open(m, &list).map(|g| (None, Some(g))) }
                     }).map(|(mut one, mut several)| {
                         if let Some(s) = one.as_mut().map(|g| &mut g.startup).or(several.as_mut().map(|g| &mut g.startup)) {
                             *s = format!("finding the cards {found_in:.2} s, {s}");
@@ -322,7 +334,7 @@ impl Device {
             match opened {
                 Ok((Some(g), _)) => {
                     let mut dev = Device { name: g.name.clone(), int16: false, kernels: cpu_kernels(args), gpu: None, cuda: Some(g), gpus: None };
-                    if d != "auto" || passes(tolerance(&dev), check(m, &mut dev, 2)) {
+                    if d != "auto" || (passes(tolerance(&dev), check(m, &mut dev, 2)) && dev.cuda.is_some()) {
                         return dev;
                     }
                     eprintln!("{} does not reproduce the reference scores; not using it", dev.name);
@@ -367,7 +379,7 @@ impl Device {
                         if d != "auto" {
                             return dev;
                         }
-                        if !passes(tolerance(&dev), check(m, &mut dev, 2)) {
+                        if !passes(tolerance(&dev), check(m, &mut dev, 2)) || dev.gpu.is_none() {
                             eprintln!("{} does not reproduce the reference scores; using the CPU", dev.name);
                             return cpu(args);
                         }
@@ -411,6 +423,7 @@ impl Device {
                     // a GPU that fails mid-run (driver reset, out of memory): finish on the CPU
                     eprintln!("{}: {e}; continuing on the CPU", self.name);
                     self.gpu = None;
+                    self.int16 = true;
                     self.name = "CPU".to_string();
                 }
             }
@@ -507,19 +520,16 @@ fn run_cuda(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: O
             }
             Err(e) if e.contains("out of GPU memory") && dump.is_none() => {
                 // one protein too long for the card's memory (a batch of its own): it alone on the CPU (the CPU
-                // kernels the device keeps), the rest on the card
+                // kernels the device keeps), the rest on the card; unwind-safe so GUI cancel keeps `dev.cuda`
                 eprintln!("{}: {e}; protein {} ({} residues) does not fit on the card: computing it on the CPU", dev.name, k + 1, seqs[k].chars().count());
-                let card = dev.cuda.take();
-                let cpu_budget = dev.budget();
-                run(m, dev, &seqs[k..k + 1], cpu_budget, None, &mut |_, s| emit(k, s));
-                dev.cuda = card;
+                on_cpu(m, &mut dev.kernels, &seqs[k], &mut |s| emit(k, s));
                 k += 1;
                 continue;
             }
             Err(e) => {
                 // a card that fails mid-run (driver reset, out of memory): finish on the CPU
                 eprintln!("{}: {e}; continuing on the CPU", dev.name);
-                (dev.cuda, dev.name) = (None, "CPU".to_string());
+                (dev.cuda, dev.int16, dev.name) = (None, true, "CPU".to_string());
                 return k;
             }
         };
@@ -580,7 +590,7 @@ fn run_gpus(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, emit: &
         return seqs.len();
     }
     eprintln!("no CUDA card left; continuing on the CPU");
-    (dev.gpus, dev.name) = (None, "CPU".to_string());
+    (dev.gpus, dev.int16, dev.name) = (None, true, "CPU".to_string());
     done
 }
 
@@ -793,13 +803,18 @@ pub(crate) fn self_test(m: &Model, dev: &mut Device) -> (Vec<TestRow>, (f32, f32
         }).collect();
         return (rows, limit);
     }
+    let orig_name = dev.name.clone();
     let on_card = dev.cuda.is_some();
+    let on_vk = dev.gpu.is_some();
     let result = check(m, dev, usize::MAX);
-    // a card that failed part-way left the rest to the CPU (run_cuda): those scores pass, the card did not
+    // a card that failed part-way left the rest to the CPU: those scores pass, the GPU did not
     if on_card && dev.cuda.is_none() {
-        return (vec![TestRow { name: dev.name.clone(), ok: false, result: Err("the CUDA device failed during the test and the CPU finished it".into()) }], limit);
+        return (vec![TestRow { name: orig_name, ok: false, result: Err("the CUDA device failed during the test and the CPU finished it".into()) }], limit);
     }
-    (vec![TestRow { name: dev.name.clone(), ok: passes(limit, result), result: Ok(result) }], limit)
+    if on_vk && dev.gpu.is_none() {
+        return (vec![TestRow { name: orig_name, ok: false, result: Err("the Vulkan device failed during the test and the CPU finished it".into()) }], limit);
+    }
+    (vec![TestRow { name: orig_name, ok: passes(limit, result), result: Ok(result) }], limit)
 }
 
 /// A test row as the command line prints it (tools/release_check.sh reads these lines).
@@ -904,7 +919,7 @@ fn main() {
         println!("{HELP}");
         exit(2)
     });
-    if command == "info" {
+    if !args.literal_input && command == "info" {
         let rows = info_rows(&args);
         let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
         for (label, value) in &rows {
@@ -912,13 +927,13 @@ fn main() {
         }
         return;
     }
-    if command == "kbench" {
+    if !args.literal_input && command == "kbench" {
         // hidden: speed of the linear kernel alone (no weights file needed)
         let isa = cpu::Isa::select(&args.isa).unwrap_or_else(|e| fail(&e));
         return fast::kbench(args.threads, isa);
     }
     // the input is read and the table opened before the weights, so that a mistyped name is reported at once
-    let builtin = ["test", "bench", "abench"].contains(&command.as_str());
+    let builtin = !args.literal_input && ["test", "bench", "abench"].contains(&command.as_str());
     if builtin && !args.more.is_empty() {
         fail(&format!("unexpected argument {}", args.more[0]));
     }
@@ -939,19 +954,22 @@ fn main() {
             let mut partial = p.clone().into_os_string();
             partial.push(".partial");
             let f = std::fs::File::create(&partial).unwrap_or_else(|e| fail(&format!("{}: {e}", p.display())));
-            let _ = PARTIAL.set(PathBuf::from(partial));
+            *PARTIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(partial));
             Box::new(std::io::BufWriter::new(f))
         }
         None => Box::new(std::io::stdout().lock()),
     };
     let row = |out: &mut Box<dyn Write>, fields: &[&str]| {
-        let quote = |f: &str| if csv && f.contains([',', '"', '\n']) { format!("\"{}\"", f.replace('"', "\"\"")) } else { f.to_string() };
+        let quote = |f: &str| if csv && f.contains([',', '"', '\n', '\r']) { format!("\"{}\"", f.replace('"', "\"\"")) } else { f.to_string() };
         written(writeln!(out, "{}", fields.iter().map(|f| quote(f)).collect::<Vec<_>>().join(if csv { "," } else { "\t" })));
     };
     let finish = |out: Box<dyn Write>| {
         drop(out);
-        if let (Some(p), Some(partial)) = (&file, PARTIAL.get()) {
-            std::fs::rename(partial, p).unwrap_or_else(|e| fail(&format!("{}: {e}", p.display())));
+        let partial = PARTIAL.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let (Some(p), Some(partial)) = (&file, partial) {
+            if let Err(e) = std::fs::rename(&partial, p) {
+                fail(&format!("{}: {e} (completed output left in {})", p.display(), partial.display()));
+            }
         }
     };
     let to_file = args.out.is_some() || args.format.is_some(); // a table (--format alone: to the standard output)
@@ -1047,8 +1065,9 @@ fn main() {
         let chosen = report.select(&ontology, &prop, &raw);
         if json {
             // every protein, in the input's order, with its terms (perhaps none)
-            let terms: Vec<String> = chosen.iter().map(|&j| format!("{{\"go_id\":{},\"go_name\":{},\"score\":{:.4},\"raw_score\":{:.4}}}",
-                gui::json_str(&m.terms[j]), gui::json_str(&m.names[j]), prop[j], raw[j])).collect();
+            let jnum = |x: f32| if x.is_finite() { format!("{x:.4}") } else { "null".into() };
+            let terms: Vec<String> = chosen.iter().map(|&j| format!("{{\"go_id\":{},\"go_name\":{},\"score\":{},\"raw_score\":{}}}",
+                gui::json_str(&m.terms[j]), gui::json_str(&m.names[j]), jnum(prop[j]), jnum(raw[j]))).collect();
             let sep = if format == Format::Json { if p == 0 { "\n" } else { ",\n" } } else { "" };
             written(write!(out, "{sep}{{\"protein_id\":{},\"length\":{len},\"terms\":[{}]}}", gui::json_str(&ids[p]), terms.join(",")));
             if format == Format::Jsonl {

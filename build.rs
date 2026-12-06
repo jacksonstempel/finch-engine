@@ -27,9 +27,13 @@ fn main() {
         assert!(status.success(), "glslc failed on {}", path.display());
         let made = fs::read(&spv).unwrap();
         if fs::read(&kept).ok().as_deref() != Some(&made[..]) {
-            fs::create_dir_all("shaders/spv").unwrap();
-            fs::write(&kept, &made).unwrap();
-            println!("cargo:warning={} refreshed from {}: commit it", kept.display(), path.display());
+            if env::var_os("FINCH_UPDATE_SPV").is_some() {
+                fs::create_dir_all("shaders/spv").unwrap();
+                fs::write(&kept, &made).unwrap();
+                println!("cargo:warning={} refreshed from {}: commit it", kept.display(), path.display());
+            } else {
+                println!("cargo:warning={} differs from {} (run with FINCH_UPDATE_SPV=1 to refresh checked-in SPIR-V)", kept.display(), path.display());
+            }
         }
     }
 }

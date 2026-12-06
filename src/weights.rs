@@ -60,6 +60,15 @@ pub struct Model {
     pub test_scores: Vec<f32>, // (sequences, terms), propagated
 }
 
+fn json_u64(j: &Json) -> Option<u64> {
+    let x = j.num()?;
+    (x.is_finite() && x >= 0.0 && x.fract() == 0.0 && x <= (1u64 << 53) as f64).then_some(x as u64)
+}
+
+fn json_usize(j: &Json) -> Option<usize> {
+    json_u64(j).and_then(|v| usize::try_from(v).ok())
+}
+
 struct Reader {
     map: Arc<Map>,
     base: u64,
@@ -72,18 +81,43 @@ impl Reader {
         if e.get("dtype").and_then(Json::str) != Some(dtype) {
             return Err(format!("tensor {name}: expected {dtype}"));
         }
-        let shape: Vec<usize> = e.get("shape").map(|s| s.arr().iter().filter_map(Json::num).map(|x| x as usize).collect())
-            .unwrap_or_default();
-        let off: Vec<u64> = e.get("data_offsets").map(|s| s.arr().iter().filter_map(Json::num).map(|x| x as u64).collect())
-            .unwrap_or_default();
-        let size = if dtype == "I8" { 1 } else { 4 };
-        if off.len() != 2 || (off[1] - off[0]) as usize != shape.iter().product::<usize>() * size {
+        let shape_arr = match e.get("shape") {
+            Some(Json::Arr(a)) => a,
+            _ => return Err(format!("tensor {name}: bad shape")),
+        };
+        let shape: Vec<usize> = shape_arr
+            .iter()
+            .map(json_usize)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| format!("tensor {name}: bad shape"))?;
+        let off_arr = match e.get("data_offsets") {
+            Some(Json::Arr(a)) if a.len() == 2 => a,
+            _ => return Err(format!("tensor {name}: bad offsets")),
+        };
+        let (a, b) = (
+            json_u64(&off_arr[0]).ok_or_else(|| format!("tensor {name}: bad offsets"))?,
+            json_u64(&off_arr[1]).ok_or_else(|| format!("tensor {name}: bad offsets"))?,
+        );
+        let size: usize = if dtype == "I8" { 1 } else { 4 };
+        let elems = shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| format!("tensor {name}: shape overflow"))?;
+        let expected = elems.checked_mul(size).ok_or_else(|| format!("tensor {name}: shape overflow"))?;
+        let span = b.checked_sub(a).and_then(|d| usize::try_from(d).ok())
+            .ok_or_else(|| format!("tensor {name}: bad offsets"))?;
+        if span != expected {
             return Err(format!("tensor {name}: bad offsets"));
         }
-        Ok((shape, self.base + off[0], (off[1] - off[0]) as usize))
+        let at = self.base.checked_add(a).ok_or_else(|| format!("tensor {name}: bad offsets"))?;
+        Ok((shape, at, span))
     }
     fn bytes(&self, at: u64, n: usize) -> Result<&[u8], String> {
-        self.map.bytes().get(at as usize..at as usize + n).ok_or_else(|| "the weights file is shorter than its header says".to_string())
+        let start = usize::try_from(at).ok();
+        let end = start.and_then(|s| s.checked_add(n));
+        match (start, end) {
+            (Some(s), Some(e)) => self.map.bytes().get(s..e),
+            _ => None,
+        }
+        .ok_or_else(|| "the weights file is shorter than its header says".to_string())
     }
     fn f32(&mut self, name: &str) -> Result<(Vec<usize>, Vec<f32>), String> {
         let (shape, at, n) = self.entry(name, "F32")?;
@@ -98,7 +132,8 @@ impl Reader {
     }
     fn i8(&mut self, name: &str) -> Result<(Vec<usize>, I8s), String> {
         let (shape, at, n) = self.entry(name, "I8")?;
-        let v = I8s::mapped(&self.map, at as usize, n).ok_or("the weights file is shorter than its header says")?;
+        let start = usize::try_from(at).map_err(|_| "the weights file is shorter than its header says")?;
+        let v = I8s::mapped(&self.map, start, n).ok_or("the weights file is shorter than its header says")?;
         Ok((shape, v))
     }
     fn linear(&mut self, name: &str, n_out: usize, n_in: usize) -> Result<Linear, String> {
@@ -134,12 +169,31 @@ fn header(path: &Path) -> Result<(File, u64, Json), String> {
     file.read_exact(&mut text).map_err(|e| format!("{name}: {e}"))?;
     let header = Json::parse(std::str::from_utf8(&text).map_err(|_| format!("{name}: not a weights file"))?)
         .map_err(|_| format!("{name}: not a weights file"))?;
-    let end = match &header {
-        Json::Obj(v) => v.iter().filter_map(|(_, e)| e.get("data_offsets")?.arr().get(1)?.num()).fold(0.0, f64::max) as u64,
+    let mut end = 0u64;
+    match &header {
+        Json::Obj(v) => {
+            for (k, e) in v {
+                if k == "__metadata__" {
+                    continue;
+                }
+                let Some(arr) = e.get("data_offsets").and_then(|o| match o { Json::Arr(a) if a.len() == 2 => Some(a), _ => None }) else {
+                    return Err(format!("{name}: not a weights file"));
+                };
+                let (Some(a), Some(b)) = (json_u64(&arr[0]), json_u64(&arr[1])) else {
+                    return Err(format!("{name}: not a weights file"));
+                };
+                if b < a {
+                    return Err(format!("{name}: not a weights file"));
+                }
+                end = end.max(b);
+            }
+        }
         _ => return Err(format!("{name}: not a weights file")),
-    };
-    if 8 + n + end > size {
-        return Err(cut(8 + n + end));
+    }
+    let need = 8u64.checked_add(n).and_then(|b| b.checked_add(end))
+        .ok_or_else(|| format!("{name}: not a weights file"))?;
+    if need > size {
+        return Err(cut(need));
     }
     Ok((file, n, header))
 }
@@ -158,16 +212,35 @@ impl Model {
             return Err(format!("{}: weights format {} needs a newer finch", path.display(), field("finch_format")?));
         }
         let cfg = Json::parse(field("config")?)?;
-        let int = |k: &str| cfg.get(k).and_then(Json::num).map(|x| x as usize).ok_or_else(|| format!("config: {k} is missing"));
+        let int = |k: &str| cfg.get(k).and_then(json_usize).ok_or_else(|| format!("config: {k} is missing or invalid"));
         let (width, heads, ffn, n_layers) = (int("width")?, int("heads")?, int("ffn")?, int("layers")?);
         let (pool_heads, hidden, n_terms) = (int("pool_heads")?, int("head_hidden")?, int("terms")?);
+        if width == 0 || heads == 0 || width % heads != 0 {
+            return Err(format!("config: invalid width ({width}) or heads ({heads})"));
+        }
         let head_dim = width / heads;
+        if head_dim == 0 || head_dim % 2 != 0 {
+            return Err(format!("config: head_dim ({head_dim}) must be a positive even number"));
+        }
+        if ffn == 0 || hidden == 0 || n_terms == 0 {
+            return Err("config: ffn, head_hidden and terms must be positive".to_string());
+        }
         let vocab: Vec<&str> = cfg.get("vocab").map(|v| v.arr().iter().filter_map(Json::str).collect()).unwrap_or_default();
-        let unk = int("unk")? as u32;
+        if vocab.is_empty() {
+            return Err("config: vocab is empty".to_string());
+        }
+        let tok_id = |k: &str| -> Result<u32, String> {
+            let v = int(k)?;
+            if v >= vocab.len() {
+                return Err(format!("config: {k} ({v}) is out of vocab range ({})", vocab.len()));
+            }
+            u32::try_from(v).map_err(|_| format!("config: {k} out of range"))
+        };
+        let unk = tok_id("unk")?;
         let mut lut = [unk; 128];
         for (i, t) in vocab.iter().enumerate() {
             if t.len() == 1 && t.is_ascii() {
-                lut[t.as_bytes()[0] as usize] = i as u32;
+                lut[t.as_bytes()[0] as usize] = u32::try_from(i).map_err(|_| "config: vocab too large".to_string())?;
             }
         }
         let mut terms = Vec::new();
@@ -192,36 +265,48 @@ impl Model {
         let test_sequences: Vec<String> = field("selftest_sequences")?.split('\n').map(str::to_string).collect();
         let name = cfg.get("name").and_then(Json::str).unwrap_or("model").to_string();
         let eps = cfg.get("ln_eps").and_then(Json::num).unwrap_or(1e-5) as f32;
-        let (window, cls, eos) = (int("window")?, int("cls")? as u32, int("eos")? as u32);
+        if !eps.is_finite() || eps < 0.0 {
+            return Err("config: invalid ln_eps".to_string());
+        }
+        let (window, cls, eos) = (int("window")?, tok_id("cls")?, tok_id("eos")?);
+        if window == 0 || window > 1022 {
+            return Err(format!("config: window ({window}) must be in 1..=1022"));
+        }
 
         let base = 8 + n;
-        let map = Map::open(&file).map_err(|e| format!("{}: {e}", path.display()))?;
+        // SAFETY: weights files are read-only model snapshots; documented in mapped.rs
+        let map = unsafe { Map::open(&file) }.map_err(|e| format!("{}: {e}", path.display()))?;
         let mut r = Reader { map, base, header };
-        let embed = r.vec("embed", vocab.len() * width)?;
-        let mut layers = Vec::with_capacity(n_layers);
+        let embed_len = vocab.len().checked_mul(width).ok_or("config: embed size overflow")?;
+        let embed = r.vec("embed", embed_len)?;
+        let qkv_out = 3usize.checked_mul(width).ok_or("config: width overflow")?;
+        let mut layers = Vec::new();
         for i in 0..n_layers {
             let p = format!("layer.{i}.");
             layers.push(Layer {
                 ln1: r.norm(&(p.clone() + "ln1"), width)?,
-                qkv: r.linear(&(p.clone() + "qkv"), 3 * width, width)?,
+                qkv: r.linear(&(p.clone() + "qkv"), qkv_out, width)?,
                 out: r.linear(&(p.clone() + "out"), width, width)?,
                 ln2: r.norm(&(p.clone() + "ln2"), width)?,
                 fc1: r.linear(&(p.clone() + "fc1"), ffn, width)?,
                 fc2: r.linear(&(p + "fc2"), width, ffn)?,
             });
         }
-        let pooled = (1 + pool_heads) * width;
+        let pooled = pool_heads.checked_add(1).and_then(|k| k.checked_mul(width)).ok_or("config: pool size overflow")?;
+        let pool_len = pool_heads.checked_mul(width).ok_or("config: pool size overflow")?;
+        let rot_len = 1024usize.checked_mul(head_dim / 2).ok_or("config: rotary size overflow")?;
+        let test_len = test_sequences.len().checked_mul(n_terms).ok_or("config: selftest size overflow")?;
         Ok(Model {
             name, width, heads, head_dim, ffn, pool_heads, eps, window, embed, layers,
             final_ln: r.norm("final_ln", width)?,
-            cos: r.vec("rotary.cos", 1024 * head_dim / 2)?,
-            sin: r.vec("rotary.sin", 1024 * head_dim / 2)?,
-            pool: r.vec("pool", pool_heads * width)?,
+            cos: r.vec("rotary.cos", rot_len)?,
+            sin: r.vec("rotary.sin", rot_len)?,
+            pool: r.vec("pool", pool_len)?,
             head_ln: r.norm("head.ln", pooled)?,
             head_dense: r.linear("head.dense", hidden, pooled)?,
             head_out: r.linear("head.out", n_terms, hidden)?,
             lut, cls, eos, unk, terms, names, edges,
-            test_scores: r.vec("selftest.scores", test_sequences.len() * n_terms)?,
+            test_scores: r.vec("selftest.scores", test_len)?,
             test_sequences,
         })
     }

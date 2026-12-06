@@ -256,10 +256,14 @@ impl Drop for Ctx {
 }
 
 impl Ctx {
+    unsafe fn make_current(&self) -> Result<(), String> {
+        self.f.check((self.f.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")
+    }
     unsafe fn alloc(&self, bytes: usize) -> Result<DevPtr, String> {
         let mut p = 0;
         self.f.check((self.f.cuMemAlloc_v2)(&mut p, bytes.max(1)), "cuMemAlloc").map_err(|e| format!("{e} ({} MB asked)", bytes >> 20))?;
         if p % ALIGN as u64 != 0 {
+            let _ = (self.f.cuMemFree_v2)(p);
             return Err("cuMemAlloc: memory that is not aligned to 256 bytes".into()); // the kernels are promised it
         }
         Ok(p)
@@ -480,13 +484,31 @@ pub struct Gpu {
     calls: [[u32; 3]; 8], // launches of each of `kernels`
 }
 
+enum Pick<'a> {
+    Best,
+    Index(usize),
+    Text(&'a str),
+}
+
 impl Gpu {
     /// Opens a card and uploads the weights. `pick`: None = the card with the highest compute capability (then the
     /// most memory); Some(text) = the card with that index, or whose name contains the text.
     pub fn open(m: &Model, pick: Option<&str>) -> Result<Gpu, String> {
+        Self::open_pick(m, match pick { None => Pick::Best, Some(t) => Pick::Text(t) })
+    }
+
+    /// Opens the card with exact CUDA index `index` (never falls back to substring-matching card names).
+    pub fn open_index(m: &Model, index: usize) -> Result<Gpu, String> {
+        Self::open_pick(m, Pick::Index(index))
+    }
+
+    fn open_pick(m: &Model, pick: Pick<'_>) -> Result<Gpu, String> {
         let (w, hd) = (m.width, m.head_dim);
         let sizes = [w, m.ffn, m.head_dense.n_out, m.head_dense.n_in];
-        if w == 0 || sizes.iter().any(|s| s % 16 != 0) || hd % 2 != 0 || hd > 64 || m.heads * hd != w || m.cos.len() != 1024 * hd / 2 || m.window + 2 > 1024 {
+        if w == 0 || m.ffn == 0 || m.terms.is_empty() || m.embed.is_empty() || m.embed.len() % w != 0
+            || sizes.iter().any(|s| s % 16 != 0) || hd == 0 || hd % 2 != 0 || hd > 64
+            || m.heads * hd != w || m.cos.len() != 1024 * hd / 2 || m.window + 2 > 1024
+        {
             return Err("the CUDA backend needs layer widths that are multiples of 16 and a head size of 64 at most".into());
         }
         let timers = std::env::var_os("FINCH_TIMERS").is_some();
@@ -497,12 +519,13 @@ impl Gpu {
         unsafe {
             let mut all = cards(&f)?;
             let index = match pick {
-                Some(text) => {
+                Pick::Index(i) => (i < all.len()).then_some(i).ok_or_else(|| format!("no CUDA device at index {i}"))?,
+                Pick::Text(text) => {
                     let lower = text.to_lowercase();
                     text.parse().ok().filter(|&i: &usize| i < all.len()).or_else(|| all.iter().position(|c| c.name.to_lowercase().contains(&lower)))
                         .ok_or_else(|| format!("no CUDA device matches {text}"))?
                 }
-                None => (0..all.len()).max_by_key(|&i| (all[i].cc, all[i].mem, std::cmp::Reverse(i))).ok_or("no CUDA device on this computer")?,
+                Pick::Best => (0..all.len()).max_by_key(|&i| (all[i].cc, all[i].mem, std::cmp::Reverse(i))).ok_or("no CUDA device on this computer")?,
             };
             let card = all.swap_remove(index);
             let mut ctx = null_mut();
@@ -602,6 +625,10 @@ impl Gpu {
             self.launch(WIDEN, n, 1, &[l.w, l.w16], &[n as u32], None)?;
         }
         self.c.f.check((self.c.f.cuCtxSynchronize)(), "widen")?;
+        if self.w16 != 0 {
+            let _ = (self.c.f.cuMemFree_v2)(self.w16);
+            self.w16 = 0;
+        }
         (self.times, self.calls) = ([0.0; 10], [[0; 3]; 8]); // start-up work: not booked with the passes
         let (mut free, mut all) = (0, 0);
         self.c.f.check((self.c.f.cuMemGetInfo_v2)(&mut free, &mut all), "cuMemGetInfo")?;
@@ -626,15 +653,28 @@ impl Gpu {
     /// Makes the buffers hold `t` tokens and `p` proteins.
     unsafe fn reserve(&mut self, t: usize, p: usize) -> Result<(), String> {
         if t > self.cap.0 || p > self.cap.1 {
-            for b in self.bufs {
-                if b != 0 {
-                    self.c.f.check((self.c.f.cuMemFree_v2)(b), "cuMemFree")?;
+            let old_cap = self.cap;
+            self.cap = (0, 0);
+            for b in &mut self.bufs {
+                let ptr = std::mem::replace(b, 0);
+                if ptr != 0 {
+                    self.c.f.check((self.c.f.cuMemFree_v2)(ptr), "cuMemFree")?;
                 }
             }
-            let cap = (t.max(self.cap.0), p.max(self.cap.1));
-            (self.bufs, self.cap) = ([0; 18], (0, 0));
+            let cap = (t.max(old_cap.0), p.max(old_cap.1));
             for (i, bytes) in self.sizes(cap.0, cap.1).into_iter().enumerate() {
-                self.bufs[i] = self.c.alloc(bytes)?;
+                match self.c.alloc(bytes) {
+                    Ok(ptr) => self.bufs[i] = ptr,
+                    Err(e) => {
+                        for b in &mut self.bufs[..i] {
+                            let ptr = std::mem::replace(b, 0);
+                            if ptr != 0 {
+                                let _ = (self.c.f.cuMemFree_v2)(ptr);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
             }
             self.cap = cap;
         }
@@ -701,7 +741,15 @@ impl Gpu {
     /// tensors are wanted (--dump): it sees "emb", every "layerNN", "final_ln" (tokens x width), "pooled" and "logits"
     /// (one row per protein), as FP32.
     pub fn forward(&mut self, b: &Batch, mut tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<Vec<f32>, String> {
+        if b.res.len() < 2 || b.res[0] != 0 || b.win.is_empty() || b.win[0] != 0 {
+            return Err("a batch the CUDA kernels cannot take (empty batch, windows or proteins)".into());
+        }
         let (t, s, p, r) = (b.ids.len(), b.win.len(), b.proteins(), b.res[b.res.len() - 1] as usize);
+        if t == 0 || p == 0 || r == 0 || b.pos.len() != t || b.tok_res.len() != t || b.tok_w.len() != t
+            || b.pos.iter().any(|&pos| pos as usize >= 1024)
+        {
+            return Err("a batch the CUDA kernels cannot take (buffer lengths or positions out of range)".into());
+        }
         // FINCH_CUDA_OOM_TOKENS=N (testing, as FINCH_CUDA_FAIL): a batch of more than N tokens runs out of memory
         if std::env::var("FINCH_CUDA_OOM_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| t > n) {
             return Err(format!("forward: out of GPU memory ({t} tokens; FINCH_CUDA_OOM_TOKENS)"));
@@ -718,12 +766,13 @@ impl Gpu {
                 cover[row as usize] = cover[row as usize].saturating_add(1);
             }
         }
-        if t == 0 || b.ids.iter().any(|&id| id as usize >= self.vocab) || win.windows(2).any(|x| x[1] <= x[0] || x[1] - x[0] > 1024)
+        if b.ids.iter().any(|&id| id as usize >= self.vocab) || win.windows(2).any(|x| x[1] <= x[0] || x[1] - x[0] > 1024)
             || b.tok_res.iter().any(|&row| row as usize >= r) || cover.iter().any(|&n| n == 0 || n > 8) || b.res.windows(2).any(|x| x[1] <= x[0]) {
             return Err("a batch the CUDA kernels cannot take (tokens, windows or blend rows out of range)".into());
         }
         // SAFETY: as in open; every buffer holds what the kernels are told to read and write (reserve)
         unsafe {
+            self.c.make_current()?;
             self.reserve(t, p)?;
             let start = Instant::now();
             self.c.upload(self.bufs[IDS], &b.ids)?;
@@ -786,24 +835,35 @@ unsafe fn load(c: &Ctx, set: usize, cc: (i32, i32)) -> Result<[[(Kernel, Ptr); 3
     let native = std::env::var("FINCH_CUDA_PTX").map_or(true, |v| v != "1") && if set == 0 { cc == (9, 0) } else { cc.0 == 8 };
     let mut modules: [Ptr; FILES.len()] = [null_mut(); FILES.len()];
     let mut funcs = [[(REFERENCE[0], null_mut()); 3]; 8];
-    for (e, entry) in ENTRIES.iter().enumerate() {
-        for (i, k) in [KERNELS[e][set][0], KERNELS[e][set][1], REFERENCE[e]].into_iter().enumerate() {
-            let file = k.file;
-            if modules[file].is_null() {
-                let (image, what) = (&FILES[file].1[set], format!("kernels {} ({})", FILES[file].0, SETS[set]));
-                modules[file] = match native.then(|| c.f.module(image.cubin, &what)) {
-                    Some(Ok(m)) => m,
-                    _ => c.f.module(image.ptx.as_bytes(), &what)?,
-                };
-            }
-            funcs[e][i].0 = k;
-            let name = format!("{entry}\0");
-            let what = format!("{entry} in kernels {} ({})", FILES[file].0, SETS[set]);
-            c.f.check((c.f.cuModuleGetFunction)(&mut funcs[e][i].1, modules[file], name.as_ptr() as _), &what)?;
-            if k.shared > 0 {
-                c.f.check((c.f.cuFuncSetAttribute)(funcs[e][i].1, FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, k.shared as i32), &what)?;
+    let res: Result<(), String> = (|| {
+        for (e, entry) in ENTRIES.iter().enumerate() {
+            for (i, k) in [KERNELS[e][set][0], KERNELS[e][set][1], REFERENCE[e]].into_iter().enumerate() {
+                let file = k.file;
+                if modules[file].is_null() {
+                    let (image, what) = (&FILES[file].1[set], format!("kernels {} ({})", FILES[file].0, SETS[set]));
+                    modules[file] = match native.then(|| c.f.module(image.cubin, &what)) {
+                        Some(Ok(m)) => m,
+                        _ => c.f.module(image.ptx.as_bytes(), &what)?,
+                    };
+                }
+                funcs[e][i].0 = k;
+                let name = format!("{entry}\0");
+                let what = format!("{entry} in kernels {} ({})", FILES[file].0, SETS[set]);
+                c.f.check((c.f.cuModuleGetFunction)(&mut funcs[e][i].1, modules[file], name.as_ptr() as _), &what)?;
+                if k.shared > 0 {
+                    c.f.check((c.f.cuFuncSetAttribute)(funcs[e][i].1, FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, k.shared as i32), &what)?;
+                }
             }
         }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        for m in modules {
+            if !m.is_null() {
+                let _ = (c.f.cuModuleUnload)(m);
+            }
+        }
+        return Err(e);
     }
     Ok(funcs)
 }
