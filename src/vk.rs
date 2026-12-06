@@ -1,10 +1,13 @@
-//! The Vulkan compute backend: the encoder (ops::encode) on any GPU with Vulkan 1.1, with no optional feature or
-//! extension. The int8 weights stay int8 on the GPU and are unpacked in the shaders; the arithmetic is FP32.
+//! The Vulkan compute backend: the encoder (ops::encode) with automatic 3-tier linear kernel selection:
+//! - Tier 1 (`CoopMat`): hardware 16x16x16 cooperative matrix (`VK_KHR_cooperative_matrix`), FP16 -> FP32.
+//! - Tier 2 (`F16`): 64x64x32 shared-memory tiled GEMM with FP16 SRAM tiles and FP32 accumulation.
+//! - Tier 3 (`Fp32`): universal Vulkan 1.1 FP32 fallback (no optional feature or extension).
+//! Override via `FINCH_VK_TIER=coopmat|f16|fp32` (or `auto`).
 //!
-//! Five shaders (shaders/*.comp): embed, layernorm, linear, rotary, attention. The activations are five buffers of
-//! `cap` tokens (x, h, qkv, ctx, f as in ops::encode); a forward pass is a list of dispatches over them. Every
-//! dispatch covers a range of token rows, so a pass can be cut anywhere: the dispatches are submitted in groups sized
-//! from the measured speed to take about SUBMIT_SECONDS each, because a GPU job that runs for seconds without
+//! Five shaders (shaders/*.comp): embed, layernorm, linear[_f16|_coopmat], rotary, attention. The activations are
+//! five buffers of `cap` tokens (x, h, qkv, ctx, f as in ops::encode); a forward pass is a list of dispatches over them.
+//! Every dispatch covers a range of token rows, so a pass can be cut anywhere: the dispatches are submitted in groups
+//! sized from the measured speed to take about SUBMIT_SECONDS each, because a GPU job that runs for seconds without
 //! yielding freezes the desktop and gets killed by Windows. On a fast GPU that is a handful of submits per pass.
 //!
 //! Every Vulkan failure is an Err(String): the caller falls back to the CPU or reports it.
@@ -26,13 +29,58 @@ const MIN_BUDGET: f64 = 1e8; // floating-point operations per submit at least
 const ATTENTION_COST: f64 = 3.0; // an attention operation costs about this many linear-layer operations
 const QUERIES: u32 = 256; // timestamp queries per submit (two per dispatch), with FINCH_TIMERS
 
-const LINEAR_GROUP: (usize, usize) = (32, 32); // token rows and outputs per workgroup of linear.comp
+const LINEAR_FP32_GROUP: (usize, usize) = (32, 32); // token rows and outputs per workgroup of linear.comp
+const LINEAR_TILED_GROUP: (usize, usize) = (64, 64); // token rows and outputs per workgroup of linear_f16 / linear_coopmat
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tier {
+    Fp32,    // Tier 3: Vulkan 1.1 FP32 baseline (linear.comp)
+    F16,     // Tier 2: shared-memory tiled FP16 -> FP32 (linear_f16.comp)
+    CoopMat, // Tier 1: 16x16x16 hardware cooperative matrix (linear_coopmat.comp)
+}
+
+impl Tier {
+    const ALL: [Tier; 3] = [Tier::CoopMat, Tier::F16, Tier::Fp32];
+
+    fn parse(s: &str) -> Result<Option<Tier>, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(None),
+            "coopmat" | "tier1" => Ok(Some(Tier::CoopMat)),
+            "f16" | "fp16" | "tier2" => Ok(Some(Tier::F16)),
+            "fp32" | "f32" | "tier3" => Ok(Some(Tier::Fp32)),
+            _ => Err(format!("unknown FINCH_VK_TIER={s} (expected auto, coopmat, f16, fp32)")),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tier::CoopMat => "CoopMat",
+            Tier::F16 => "FP16",
+            Tier::Fp32 => "FP32",
+        }
+    }
+
+    fn group(self) -> (usize, usize) {
+        match self {
+            Tier::Fp32 => LINEAR_FP32_GROUP,
+            Tier::F16 | Tier::CoopMat => LINEAR_TILED_GROUP,
+        }
+    }
+
+    fn linear_spirv(self) -> &'static [u8] {
+        match self {
+            Tier::Fp32 => include_bytes!(concat!(env!("OUT_DIR"), "/linear.spv")),
+            Tier::F16 => include_bytes!(concat!(env!("OUT_DIR"), "/linear_f16.spv")),
+            Tier::CoopMat => include_bytes!(concat!(env!("OUT_DIR"), "/linear_coopmat.spv")),
+        }
+    }
+}
 
 /// The shaders, in the order of `Kind`: (SPIR-V, storage buffers bound, token rows per workgroup in y).
 static SHADERS: [(&[u8], u32, usize); 5] = [
     (include_bytes!(concat!(env!("OUT_DIR"), "/embed.spv")), 3, 1),
     (include_bytes!(concat!(env!("OUT_DIR"), "/layernorm.spv")), 3, 1),
-    (include_bytes!(concat!(env!("OUT_DIR"), "/linear.spv")), 4, LINEAR_GROUP.0),
+    (include_bytes!(concat!(env!("OUT_DIR"), "/linear.spv")), 4, LINEAR_FP32_GROUP.0),
     (include_bytes!(concat!(env!("OUT_DIR"), "/rotary.spv")), 3, 1),
     (include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv")), 3, 32),
 ];
@@ -98,11 +146,35 @@ fn describe(i: usize, p: &Phys) -> String {
     format!("{i}: {} ({kind}, {:.1} GB)", p.name, p.heap as f64 / (1u64 << 30) as f64)
 }
 
-/// What a device's driver offers beyond what the backend uses today (for `finch info`): its Vulkan version, 16-bit
-/// floats in shaders and in buffers, and the extensions that reach matrix hardware or packed arithmetic.
-unsafe fn offers(f: &Fns, p: &Phys) -> String {
+struct Caps {
+    api: u32,
+    ext_f16: bool,
+    ext_mem_model: bool,
+    ext_coopmat: bool,
+    float16: bool,
+    storage16: bool,
+    f16_ok: bool,
+    coop_ok: bool,
+    coop_wg_size: u32,
+    matrix_exts: Vec<String>,
+}
+
+impl Caps {
+    fn supports(&self, tier: Tier) -> bool {
+        match tier {
+            Tier::Fp32 => true,
+            Tier::F16 => self.f16_ok,
+            Tier::CoopMat => self.coop_ok,
+        }
+    }
+
+    fn best_tier(&self) -> Tier {
+        *Tier::ALL.iter().find(|&&t| self.supports(t)).unwrap_or(&Tier::Fp32)
+    }
+}
+
+unsafe fn probe(f: &Fns, p: &Phys) -> Caps {
     let api = p.props.u32(OFF_API_VERSION);
-    // VkExtensionProperties: char name[256], u32 specVersion (260 bytes each)
     let mut n = 0u32;
     let mut names = Vec::new();
     if (f.vkEnumerateDeviceExtensionProperties)(p.pd, null(), &mut n, null_mut()) == 0 && n > 0 {
@@ -115,29 +187,136 @@ unsafe fn offers(f: &Fns, p: &Phys) -> String {
             }
         }
     }
+    let has_ext = |ext: &str| names.iter().any(|s| s == ext);
+    let ext_f16 = has_ext("VK_KHR_shader_float16_int8");
+    let ext_16bit = has_ext("VK_KHR_16bit_storage");
+    let ext_mem_model = has_ext("VK_KHR_vulkan_memory_model");
+    let ext_coopmat = has_ext("VK_KHR_cooperative_matrix");
+
     let wanted = ["cooperative_matrix", "shader_bfloat16", "shader_integer_dot_product"];
-    let mut found: Vec<&str> = names.iter().map(|s| s.as_str()).filter(|s| wanted.iter().any(|w| s.contains(w))).collect();
-    found.sort();
-    // VkPhysicalDeviceFeatures2 { sType, pNext, VkPhysicalDeviceFeatures (55 x u32) } chained to
-    // VkPhysicalDeviceShaderFloat16Int8Features { sType, pNext, shaderFloat16, shaderInt8 } and
-    // VkPhysicalDevice16BitStorageFeatures { sType, pNext, storageBuffer16BitAccess, ... } (Vulkan 1.1 devices)
-    #[repr(C)]
-    struct Chain { stype: u32, next: *mut std::ffi::c_void, flags: [u32; 4] }
-    #[repr(C)]
-    struct Features2 { stype: u32, next: *mut std::ffi::c_void, features: [u32; 56] }
-    let has_f16 = api >= (1 << 22) | (2 << 12) || names.iter().any(|n| n == "VK_KHR_shader_float16_int8");
-    let (mut float16, mut storage16) = (false, false);
-    if api >= (1 << 22) | (1 << 12) {
-        let mut st = Chain { stype: 1000083000, next: null_mut(), flags: [0; 4] };
-        let mut fl = Chain { stype: 1000082000, next: &mut st as *mut Chain as *mut _, flags: [0; 4] };
-        let head: *mut std::ffi::c_void = if has_f16 { &mut fl as *mut Chain as *mut _ } else { &mut st as *mut Chain as *mut _ };
-        let mut f2 = Features2 { stype: 1000059000, next: head, features: [0; 56] };
-        (f.vkGetPhysicalDeviceFeatures2)(p.pd, &mut f2 as *mut Features2 as *mut _);
-        (float16, storage16) = (has_f16 && fl.flags[0] != 0, st.flags[0] != 0);
+    let mut matrix_exts: Vec<String> = names.iter().filter(|s| wanted.iter().any(|w| s.contains(w))).cloned().collect();
+    matrix_exts.sort();
+
+    let (mut float16, mut storage16, mut coop_16x16x16, mut subgroup_ok, mut coop_wg_size) = (false, false, false, false, 0u32);
+    let is_11 = api >= (1 << 22) | (1 << 12);
+    let is_12 = api >= (1 << 22) | (2 << 12);
+    let mut mem_model_ok = false;
+    let mut coop_feature_ok = false;
+
+    if is_11 {
+        let mut st = PhysicalDevice16BitStorageFeatures {
+            sType: STYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, pNext: null_mut(),
+            storageBuffer16BitAccess: 0, uniformAndStorageBuffer16BitAccess: 0, storagePushConstant16: 0, storageInputOutput16: 0,
+        };
+        let mut fl = PhysicalDeviceShaderFloat16Int8Features {
+            sType: STYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, pNext: null_mut(),
+            shaderFloat16: 0, shaderInt8: 0,
+        };
+        let mut mm = PhysicalDeviceVulkanMemoryModelFeatures {
+            sType: STYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES, pNext: null_mut(),
+            vulkanMemoryModel: 0, vulkanMemoryModelDeviceScope: 0, vulkanMemoryModelAvailabilityVisibilityChains: 0,
+        };
+        let mut cm = PhysicalDeviceCooperativeMatrixFeaturesKHR {
+            sType: STYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, pNext: null_mut(),
+            cooperativeMatrix: 0, cooperativeMatrixRobustBufferAccess: 0,
+        };
+
+        let mut head: *mut std::ffi::c_void = &mut st as *mut _ as *mut _;
+        if is_12 || ext_f16 {
+            fl.pNext = head;
+            head = &mut fl as *mut _ as *mut _;
+        }
+        if is_12 || ext_mem_model {
+            mm.pNext = head;
+            head = &mut mm as *mut _ as *mut _;
+        }
+        if ext_coopmat {
+            cm.pNext = head;
+            head = &mut cm as *mut _ as *mut _;
+        }
+        let mut f2 = PhysicalDeviceFeatures2 { sType: STYPE_PHYSICAL_DEVICE_FEATURES_2, pNext: head, features: [0; 55] };
+        (f.vkGetPhysicalDeviceFeatures2)(p.pd, &mut f2);
+
+        float16 = (is_12 || ext_f16) && fl.shaderFloat16 != 0;
+        storage16 = (is_11 || ext_16bit) && st.storageBuffer16BitAccess != 0;
+        mem_model_ok = (is_12 || ext_mem_model) && mm.vulkanMemoryModel != 0;
+        coop_feature_ok = ext_coopmat && cm.cooperativeMatrix != 0;
+
+        let mut sg = PhysicalDeviceSubgroupProperties {
+            sType: STYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, pNext: null_mut(),
+            subgroupSize: 0, supportedStages: 0, supportedOperations: 0, quadOperationsInAllStages: 0,
+        };
+        let mut cm_props = PhysicalDeviceCooperativeMatrixPropertiesKHR {
+            sType: STYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR, pNext: null_mut(),
+            cooperativeMatrixSupportedStages: 0,
+        };
+        let mut phead: *mut std::ffi::c_void = &mut sg as *mut _ as *mut _;
+        if ext_coopmat {
+            cm_props.pNext = phead;
+            phead = &mut cm_props as *mut _ as *mut _;
+        }
+        let mut p2 = PhysicalDeviceProperties2 {
+            sType: STYPE_PHYSICAL_DEVICE_PROPERTIES_2, pNext: phead, properties: Properties([0; 103]),
+        };
+        (f.vkGetPhysicalDeviceProperties2)(p.pd, &mut p2);
+
+        let max_invoc = p.props.u32(OFF_MAX_GROUP_INVOCATIONS);
+        let max_gx = p.props.u32(OFF_MAX_GROUP_SIZE);
+        let sgs = sg.subgroupSize;
+        if (sg.supportedStages & 0x20) != 0 && (sg.supportedOperations & 0x1) != 0 && (4..=64).contains(&sgs) && sgs.is_power_of_two() {
+            let wg = (4 * sgs).clamp(32, 256);
+            if max_invoc >= wg && max_gx >= wg {
+                subgroup_ok = true;
+                coop_wg_size = wg;
+            }
+        }
+
+        if coop_feature_ok && (cm_props.cooperativeMatrixSupportedStages & 0x20) != 0 {
+            if let Some(get_coop) = f.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR {
+                let mut count = 0u32;
+                if get_coop(p.pd, &mut count, null_mut()) == 0 && count > 0 {
+                    let mut list = vec![CooperativeMatrixPropertiesKHR {
+                        sType: STYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR, pNext: null_mut(),
+                        MSize: 0, NSize: 0, KSize: 0, AType: 0, BType: 0, CType: 0, ResultType: 0,
+                        saturatingAccumulation: 0, scope: 0,
+                    }; count as usize];
+                    let r = get_coop(p.pd, &mut count, list.as_mut_ptr());
+                    if r == 0 || r == 5 {
+                        coop_16x16x16 = list[..count as usize].iter().any(|c| {
+                            c.MSize == 16 && c.NSize == 16 && c.KSize == 16
+                                && c.AType == COMPONENT_TYPE_FLOAT16_KHR
+                                && c.BType == COMPONENT_TYPE_FLOAT16_KHR
+                                && c.CType == COMPONENT_TYPE_FLOAT32_KHR
+                                && c.ResultType == COMPONENT_TYPE_FLOAT32_KHR
+                                && c.saturatingAccumulation == 0
+                                && c.scope == SCOPE_SUBGROUP_KHR
+                        });
+                    }
+                }
+            }
+        }
     }
+
+    let max_shared = p.props.u32(OFF_MAX_SHARED_MEMORY);
+    let max_invoc = p.props.u32(OFF_MAX_GROUP_INVOCATIONS);
+    let max_gx = p.props.u32(OFF_MAX_GROUP_SIZE);
+    let max_gy = p.props.u32(OFF_MAX_GROUP_SIZE + 4);
+
+    let f16_ok = float16 && storage16 && max_shared >= 9216 && max_invoc >= 256 && max_gx >= 16 && max_gy >= 16;
+    let coop_ok = coop_feature_ok && float16 && mem_model_ok && coop_16x16x16 && subgroup_ok && max_shared >= 14336;
+
+    Caps { api, ext_f16, ext_mem_model, ext_coopmat, float16, storage16, f16_ok, coop_ok, coop_wg_size, matrix_exts }
+}
+
+/// What a device's driver offers (for `finch info`): its Vulkan version, 16-bit floats in shaders and buffers,
+/// matrix extensions, and active optimization tier.
+unsafe fn offers(f: &Fns, p: &Phys) -> String {
+    let c = probe(f, p);
     let yes = |b: bool| if b { "yes" } else { "no" };
-    format!("Vulkan {}.{}, 16-bit floats in shaders: {}, in buffers: {}, matrix extensions: {}", api >> 22, (api >> 12) & 0x3ff,
-            yes(float16), yes(storage16), if found.is_empty() { "none".to_string() } else { found.join(" ") })
+    format!("Vulkan {}.{}, 16-bit floats in shaders: {}, in buffers: {}, matrix extensions: {}, tier: {}",
+            c.api >> 22, (c.api >> 12) & 0x3ff, yes(c.float16), yes(c.storage16),
+            if c.matrix_exts.is_empty() { "none".to_string() } else { c.matrix_exts.join(" ") },
+            c.best_tier().label())
 }
 
 /// The Vulkan devices on this computer (for `finch info`): "index: name (type, memory)".
@@ -207,15 +386,8 @@ impl Drop for Dev {
 }
 
 impl Dev {
-    /// `pick`: None = the best real GPU (discrete, then integrated, then virtual; the one with the most memory);
-    /// Some(text) = the device with that index, or whose name contains the text.
-    unsafe fn open(pick: Option<&str>, timers: bool) -> Result<(Dev, String), String> {
-        let (f, instance) = instance()?;
-        let mut d = Dev { f, instance, device: null_mut(), queue: null_mut(), mem: std::mem::zeroed(), heap: 0, align: 16,
-            max_range: 0, max_groups: [0; 3], period: 0.0, tick_mask: 0, cmd_pool: 0, cmd: null_mut(), recording: false, poisoned: false, fence: 0,
-            set_pool: 0, query_pool: 0, pipes: Vec::new(), buffers: Vec::new(), memories: Vec::new(), allocated: 0,
-            staging: 0, staging_map: null_mut() };
-        let mut all = physical_devices(&d.f, instance)?;
+    unsafe fn select_device(f: &Fns, instance: Ptr, pick: Option<&str>) -> Result<Phys, String> {
+        let mut all = physical_devices(f, instance)?;
         let index = match pick {
             Some(text) => {
                 let lower = text.to_lowercase();
@@ -232,19 +404,67 @@ impl Dev {
         if p.props.u32(OFF_API_VERSION) < (1 << 22) | (1 << 12) {
             return Err(format!("{}: its driver is older than Vulkan 1.1", p.name));
         }
+        Ok(p)
+    }
+
+    /// `pick`: None = the best real GPU (discrete, then integrated, then virtual; the one with the most memory);
+    /// Some(text) = the device with that index, or whose name contains the text.
+    /// `tier`: enables ONLY the extensions and features required by `tier`.
+    unsafe fn open(pick: Option<&str>, timers: bool, tier: Tier) -> Result<(Dev, String, Caps), String> {
+        let (f, instance) = instance()?;
+        let mut d = Dev { f, instance, device: null_mut(), queue: null_mut(), mem: std::mem::zeroed(), heap: 0, align: 16,
+            max_range: 0, max_groups: [0; 3], period: 0.0, tick_mask: 0, cmd_pool: 0, cmd: null_mut(), recording: false, poisoned: false, fence: 0,
+            set_pool: 0, query_pool: 0, pipes: Vec::new(), buffers: Vec::new(), memories: Vec::new(), allocated: 0,
+            staging: 0, staging_map: null_mut() };
+        let p = Self::select_device(&d.f, instance, pick)?;
+        let caps = probe(&d.f, &p);
         let mut n = 0u32;
         (d.f.vkGetPhysicalDeviceQueueFamilyProperties)(p.pd, &mut n, null_mut());
         let mut families = vec![QueueFamilyProperties { queueFlags: 0, queueCount: 0, timestampValidBits: 0, granularity: [0; 3] }; n as usize];
         (d.f.vkGetPhysicalDeviceQueueFamilyProperties)(p.pd, &mut n, families.as_mut_ptr());
         let family = families.iter().position(|q| q.queueFlags & 2 != 0 && q.queueCount > 0).ok_or_else(|| format!("{}: no compute queue", p.name))?;
 
-        // no features and no extensions: only what every Vulkan 1.1 device has
+        let mut exts: Vec<*const std::ffi::c_char> = Vec::new();
+        let mut f16_feat = PhysicalDeviceShaderFloat16Int8Features {
+            sType: STYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, pNext: null_mut(),
+            shaderFloat16: 1, shaderInt8: 0,
+        };
+        let mut mm_feat = PhysicalDeviceVulkanMemoryModelFeatures {
+            sType: STYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES, pNext: &mut f16_feat as *mut _ as *mut _,
+            vulkanMemoryModel: 1, vulkanMemoryModelDeviceScope: 0, vulkanMemoryModelAvailabilityVisibilityChains: 0,
+        };
+        let cm_feat = PhysicalDeviceCooperativeMatrixFeaturesKHR {
+            sType: STYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, pNext: &mut mm_feat as *mut _ as *mut _,
+            cooperativeMatrix: 1, cooperativeMatrixRobustBufferAccess: 0,
+        };
+        let pnext: *const std::ffi::c_void = match tier {
+            Tier::Fp32 => null(),
+            Tier::F16 => {
+                if caps.ext_f16 {
+                    exts.push(b"VK_KHR_shader_float16_int8\0".as_ptr() as _);
+                }
+                &f16_feat as *const _ as *const _
+            }
+            Tier::CoopMat => {
+                if caps.ext_coopmat {
+                    exts.push(b"VK_KHR_cooperative_matrix\0".as_ptr() as _);
+                }
+                if caps.ext_f16 {
+                    exts.push(b"VK_KHR_shader_float16_int8\0".as_ptr() as _);
+                }
+                if caps.ext_mem_model {
+                    exts.push(b"VK_KHR_vulkan_memory_model\0".as_ptr() as _);
+                }
+                &cm_feat as *const _ as *const _
+            }
+        };
+
         let priority = 1.0f32;
         let queue = DeviceQueueCreateInfo { sType: 2, pNext: null(), flags: 0, queueFamilyIndex: family as u32, queueCount: 1,
             pQueuePriorities: &priority };
-        let info = DeviceCreateInfo { sType: 3, pNext: null(), flags: 0, queueCreateInfoCount: 1, pQueueCreateInfos: &queue,
-            enabledLayerCount: 0, ppEnabledLayerNames: null(), enabledExtensionCount: 0, ppEnabledExtensionNames: null(),
-            pEnabledFeatures: null() };
+        let info = DeviceCreateInfo { sType: 3, pNext: pnext, flags: 0, queueCreateInfoCount: 1, pQueueCreateInfos: &queue,
+            enabledLayerCount: 0, ppEnabledLayerNames: null(), enabledExtensionCount: exts.len() as u32,
+            ppEnabledExtensionNames: if exts.is_empty() { null() } else { exts.as_ptr() }, pEnabledFeatures: null() };
         check((d.f.vkCreateDevice)(p.pd, &info, null(), &mut d.device), "vkCreateDevice")?;
         (d.f.vkGetDeviceQueue)(d.device, family as u32, 0, &mut d.queue);
         d.heap = p.heap;
@@ -273,7 +493,7 @@ impl Dev {
         let mut map = null_mut();
         check((d.f.vkMapMemory)(d.device, memory, 0, u64::MAX, 0, &mut map), "vkMapMemory")?;
         (d.staging, d.staging_map) = (staging, map as *mut u8);
-        Ok((d, p.name))
+        Ok((d, p.name, caps))
     }
 
     /// A buffer with its own memory: on the GPU, or (`host`) in memory this program can read and write.
@@ -303,8 +523,8 @@ impl Dev {
         Err(format!("not enough GPU memory ({} MB more needed, {} MB in use by finch)", size >> 20, self.allocated >> 20))
     }
 
-    /// A compute pipeline from SPIR-V with `bindings` storage buffers; `constant`: specialization constant 0.
-    unsafe fn pipeline(&mut self, spirv: &[u8], bindings: u32, constant: u32) -> Result<(), String> {
+    /// A compute pipeline from SPIR-V with `bindings` storage buffers; `constant`: optional specialization constant 0.
+    unsafe fn pipeline(&mut self, spirv: &[u8], bindings: u32, constant: Option<u32>) -> Result<(), String> {
         let (f, d) = (&self.f, self.device);
         let code: Vec<u32> = spirv.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         self.pipes.push(Pipe { pipeline: 0, layout: 0, set_layout: 0, module: 0 });
@@ -320,10 +540,11 @@ impl Dev {
             pushConstantRangeCount: 1, pPushConstantRanges: &range };
         check((f.vkCreatePipelineLayout)(d, &info, null(), &mut p.layout), "vkCreatePipelineLayout")?;
         let entry = SpecializationMapEntry { constantID: 0, offset: 0, size: 4 };
-        let special = SpecializationInfo { mapEntryCount: 1, pMapEntries: &entry, dataSize: 4, pData: &constant as *const u32 as _ };
+        let val = constant.unwrap_or(0);
+        let special = SpecializationInfo { mapEntryCount: 1, pMapEntries: &entry, dataSize: 4, pData: &val as *const u32 as _ };
         let info = ComputePipelineCreateInfo { sType: 29, pNext: null(), flags: 0,
             stage: PipelineShaderStageCreateInfo { sType: 18, pNext: null(), flags: 0, stage: 0x20, module: p.module,
-                pName: b"main\0".as_ptr() as _, pSpecializationInfo: &special },
+                pName: b"main\0".as_ptr() as _, pSpecializationInfo: if constant.is_some() { &special } else { null() } },
             layout: p.layout, basePipelineHandle: 0, basePipelineIndex: -1 };
         check((f.vkCreateComputePipelines)(d, 0, 1, &info, null(), &mut p.pipeline), "vkCreateComputePipelines")
     }
@@ -500,6 +721,8 @@ impl<'a> Blob<'a> {
 
 pub struct Gpu {
     pub name: String,
+    tier: Tier,
+    linear_group: (usize, usize),
     d: Dev,
     cap: usize,                 // tokens the activation buffers hold
     width: usize,
@@ -525,6 +748,14 @@ const CTX: usize = 5;
 const F: usize = 6;
 
 impl Gpu {
+    pub fn tier(&self) -> Tier {
+        self.tier
+    }
+
+    pub fn uses_fp16(&self) -> bool {
+        self.tier != Tier::Fp32
+    }
+
     /// Opens a Vulkan device and uploads the weights. `pick`: None = the best real GPU (discrete before integrated;
     /// never a software device); Some(text) = the device whose index or name contains the text (software allowed).
     pub fn open(m: &Model, pick: Option<&str>) -> Result<Gpu, String> {
@@ -537,9 +768,65 @@ impl Gpu {
         if w == 0 || ffn == 0 || vocab == 0 || m.embed.len() != vocab * w || w % 4 != 0 || ffn % 4 != 0 || hd == 0 || hd % 4 != 0 || hd > 64 || m.heads * hd != w || m.cos.len() != 1024 * hd / 2 || m.window + 2 > 1024 {
             return Err("the GPU backend needs a width, MLP width and head size (64 at most) that are multiples of 4".into());
         }
+        let forced = match std::env::var("FINCH_VK_TIER") {
+            Ok(v) => Tier::parse(&v)?,
+            Err(_) => None,
+        };
+        let debug = std::env::var_os("FINCH_DEBUG").is_some();
         // SAFETY: Vulkan is called as its specification asks; `d` owns every object and outlives its use
         unsafe {
-            let (mut d, name) = Dev::open(pick, timers)?;
+            let candidates: Vec<Tier> = {
+                let (f, inst) = instance()?;
+                let res = (|| -> Result<(String, Caps), String> {
+                    let p = Dev::select_device(&f, inst, pick)?;
+                    let caps = probe(&f, &p);
+                    Ok((p.name, caps))
+                })();
+                (f.vkDestroyInstance)(inst, null());
+                let (pname, caps) = res?;
+                match forced {
+                    Some(t) => {
+                        if !caps.supports(t) {
+                            return Err(format!("{pname}: FINCH_VK_TIER={} requested, but this device lacks its requirements", t.label()));
+                        }
+                        vec![t]
+                    }
+                    None => Tier::ALL.into_iter().filter(|&t| caps.supports(t)).collect(),
+                }
+            };
+
+            let mut opened = None;
+            let mut last_err = String::new();
+            for (idx, &tier) in candidates.iter().enumerate() {
+                let attempt = (|| -> Result<(Dev, String, Caps), String> {
+                    let (mut d, name, caps) = Dev::open(pick, timers, tier)?;
+                    for (i, &(base_spv, bindings, _)) in SHADERS.iter().enumerate() {
+                        let (spirv, constant) = match i {
+                            2 => (tier.linear_spirv(), (tier == Tier::CoopMat).then_some(caps.coop_wg_size)),
+                            4 => (base_spv, Some((hd / 4) as u32)),
+                            _ => (base_spv, None),
+                        };
+                        d.pipeline(spirv, bindings, constant).map_err(|e| format!("{name}: shader {}: {e}", KIND_NAMES[i]))?;
+                    }
+                    Ok((d, name, caps))
+                })();
+                match attempt {
+                    Ok(ok) => {
+                        opened = Some((tier, ok.0, ok.1));
+                        break;
+                    }
+                    Err(e) if forced.is_none() && idx + 1 < candidates.len() => {
+                        if debug {
+                            eprintln!("Vulkan {} tier failed ({e}); falling back", tier.label());
+                        }
+                        last_err = e;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let (tier, mut d, name) = opened.ok_or(last_err)?;
+            let linear_group = tier.group();
+
             // memory: the int8 weights, and per token the five activation buffers (x, h, ctx: width; qkv: 3 width; f: ffn)
             let weights: u64 = m.layers.iter().map(|l| [&l.qkv, &l.out, &l.fc1, &l.fc2].map(|x| x.w.len() as u64).iter().sum::<u64>()).sum();
             let (per_token, widest) = (((6 * w + ffn) * 4 + 12) as u64, (3 * w).max(ffn) as u64 * 4);
@@ -549,9 +836,6 @@ impl Gpu {
                                    (weights + cap * per_token) as f64 / 1e9, d.heap as f64 / 1e9));
             }
             let cap = cap as usize;
-            for (i, &(spirv, bindings, _)) in SHADERS.iter().enumerate() {
-                d.pipeline(spirv, bindings, (hd / 4) as u32).map_err(|e| format!("{name}: shader {}: {e}", KIND_NAMES[i]))?;
-            }
             d.set_pool(4 + 6 * m.layers.len() as u32)?;
             let mut bufs = [0; 7];
             for (i, floats) in [1, 2, w, w, 3 * w, w, ffn].into_iter().enumerate() {
@@ -589,7 +873,7 @@ impl Gpu {
                 let mut linear = |i: usize, lin: &Linear, from, to, flags: u32| -> Result<Op, String> {
                     let (wt, sb) = mats[i];
                     Ok(Op { kind: Kind::Linear, set: d.set(Kind::Linear, &[from, (buffer, wt.0, wt.1), (buffer, sb.0, sb.1), to])?,
-                            push: [(lin.n_in / 4) as u32, lin.n_out as u32, flags], groups_x: groups(lin.n_out, LINEAR_GROUP.1),
+                            push: [(lin.n_in / 4) as u32, lin.n_out as u32, flags], groups_x: groups(lin.n_out, linear_group.1),
                             cost: 2.0 * (lin.n_in * lin.n_out) as f64 })
                 };
                 let (to_qkv, out, fc1, fc2) = (linear(0, &l.qkv, h, qkv, 0)?, linear(1, &l.out, ctx, x, 2)?, linear(2, &l.fc1, h, f, 1)?, linear(3, &l.fc2, f, x, 2)?);
@@ -598,11 +882,17 @@ impl Gpu {
             if layers.iter().flatten().chain([&embed, &final_ln]).any(|op| op.groups_x > d.max_groups[0]) {
                 return Err(format!("{name}: the model is too wide for this GPU"));
             }
-            if std::env::var_os("FINCH_DEBUG").is_some() {
-                eprintln!("{name}: {} MB of GPU memory ({} MB of weights), {cap} tokens per pass", d.allocated >> 20, weights >> 20);
+            if debug {
+                eprintln!("{name}: tier {}, {} MB of GPU memory ({} MB of weights), {cap} tokens per pass",
+                          tier.label(), d.allocated >> 20, weights >> 20);
             }
-            let mut g = Gpu { name: format!("{name} (Vulkan)"), d, cap, width: w, vocab, bufs, embed, layers, final_ln, budget: MIN_BUDGET, adapt: true,
-                              used: 0.0, stamps: Vec::new(), times: [0.0; 5], submits: (0, 0.0, 0.0) };
+            let suffix = match tier {
+                Tier::CoopMat => "Vulkan CoopMat",
+                Tier::F16 => "Vulkan FP16",
+                Tier::Fp32 => "Vulkan",
+            };
+            let mut g = Gpu { name: format!("{name} ({suffix})"), tier, linear_group, d, cap, width: w, vocab, bufs, embed, layers, final_ln,
+                              budget: MIN_BUDGET, adapt: true, used: 0.0, stamps: Vec::new(), times: [0.0; 5], submits: (0, 0.0, 0.0) };
             // the first budget: the speed of the first layer's MLP input on a few rows of zeros, measured on the second
             // run (the first one lets the driver finish preparing the shader)
             if let Some(op) = g.layers.first().map(|l| l[6]) {
@@ -707,7 +997,7 @@ impl Gpu {
     /// Records `op` over the token rows a .. b, in as many dispatches as the time budget asks for, and submits
     /// whenever the budget is used up. `keys[t]`: the keys of the tokens before t (attention's cost per row).
     unsafe fn run(&mut self, op: Op, a: usize, b: usize, keys: Option<&[f64]>) -> Result<(), String> {
-        let per = SHADERS[op.kind as usize].2;
+        let per = if op.kind == Kind::Linear { self.linear_group.0 } else { SHADERS[op.kind as usize].2 };
         let cost = |r0: usize, r1: usize| match keys {
             Some(k) if op.kind == Kind::Attention => (k[r1] - k[r0]) * op.cost,
             _ => (r1 - r0) as f64 * op.cost,
@@ -784,5 +1074,37 @@ impl Drop for Gpu {
             eprintln!("TIMER vk_submits {:.3}\nTIMER vk_longest_submit {:.3}", self.submits.1 * 1e3, self.submits.2 * 1e3);
             eprintln!("vk: {} submits, {:.1e} operations per submit at the end", self.submits.0, self.budget);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier_parse_and_caps_selection() {
+        assert_eq!(Tier::parse("").unwrap(), None);
+        assert_eq!(Tier::parse("auto").unwrap(), None);
+        assert_eq!(Tier::parse("CoopMat").unwrap(), Some(Tier::CoopMat));
+        assert_eq!(Tier::parse("f16").unwrap(), Some(Tier::F16));
+        assert_eq!(Tier::parse("FP16").unwrap(), Some(Tier::F16));
+        assert_eq!(Tier::parse("fp32").unwrap(), Some(Tier::Fp32));
+        assert!(Tier::parse("bogus").is_err());
+
+        let base = Caps {
+            api: (1 << 22) | (3 << 12), ext_f16: true, ext_mem_model: true, ext_coopmat: true,
+            float16: true, storage16: true, f16_ok: true, coop_ok: true, coop_wg_size: 128,
+            matrix_exts: vec!["VK_KHR_cooperative_matrix".into()],
+        };
+        assert_eq!(base.best_tier(), Tier::CoopMat);
+        assert!(base.supports(Tier::CoopMat) && base.supports(Tier::F16) && base.supports(Tier::Fp32));
+
+        let no_coop = Caps { coop_ok: false, ..base };
+        assert_eq!(no_coop.best_tier(), Tier::F16);
+        assert!(!no_coop.supports(Tier::CoopMat) && no_coop.supports(Tier::F16) && no_coop.supports(Tier::Fp32));
+
+        let fp32_only = Caps { f16_ok: false, ..no_coop };
+        assert_eq!(fp32_only.best_tier(), Tier::Fp32);
+        assert!(!fp32_only.supports(Tier::F16) && fp32_only.supports(Tier::Fp32));
     }
 }

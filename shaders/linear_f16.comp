@@ -1,0 +1,90 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Tier 2 linear layer: y[t][o] = act(scale[o] * sum_k w[o][k] x[t][k] + bias[o]), stored or added to y.
+// 64x64x32 shared-memory tiled GEMM with FP16 shared tiles and FP32 accumulation (same FP32 storage buffers as
+// linear.comp, so embed/layernorm/rotary/attention stay untouched).
+// Workgroup: 16x16 = 256 threads, each computing a strided 4x4 grid (16 FP32 accumulators) for coalesced Y writes
+// and bank-conflict-free shared reads (+1 f16vec4 padding per row -> 9 KiB shared memory total).
+// Dispatch (ceil(n_out / 64), ceil(rows / 64)).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };     // (tokens, n_in)
+layout(std430, binding = 1) readonly buffer W { uint w[]; };     // (n_out, n_in) int8
+layout(std430, binding = 2) readonly buffer S { float sb[]; };   // scale (n_out), then bias (n_out)
+layout(std430, binding = 3) buffer Y { float y[]; };             // (tokens, n_out)
+layout(push_constant) uniform P { uint row0, rows, n_in4, n_out, flags; };   // flags: 1 = tanh-GELU, 2 = add to y
+
+shared f16vec4 As[64][9];
+shared f16vec4 Bs[64][9];
+
+f16vec4 unpack_f16(uint u) {
+    return f16vec4((ivec4(int(u)) << ivec4(24, 16, 8, 0)) >> 24);
+}
+
+void store1(uint gm, uint gn, float sum, float sc, float bi) {
+    if (gm >= rows || gn >= n_out) return;
+    float v = sum * sc + bi;
+    // tanh(10) is 1 in FP32; the clamp keeps tanh away from overflow in its exponentials
+    if ((flags & 1u) != 0u) v = 0.5 * v * (1.0 + tanh(clamp(0.7978845608028654 * (v + 0.044715 * v * v * v), -10.0, 10.0)));
+    uint at = (row0 + gm) * n_out + gn;
+    if ((flags & 2u) != 0u) v += y[at];
+    y[at] = v;
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.y * 64u;
+    uint n0 = gl_WorkGroupID.x * 64u;
+    if (m0 >= rows || n0 >= n_out) return;
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+
+    vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
+
+    for (uint k4 = 0u; k4 < n_in4; k4 += 8u) {
+        for (uint step = 0u; step < 2u; step++) {
+            uint idx4 = tid + step * 256u;
+            uint row = idx4 >> 3;
+            uint col4 = idx4 & 7u;
+            uint gm = m0 + row;
+            uint gn = n0 + row;
+            As[row][col4] = (gm < rows && k4 + col4 < n_in4)
+                ? f16vec4(x[(row0 + gm) * n_in4 + k4 + col4])
+                : f16vec4(0.0);
+            Bs[row][col4] = (gn < n_out && k4 + col4 < n_in4)
+                ? unpack_f16(w[gn * n_in4 + k4 + col4])
+                : f16vec4(0.0);
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint kk4 = 0u; kk4 < 8u; kk4++) {
+            vec4 a0 = vec4(As[ly +  0u][kk4]);
+            vec4 a1 = vec4(As[ly + 16u][kk4]);
+            vec4 a2 = vec4(As[ly + 32u][kk4]);
+            vec4 a3 = vec4(As[ly + 48u][kk4]);
+            vec4 b0 = vec4(Bs[lx +  0u][kk4]);
+            vec4 b1 = vec4(Bs[lx + 16u][kk4]);
+            vec4 b2 = vec4(Bs[lx + 32u][kk4]);
+            vec4 b3 = vec4(Bs[lx + 48u][kk4]);
+            c0 += vec4(dot(a0, b0), dot(a0, b1), dot(a0, b2), dot(a0, b3));
+            c1 += vec4(dot(a1, b0), dot(a1, b1), dot(a1, b2), dot(a1, b3));
+            c2 += vec4(dot(a2, b0), dot(a2, b1), dot(a2, b2), dot(a2, b3));
+            c3 += vec4(dot(a3, b0), dot(a3, b1), dot(a3, b2), dot(a3, b3));
+        }
+        barrier();
+    }
+
+    for (uint ni = 0u; ni < 4u; ni++) {
+        uint gn = n0 + lx + ni * 16u;
+        if (gn < n_out) {
+            float sc = sb[gn];
+            float bi = sb[n_out + gn];
+            store1(m0 + ly +  0u, gn, c0[ni], sc, bi);
+            store1(m0 + ly + 16u, gn, c1[ni], sc, bi);
+            store1(m0 + ly + 32u, gn, c2[ni], sc, bi);
+            store1(m0 + ly + 48u, gn, c3[ni], sc, bi);
+        }
+    }
+}
