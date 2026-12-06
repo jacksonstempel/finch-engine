@@ -185,6 +185,99 @@ pub fn pool(m: &Model, h: &[f32]) -> Vec<f32> {
     out.iter().map(|&v| v as f32).collect()
 }
 
+/// Sharpness-weighted composite per-residue attention focus (fold-enrichment over uniform) from residue states `h`
+/// (residues, width). Each pooling head `j` is weighted by `max(0.02, 1 - H_j / ln(n))^2`, where `H_j` is the
+/// Shannon entropy of its softmax weights; fold-enrichment is `n * p_i`, so the mean across residues is 1.0.
+pub fn focus(m: &Model, h: &[f32]) -> Vec<f32> {
+    let w = m.width;
+    let n = if w == 0 { 0 } else { h.len() / w };
+    if n <= 1 || m.pool_heads == 0 {
+        return vec![1.0; n];
+    }
+    let ln_n = (n as f64).ln();
+    let mut out = vec![0.0f64; n];
+    let mut sw_sum = 0.0f64;
+    let mut a = vec![0.0f64; n];
+    for j in 0..m.pool_heads {
+        let key = &m.pool[j * w..(j + 1) * w];
+        for (s, row) in a.iter_mut().zip(h.chunks_exact(w)) {
+            *s = row.iter().zip(key).map(|(&x, &k)| x as f64 * k as f64).sum();
+        }
+        let top = a.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        a.iter_mut().for_each(|s| *s = (*s - top).exp());
+        let total: f64 = a.iter().sum();
+        let mut entropy = 0.0f64;
+        for s in &mut a {
+            let p = *s / total;
+            if p > 0.0 {
+                entropy -= p * p.ln();
+            }
+            *s = p;
+        }
+        let norm_ent = (entropy / ln_n).clamp(0.0, 1.0);
+        let sw = (1.0 - norm_ent).max(0.02).powi(2);
+        sw_sum += sw;
+        let scale = sw * n as f64;
+        for (f, &p) in out.iter_mut().zip(&a) {
+            *f += p * scale;
+        }
+    }
+    if sw_sum > 0.0 {
+        for f in &mut out {
+            *f /= sw_sum;
+        }
+    }
+    out.into_iter().map(|v| v as f32).collect()
+}
+
+/// Computes both `pool(m, h)` and `focus(m, h)` in one pass over `h` with zero extra dot products.
+pub fn pool_with_focus(m: &Model, h: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let w = m.width;
+    let n = if w == 0 { 0 } else { h.len() / w };
+    let mut out = vec![0f64; (1 + m.pool_heads) * w];
+    for row in h.chunks_exact(w) {
+        out[..w].iter_mut().zip(row).for_each(|(o, &v)| *o += v as f64 / n as f64);
+    }
+    let mut foc = if n <= 1 || m.pool_heads == 0 { vec![1.0f64; n] } else { vec![0.0f64; n] };
+    let mut sw_sum = 0.0f64;
+    let ln_n = if n > 1 { (n as f64).ln() } else { 1.0 };
+    let mut a = vec![0f64; n];
+    for j in 0..m.pool_heads {
+        let key = &m.pool[j * w..(j + 1) * w];
+        for (s, row) in a.iter_mut().zip(h.chunks_exact(w)) {
+            *s = row.iter().zip(key).map(|(&x, &k)| x as f64 * k as f64).sum();
+        }
+        let top = a.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        a.iter_mut().for_each(|s| *s = (*s - top).exp());
+        let total: f64 = a.iter().sum();
+        let slot = &mut out[(1 + j) * w..(2 + j) * w];
+        let mut entropy = 0.0f64;
+        for (s, row) in a.iter_mut().zip(h.chunks_exact(w)) {
+            let p = *s / total;
+            if p > 0.0 {
+                entropy -= p * p.ln();
+            }
+            slot.iter_mut().zip(row).for_each(|(o, &v)| *o += p * v as f64);
+            *s = p;
+        }
+        if n > 1 {
+            let norm_ent = (entropy / ln_n).clamp(0.0, 1.0);
+            let sw = (1.0 - norm_ent).max(0.02).powi(2);
+            sw_sum += sw;
+            let scale = sw * n as f64;
+            for (f, &p) in foc.iter_mut().zip(&a) {
+                *f += p * scale;
+            }
+        }
+    }
+    if n > 1 && sw_sum > 0.0 {
+        for f in &mut foc {
+            *f /= sw_sum;
+        }
+    }
+    (out.iter().map(|&v| v as f32).collect(), foc.into_iter().map(|v| v as f32).collect())
+}
+
 /// Logits (terms) from the head input: LayerNorm -> Linear -> GELU -> Linear.
 pub fn head(k: &dyn Kernels, m: &Model, pooled: &[f32]) -> Vec<f32> {
     let mut x = vec![0f32; pooled.len()];
@@ -194,4 +287,33 @@ pub fn head(k: &dyn Kernels, m: &Model, pooled: &[f32]) -> Vec<f32> {
     let mut logits = vec![0f32; m.head_out.n_out];
     k.linear_head(&hidden, &m.head_out, Act::None, &mut logits);
     logits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_matches_pool_with_focus_and_sharpness_weighting() {
+        let m = Model::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"))).unwrap();
+        let w = m.width;
+        // Single residue -> [1.0]
+        let h1 = vec![0.25f32; w];
+        assert_eq!(focus(&m, &h1), vec![1.0]);
+        let (p1, f1) = pool_with_focus(&m, &h1);
+        assert_eq!(p1, pool(&m, &h1));
+        assert_eq!(f1, vec![1.0]);
+
+        // Multiple residues: pool_with_focus matches pool bit-for-bit and focus exactly, and mean(focus) == 1.0
+        let n = 17usize;
+        let h: Vec<f32> = (0..n * w).map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.05).collect();
+        let (p_both, f_both) = pool_with_focus(&m, &h);
+        let p_only = pool(&m, &h);
+        let f_only = focus(&m, &h);
+        assert!(p_both.iter().map(|x| x.to_bits()).eq(p_only.iter().map(|x| x.to_bits())));
+        assert!(f_both.iter().map(|x| x.to_bits()).eq(f_only.iter().map(|x| x.to_bits())));
+        let mean: f32 = f_only.iter().sum::<f32>() / n as f32;
+        assert!((mean - 1.0).abs() < 1e-5, "mean focus should be 1.0, got {mean}");
+        assert!(f_only.iter().all(|&x| x.is_finite() && x >= 0.0));
+    }
 }

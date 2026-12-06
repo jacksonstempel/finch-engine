@@ -737,10 +737,11 @@ impl Gpu {
         self.launch(LINEAR, rows, l.n_out as usize, &[self.bufs[from], w16, l.scale, l.bias, r, self.bufs[to]], &[rows as u32, l.n_in, l.n_out, act], None)
     }
 
-    /// The scores (proteins x terms, before the ontology) of a batch. `tap` is given only when the intermediate
-    /// tensors are wanted (--dump): it sees "emb", every "layerNN", "final_ln" (tokens x width), "pooled" and "logits"
+    /// The scores (proteins x terms, before the ontology) of a batch, plus optional per-protein attention focus
+    /// (computed from `HB` when `focus_model` is `Some`). `tap` is given only when the intermediate tensors are
+    /// wanted (--dump): it sees "emb", every "layerNN", "final_ln" (tokens x width), "pooled" and "logits"
     /// (one row per protein), as FP32.
-    pub fn forward(&mut self, b: &Batch, mut tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<Vec<f32>, String> {
+    pub fn forward(&mut self, b: &Batch, mut tap: Option<&mut dyn FnMut(&str, &[f32])>, focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
         if b.res.len() < 2 || b.res[0] != 0 || b.win.is_empty() || b.win[0] != 0 {
             return Err("a batch the CUDA kernels cannot take (empty batch, windows or proteins)".into());
         }
@@ -821,8 +822,22 @@ impl Gpu {
             self.launch(SIGMOID, p * terms16, 1, &[bufs[LOGITS], bufs[SCORES]], &[(p * terms16) as u32], None)?;
             let start = Instant::now();
             let scores: Vec<f32> = self.c.download(bufs[SCORES], p * terms16)?;
+            let mut focuses = Vec::new();
+            if let Some(m) = focus_model {
+                let half: Vec<u16> = self.c.download(bufs[HB], r * w)?;
+                let mut hb = Vec::new();
+                focuses.reserve(p);
+                for i in 0..p {
+                    let a = b.res[i] as usize * w;
+                    let z = b.res[i + 1] as usize * w;
+                    hb.clear();
+                    hb.extend(half[a..z].iter().map(|&h| f16_value(h)));
+                    focuses.push(crate::ops::focus(m, &hb));
+                }
+            }
             self.times[9] += start.elapsed().as_secs_f64();
-            Ok(scores.chunks_exact(terms16).flat_map(|row| row[..self.terms].iter().copied()).collect())
+            let scores = scores.chunks_exact(terms16).flat_map(|row| row[..self.terms].iter().copied()).collect();
+            Ok((scores, focuses))
         }
     }
 }
