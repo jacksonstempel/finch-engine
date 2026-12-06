@@ -13,6 +13,7 @@ authors = [{ name = "Jackson Stempel" }]
 keywords = ["protein", "gene ontology", "function prediction", "bioinformatics"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",

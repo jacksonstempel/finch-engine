@@ -45,14 +45,44 @@ jobs:
           ls -l dist
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels
+          name: wheels-linux-windows
+          path: dist/*.whl
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: validate Metal shaders with Apple's Metal compiler
+        run: |
+          if xcrun --find metal >/dev/null 2>&1; then
+            xcrun -sdk macosx metal -std=macos-metal2.3 -Werror -c shaders/metal/finch.metal -o /tmp/finch.air
+            xcrun -sdk macosx metallib /tmp/finch.air -o /tmp/finch.metallib
+          fi
+      - name: unit tests (Apple Silicon NEON + macOS)
+        run: cargo test --release -q
+      - name: wheels (Apple Silicon arm64 and Intel x86_64)
+        run: |
+          pip install "maturin>=1.5,<2"
+          MACOSX_DEPLOYMENT_TARGET=11.0 maturin build --target aarch64-apple-darwin --out dist
+          MACOSX_DEPLOYMENT_TARGET=10.15 maturin build --target x86_64-apple-darwin --out dist
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos
           path: dist/*.whl
 
   test:
-    needs: build
+    needs: [build, build-macos]
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-14]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +91,8 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          name: wheels
+          pattern: wheels-*
+          merge-multiple: true
           path: dist
       - name: install the wheel and use it (the tiny model, CPU)
         shell: bash
@@ -69,6 +100,7 @@ jobs:
           pip install --no-index --find-links dist finch-engine
           finch --version
           python -m finch_engine --version
+          finch info
           finch test --model testdata/tiny/finch-tiny.safetensors --device cpu
           finch MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ --model testdata/tiny/finch-tiny.safetensors --device cpu --format jsonl --top 3
           python -c "
@@ -88,7 +120,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: wheels
+          pattern: wheels-*
+          merge-multiple: true
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -104,6 +137,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: wheels
+          pattern: wheels-*
+          merge-multiple: true
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1

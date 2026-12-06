@@ -80,12 +80,14 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
     let set = proteins();
     let mean = set.iter().map(String::len).sum::<usize>() as f64 / set.len() as f64;
     let path = dev.path();
+    let metal_simd = dev.metal.as_ref().is_some_and(|g| g.uses_simdgroup());
     let (piece, times): (Vec<String>, usize) = match path {
         "cuda" => (set.iter().cycle().take(set.len() * if cards > 1 { 8 * cards } else { 1 }).cloned().collect(), if cards > 1 { 3 } else { 10 }),
+        "metal" if metal_simd => (set.clone(), 3),
         _ => {
             let mut order: Vec<&String> = set.iter().filter(|s| s.len() <= 1022).collect();
             order.sort_by_key(|s| s.len());
-            (order.iter().skip(order.len() / 12).step_by(order.len() / 6).take(6).map(|s| (*s).clone()).collect(), if path == "vulkan" { 2 } else { 1 })
+            (order.iter().skip(order.len() / 12).step_by(order.len() / 6).take(6).map(|s| (*s).clone()).collect(), if path == "vulkan" || path == "metal" { 2 } else { 1 })
         }
     };
     let size = piece.iter().map(String::len).sum::<usize>();
@@ -96,7 +98,7 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
         }
     };
     // a GPU's warm-up, whose time gives the bar its pace (the page moves it between finch's lines)
-    let gpu = path == "cuda" || path == "vulkan";
+    let gpu = path == "cuda" || path == "vulkan" || path == "metal";
     let mut each = 0.0; // seconds a piece takes (0: not known)
     if gpu {
         progress(Progress { fraction: 0.0, next: 0.0, eta: 0.0, line: "warming up".to_string() });
@@ -162,6 +164,8 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
     }
     let arithmetic = match path {
         "cuda" => format!("CUDA tensor cores (16-bit), {cards} card{}", if cards == 1 { "" } else { "s" }),
+        "metal" if metal_simd => "Metal simdgroup_matrix (16-bit input, 32-bit accumulate)".to_string(),
+        "metal" => "Metal (32-bit floating point)".to_string(),
         "vulkan" => "Vulkan (32-bit floating point)".to_string(),
         "cpu-int16" => "16-bit integer multiplies".to_string(),
         _ => "reference arithmetic".to_string(),

@@ -14,8 +14,8 @@ const MODELS: [(&str, &str, u64, &str); 2] = [
 ];
 
 /// The folder `finch download` puts weights in, searched after the program's folder and the current one: FINCH_HOME
-/// if set, else the user's data folder (Windows: %LOCALAPPDATA%\finch; elsewhere $XDG_DATA_HOME/finch or
-/// ~/.local/share/finch).
+/// if set, else the user's data folder (Windows: %LOCALAPPDATA%\finch; macOS: ~/Library/Application Support/finch;
+/// elsewhere $XDG_DATA_HOME/finch or ~/.local/share/finch).
 pub fn data_dir() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(d) = var("FINCH_HOME") {
@@ -23,6 +23,11 @@ pub fn data_dir() -> Option<PathBuf> {
     }
     if cfg!(windows) {
         return var("LOCALAPPDATA").map(|d| d.join("finch"));
+    }
+    if cfg!(target_os = "macos") {
+        return var("XDG_DATA_HOME")
+            .or_else(|| var("HOME").map(|h| h.join("Library").join("Application Support")))
+            .map(|d| d.join("finch"));
     }
     var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local").join("share"))).map(|d| d.join("finch"))
 }
@@ -72,18 +77,27 @@ pub fn download(args: &[String]) {
         let mut partial = path.clone().into_os_string();
         partial.push(".partial");
         let partial = PathBuf::from(partial);
-        eprintln!("{file} ({:.1} GB) -> {}", bytes as f64 / 1e9, dir.display());
-        use std::io::IsTerminal;
-        let mut curl = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-        curl.args(["-fL", "--retry", "3", "-C", "-", "-o"]).arg(&partial).arg(&url);
-        curl.arg(if std::io::stderr().is_terminal() { "-#" } else { "-sS" });
-        match curl.status() {
-            Err(_) => crate::fail(&format!("download: curl not found; download {url} with a browser into {}", dir.display())),
-            Ok(s) if !s.success() => crate::fail(&format!("download: curl failed for {url} ({s}); run finch download again to resume")),
-            Ok(_) => {}
+        let have = std::fs::metadata(&partial).map_or(0, |m| m.len());
+        if have > bytes {
+            let _ = std::fs::remove_file(&partial);
+        }
+        if have != bytes {
+            eprintln!("{file} ({:.1} GB) -> {}", bytes as f64 / 1e9, dir.display());
+            use std::io::IsTerminal;
+            let mut curl = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+            curl.args(["-q", "-fL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--retry", "3", "-C", "-", "-o"]).arg(&partial).arg("--").arg(&url);
+            curl.arg(if std::io::stderr().is_terminal() { "-#" } else { "-sS" });
+            match curl.status() {
+                Err(_) => crate::fail(&format!("download: curl not found; download {url} with a browser into {}", dir.display())),
+                Ok(s) if !s.success() => crate::fail(&format!("download: curl failed for {url} ({s}); run finch download again to resume")),
+                Ok(_) => {}
+            }
         }
         let got = std::fs::metadata(&partial).map_or(0, |m| m.len());
         if got != bytes {
+            if got > bytes {
+                let _ = std::fs::remove_file(&partial);
+            }
             crate::fail(&format!("download: {file} is {got} bytes, not {bytes}; run finch download again to resume"));
         }
         eprintln!("{file}: checking it");

@@ -19,6 +19,7 @@ mod gui;
 mod json;
 mod mapped;
 mod math;
+mod metal;
 mod npy;
 mod ops;
 mod pool;
@@ -47,7 +48,8 @@ usage: finch FILE.fasta ... | SEQUENCE | -  [options]   (several files: read as 
        finch info                   what finch sees on this computer
        finch download [650m|3b|all] [--to DIR]
                                     download weights (default 650m) into finch's folder: FINCH_HOME, else
-                                    %LOCALAPPDATA%\\finch (Windows) or ~/.local/share/finch
+                                    %LOCALAPPDATA%\\finch (Windows), ~/Library/Application Support/finch (macOS)
+                                    or ~/.local/share/finch
        finch gui [--port N] [--no-browser]
                                     the graphical interface: a page in your browser, served by finch on this computer
                                     only (127.0.0.1); also with --model, --device auto|cpu|gpu, --gpus, --threads; on
@@ -64,10 +66,10 @@ options:
   --model FILE|NAME  weights file (default: a finch*.safetensors next to the program, in the current folder or in
                      finch's download folder; with several, the smallest; NAME picks by a part of the file name, e.g.
                      3b)
-  --device D         auto (default: an NVIDIA card through CUDA, else a GPU through Vulkan, else the CPU; each only
-                     if it works), gpu (an NVIDIA card through CUDA, else a GPU through Vulkan, else stop), cpu,
-                     cuda, vulkan, ref (slow reference); cuda:NAME, vulkan:NAME, gpu:NAME pick a card by index or by
-                     a part of its name (gpu:NAME: a CUDA card first, then a Vulkan device)
+  --device D         auto (default: Metal on macOS, else an NVIDIA card through CUDA, else a GPU through Vulkan,
+                     else the CPU; each only if it works), gpu (Metal, CUDA or Vulkan GPU, else stop), cpu, metal,
+                     cuda, vulkan, ref (slow reference); metal:NAME, cuda:NAME, vulkan:NAME, gpu:NAME pick a GPU by
+                     index or by a part of its name (gpu:NAME: Metal, then CUDA, then Vulkan)
   --gpus G           NVIDIA cards to use together, for auto and cuda: auto (default: every card of the best kind, so
                      results do not depend on which card ran which protein), all (also cards of other kinds), N (the
                      N best), or card indices such as 0,2 (finch info lists them; CUDA_VISIBLE_DEVICES is respected)
@@ -237,7 +239,8 @@ fn find_model(want: Option<&str>) -> PathBuf {
 struct Device {
     name: String,
     int16: bool, // the CPU device (the int16 multiplies: its own tolerances); not the reference arithmetic
-    kernels: Box<dyn Kernels>, // CPU kernels: the whole model on a CPU device, the head on a Vulkan device
+    kernels: Box<dyn Kernels>, // CPU kernels: the whole model on a CPU device, the head on a Vulkan/Metal device
+    metal: Option<metal::Gpu>,
     gpu: Option<vk::Gpu>,
     cuda: Option<cuda::Gpu>, // the whole model on the card
     gpus: Option<gpus::Gpus>, // several cards (--gpus), each with the whole model, on threads of their own
@@ -292,12 +295,41 @@ impl Device {
         let cpu_kernels = |args: &Args| fast::kernels(args.threads, isa).1;
         let cpu = |args: &Args| {
             let (name, kernels) = fast::kernels(args.threads, isa);
-            Device { name, int16: true, kernels, gpu: None, cuda: None, gpus: None }
+            Device { name, int16: true, kernels, metal: None, gpu: None, cuda: None, gpus: None }
         };
         let d = args.device.as_str();
         let debug = std::env::var_os("FINCH_DEBUG").is_some();
-        let gpu = d == "gpu" || d.starts_with("gpu:"); // CUDA, else Vulkan
+        let gpu = d == "gpu" || d.starts_with("gpu:"); // Metal (macOS), CUDA, else Vulkan
+        let mut no_metal = String::new();
         let mut no_cuda = String::new(); // with gpu: why CUDA did not open
+        if cfg!(target_os = "macos") && (d == "auto" || d == "metal" || d.starts_with("metal:") || gpu) {
+            match metal::Gpu::open(m, d.strip_prefix("metal:").or(d.strip_prefix("gpu:"))) {
+                Ok(g) => {
+                    let mut dev = Device { name: g.name.clone(), int16: false, kernels: cpu_kernels(args), metal: Some(g), gpu: None, cuda: None, gpus: None };
+                    if d != "auto" {
+                        return dev;
+                    }
+                    if !passes(tolerance(&dev), check(m, &mut dev, 2)) || dev.metal.is_none() {
+                        eprintln!("{} does not reproduce the reference scores; not using it", dev.name);
+                    } else {
+                        let (gpu_speed, cpu_speed) = (dev.metal.as_ref().map_or(0.0, |g| g.speed()), cpu_speed(m, dev.kernels.as_ref()));
+                        if debug {
+                            eprintln!("speed of the largest layer: Metal {:.0} GFLOP/s, CPU {:.0} GFLOP/s", gpu_speed / 1e9, cpu_speed / 1e9);
+                        }
+                        if gpu_speed >= cpu_speed {
+                            return dev;
+                        }
+                        return cpu(args);
+                    }
+                }
+                Err(e) if gpu => no_metal = e,
+                Err(e) if d != "auto" => fail(&format!("Metal: {e}")),
+                Err(e) if debug => eprintln!("no Metal: {e}"),
+                Err(_) => {}
+            }
+        } else if d == "metal" || d.starts_with("metal:") {
+            fail("Metal: only available on macOS");
+        }
         if d == "auto" || d == "cuda" || d.starts_with("cuda:") || gpu {
             let one = |pick: &str| cuda::Gpu::open(m, Some(pick)).map(|g| (Some(g), None));
             let opened = match d.strip_prefix("cuda:").or(d.strip_prefix("gpu:")) {
@@ -321,8 +353,8 @@ impl Device {
             };
             match opened {
                 Ok((Some(g), _)) => {
-                    let mut dev = Device { name: g.name.clone(), int16: false, kernels: cpu_kernels(args), gpu: None, cuda: Some(g), gpus: None };
-                    if d != "auto" || passes(tolerance(&dev), check(m, &mut dev, 2)) {
+                    let mut dev = Device { name: g.name.clone(), int16: false, kernels: cpu_kernels(args), metal: None, gpu: None, cuda: Some(g), gpus: None };
+                    if d != "auto" || (passes(tolerance(&dev), check(m, &mut dev, 2)) && dev.cuda.is_some()) {
                         return dev;
                     }
                     eprintln!("{} does not reproduce the reference scores; not using it", dev.name);
@@ -343,7 +375,7 @@ impl Device {
                         }
                     }
                     if g.pool.alive() > 0 {
-                        return Device { name: g.name.clone(), int16: false, kernels: cpu_kernels(args), gpu: None, cuda: None, gpus: Some(g) };
+                        return Device { name: g.name.clone(), int16: false, kernels: cpu_kernels(args), metal: None, gpu: None, cuda: None, gpus: Some(g) };
                     }
                     eprintln!("no NVIDIA card reproduces the reference scores; not using them");
                 }
@@ -358,21 +390,21 @@ impl Device {
             }
         }
         match d {
-            "ref" => Device { name: "reference arithmetic (slow)".into(), int16: false, kernels: Box::new(ops::Reference), gpu: None, cuda: None, gpus: None },
+            "ref" => Device { name: "reference arithmetic (slow)".into(), int16: false, kernels: Box::new(ops::Reference), metal: None, gpu: None, cuda: None, gpus: None },
             "cpu" => cpu(args),
             _ if d == "auto" || d == "vulkan" || d.starts_with("vulkan:") || gpu => {
                 match vk::Gpu::open(m, d.strip_prefix("vulkan:").or(d.strip_prefix("gpu:"))) {
                     Ok(g) => {
-                        let mut dev = Device { name: g.name.clone(), int16: false, kernels: cpu_kernels(args), gpu: Some(g), cuda: None, gpus: None };
+                        let mut dev = Device { name: g.name.clone(), int16: false, kernels: cpu_kernels(args), metal: None, gpu: Some(g), cuda: None, gpus: None };
                         if d != "auto" {
                             return dev;
                         }
-                        if !passes(tolerance(&dev), check(m, &mut dev, 2)) {
+                        if !passes(tolerance(&dev), check(m, &mut dev, 2)) || dev.gpu.is_none() {
                             eprintln!("{} does not reproduce the reference scores; using the CPU", dev.name);
                             return cpu(args);
                         }
                         // a weak GPU (some integrated graphics) can be slower than the processor: use the faster one
-                        let (gpu_speed, cpu_speed) = (dev.gpu.as_ref().map_or(0.0, |g| g.speed()), cpu_speed(m, cpu(args).kernels.as_ref()));
+                        let (gpu_speed, cpu_speed) = (dev.gpu.as_ref().map_or(0.0, |g| g.speed()), cpu_speed(m, dev.kernels.as_ref()));
                         if debug {
                             eprintln!("speed of the largest layer: GPU {:.0} GFLOP/s, CPU {:.0} GFLOP/s", gpu_speed / 1e9, cpu_speed / 1e9);
                         }
@@ -384,15 +416,24 @@ impl Device {
                         }
                         cpu(args)
                     }
-                    Err(e) if gpu => fail(&format!("no usable GPU (CUDA: {no_cuda}; Vulkan: {e})")),
+                    Err(e) if gpu => {
+                        if !no_metal.is_empty() {
+                            fail(&format!("no usable GPU (Metal: {no_metal}; Vulkan: {e})"))
+                        }
+                        fail(&format!("no usable GPU (CUDA: {no_cuda}; Vulkan: {e})"))
+                    }
                     Err(e) => fail(&format!("Vulkan: {e}")),
                 }
             }
-            _ => fail(&format!("unknown --device {d} (auto, gpu, cpu, cuda, vulkan, cuda:NAME, vulkan:NAME, gpu:NAME, ref)")),
+            _ => fail(&format!("unknown --device {d} (auto, gpu, cpu, metal, cuda, vulkan, metal:NAME, cuda:NAME, vulkan:NAME, gpu:NAME, ref)")),
         }
     }
     fn budget(&self) -> usize {
-        self.cuda.as_ref().map(|g| g.batch_tokens()).or(self.gpus.as_ref().map(|g| g.budget)).or(self.gpu.as_ref().map(|g| g.batch_tokens())).unwrap_or(4096)
+        self.cuda.as_ref().map(|g| g.batch_tokens())
+            .or(self.gpus.as_ref().map(|g| g.budget))
+            .or(self.metal.as_ref().map(|g| g.batch_tokens()))
+            .or(self.gpu.as_ref().map(|g| g.batch_tokens()))
+            .unwrap_or(4096)
     }
     /// The whole pass on NVIDIA cards (one or several).
     fn on_cards(&self) -> bool {
@@ -400,7 +441,7 @@ impl Device {
     }
     /// The path the arithmetic takes, as tools/compare.py names its tolerances.
     fn path(&self) -> &'static str {
-        if self.on_cards() { "cuda" } else if self.gpu.is_some() { "vulkan" } else if self.int16 { "cpu-int16" } else { "cpu" }
+        if self.on_cards() { "cuda" } else if self.metal.is_some() { "metal" } else if self.gpu.is_some() { "vulkan" } else if self.int16 { "cpu-int16" } else { "cpu" }
     }
     fn encode(&mut self, m: &Model, ids: &[u32], spans: &[Span], tap: &mut dyn FnMut(&str, &[f32]), dumping: bool) -> Vec<f32> {
         let _t = timer::Timer::start("encode");
@@ -411,6 +452,7 @@ impl Device {
                     // a GPU that fails mid-run (driver reset, out of memory): finish on the CPU
                     eprintln!("{}: {e}; continuing on the CPU", self.name);
                     self.gpu = None;
+                    self.int16 = true;
                     self.name = "CPU".to_string();
                 }
             }
@@ -587,13 +629,78 @@ fn run_gpus(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, emit: &
 /// One protein on the CPU with `kernels` (the CPU kernels a GPU device keeps), for a protein too long for the
 /// card's memory; `kernels` is given back also if `emit` unwinds (the GUI's cancel).
 fn on_cpu(m: &Model, kernels: &mut Box<dyn Kernels>, seq: &String, emit: &mut dyn FnMut(Scores)) {
-    let mut cpu = Device { name: "CPU".into(), int16: false, kernels: std::mem::replace(kernels, Box::new(ops::Reference)), gpu: None, cuda: None, gpus: None };
+    let mut cpu = Device { name: "CPU".into(), int16: false, kernels: std::mem::replace(kernels, Box::new(ops::Reference)), metal: None, gpu: None, cuda: None, gpus: None };
     let budget = cpu.budget();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(m, &mut cpu, std::slice::from_ref(seq), budget, None, &mut |_, s| emit(s))));
     *kernels = cpu.kernels;
     if let Err(e) = r {
         std::panic::resume_unwind(e);
     }
+}
+
+/// The Metal path of `run`: batches of whole proteins, full pass (embed -> layers -> blend -> pool -> head -> sigmoid)
+/// on Apple Metal unified memory. Matches `run_cuda` with OOM batch-halving and unwind-safe single-protein CPU fallback.
+fn run_metal(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option<&Path>, emit: &mut dyn FnMut(usize, Scores)) -> usize {
+    let (width, terms) = (m.width, m.terms.len());
+    let mut budget = budget;
+    let mut k = 0;
+    while k < seqs.len() {
+        let (batch, wins) = cuda_batch(m, seqs, k, budget);
+        let n = batch.proteins();
+        let (mut pooled, mut logits) = (Vec::new(), Vec::new());
+        let mut tap = |name: &str, x: &[f32]| match name {
+            "pooled" => pooled = x.to_vec(),
+            "logits" => logits = x.to_vec(),
+            _ => for &(p, i, start, len) in &wins {
+                let path = dump.unwrap().join(format!("s{p:02}.w{i}.{name}.npy"));
+                npy::write(&path, &x[start * width..(start + len) * width], &[len, width]).unwrap();
+            },
+        };
+        let timer = timer::Timer::start("metal_pass");
+        let scores = dev.metal.as_mut().unwrap().forward(&batch, if dump.is_some() { Some(&mut tap) } else { None });
+        drop(timer);
+        let scores = match scores {
+            Ok(s) => s,
+            Err(e) if e.contains("out of GPU memory") && n > 1 => {
+                budget = (batch.ids.len() / 2).max(1);
+                eprintln!("{}: {e}; going on with batches of {budget} tokens", dev.name);
+                continue;
+            }
+            Err(e) if e.contains("out of GPU memory") && dump.is_none() => {
+                eprintln!("{}: {e}; protein {} ({} residues) does not fit on the GPU: computing it on the CPU", dev.name, k + 1, seqs[k].chars().count());
+                let g = dev.metal.take();
+                let cpu_budget = dev.budget();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(m, dev, &seqs[k..k + 1], cpu_budget, None, &mut |_, s| emit(k, s));
+                }));
+                dev.metal = g;
+                if let Err(p) = r {
+                    std::panic::resume_unwind(p);
+                }
+                k += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("{}: {e}; continuing on the CPU", dev.name);
+                dev.metal = None;
+                dev.int16 = true;
+                dev.name = "CPU".to_string();
+                return k;
+            }
+        };
+        if let Some(dir) = dump {
+            for &(p, i, start, len) in &wins {
+                let t: Vec<i32> = batch.ids[start..start + len].iter().map(|&x| x as i32).collect();
+                npy::write(&dir.join(format!("s{p:02}.w{i}.tokens.npy")), &t, &[len]).unwrap();
+            }
+        }
+        for i in 0..n {
+            let part = |x: &[f32]| if x.is_empty() { Vec::new() } else { x[i * x.len() / n..(i + 1) * x.len() / n].to_vec() };
+            emit(k + i, Scores { raw: scores[i * terms..(i + 1) * terms].to_vec(), logits: part(&logits), pooled: part(&pooled) });
+        }
+        k += n;
+    }
+    k
 }
 
 /// Runs the proteins through the model in input order; `emit(index, scores)` is called once per protein, in order.
@@ -606,15 +713,17 @@ fn run(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option
         size: usize,
         last: bool,
     }
-    let cuda = dev.on_cards();
+    let full_gpu = dev.on_cards() || dev.metal.is_some();
     let done = if dev.gpus.is_some() {
         run_gpus(m, dev, seqs, budget, emit) // (never with --dump: Device::open takes one card then)
-    } else if cuda {
+    } else if dev.cuda.is_some() {
         run_cuda(m, dev, seqs, budget, dump, emit)
+    } else if dev.metal.is_some() {
+        run_metal(m, dev, seqs, budget, dump, emit)
     } else {
         0
     };
-    let budget = if cuda { dev.budget() } else { budget }; // after a card's failure: the CPU's batches
+    let budget = if full_gpu { dev.budget() } else { budget }; // after a GPU's failure: the CPU's batches
     let mut wins = Vec::new();
     for (p, s) in seqs.iter().enumerate().skip(done) {
         let w = seq::windows(s.chars().count(), m.window);
@@ -677,7 +786,13 @@ fn sigmoid(logits: &[f32]) -> Vec<f32> {
 /// What a device may show in the self-test: (the largest difference from the reference scores, the average error of
 /// the logits). FP32 paths (Vulkan, the reference arithmetic): 2e-3 at most.
 fn tolerance(dev: &Device) -> (f32, f32) {
-    if dev.on_cards() { TOLERANCE_CUDA } else if dev.int16 { TOLERANCE_INT16 } else { (2e-3, f32::INFINITY) }
+    if dev.on_cards() || dev.metal.as_ref().is_some_and(|g| g.uses_simdgroup()) {
+        TOLERANCE_CUDA
+    } else if dev.int16 {
+        TOLERANCE_INT16
+    } else {
+        (2e-3, f32::INFINITY)
+    }
 }
 
 /// The CPU's int16 path rounds the input of every encoder linear layer to 16 bits (a scale per row, fast.rs). The
@@ -793,11 +908,18 @@ pub(crate) fn self_test(m: &Model, dev: &mut Device) -> (Vec<TestRow>, (f32, f32
         }).collect();
         return (rows, limit);
     }
-    let on_card = dev.cuda.is_some();
+    let init_name = dev.name.clone();
+    let (on_card, on_metal, on_vk) = (dev.cuda.is_some(), dev.metal.is_some(), dev.gpu.is_some());
     let result = check(m, dev, usize::MAX);
-    // a card that failed part-way left the rest to the CPU (run_cuda): those scores pass, the card did not
+    // a GPU that failed part-way left the rest to the CPU: those scores pass, the GPU did not
     if on_card && dev.cuda.is_none() {
-        return (vec![TestRow { name: dev.name.clone(), ok: false, result: Err("the CUDA device failed during the test and the CPU finished it".into()) }], limit);
+        return (vec![TestRow { name: init_name, ok: false, result: Err("the CUDA device failed during the test and the CPU finished it".into()) }], limit);
+    }
+    if on_metal && dev.metal.is_none() {
+        return (vec![TestRow { name: init_name, ok: false, result: Err("the Metal device failed during the test and the CPU finished it".into()) }], limit);
+    }
+    if on_vk && dev.gpu.is_none() {
+        return (vec![TestRow { name: init_name, ok: false, result: Err("the Vulkan device failed during the test and the CPU finished it".into()) }], limit);
     }
     (vec![TestRow { name: dev.name.clone(), ok: passes(limit, result), result: Ok(result) }], limit)
 }
@@ -822,11 +944,20 @@ pub(crate) fn test_value(r: &TestRow, limit: (f32, f32)) -> String {
 
 /// What `finch info` shows, as rows (label, value): the program, the processor, NVIDIA cards, Vulkan devices.
 pub(crate) fn info_rows(args: &Args) -> Vec<(String, String)> {
+    let desc = cpu::describe();
+    let proc_line = if desc.is_empty() { format!("{} threads", args.threads) } else { format!("{} threads; {desc}", args.threads) };
     let mut rows = vec![
         ("finch".to_string(), format!("{} ({} {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)),
-        ("processor".to_string(), format!("{} threads; {}", args.threads, cpu::describe())),
+        ("processor".to_string(), proc_line),
         ("instruction set".to_string(), cpu::Isa::select("auto").unwrap().name().to_string()),
     ];
+    if cfg!(target_os = "macos") {
+        let mgpus = metal::devices();
+        if mgpus.is_empty() {
+            rows.push(("Metal".into(), "none".into()));
+        }
+        rows.extend(mgpus.into_iter().map(|g| ("Metal device".to_string(), g)));
+    }
     match cuda::devices() {
         Ok((cards, _)) if cards.is_empty() => rows.push(("CUDA".into(), "no NVIDIA card".into())),
         Ok((cards, driver)) => {
@@ -979,7 +1110,7 @@ fn main() {
     // start-up: reading the weights file, then choosing and preparing the device (kernels, weights to the card)
     let startup_s = t0.elapsed().as_secs_f64();
     let startup = format!("start-up {:.2} s: weights file {:.2} s, device {:.2} s{}", t0.elapsed().as_secs_f64(), (t1 - t0).as_secs_f64(),
-                          t1.elapsed().as_secs_f64(), dev.cuda.as_ref().map(|g| &g.startup).or(dev.gpus.as_ref().map(|g| &g.startup)).map(|s| format!(" ({s})")).unwrap_or_default());
+                          t1.elapsed().as_secs_f64(), dev.cuda.as_ref().map(|g| &g.startup).or(dev.gpus.as_ref().map(|g| &g.startup)).or(dev.metal.as_ref().map(|g| &g.startup)).map(|s| format!(" ({s})")).unwrap_or_default());
     eprintln!("{} ({}) on {}, {startup}", m.name, path.display(), dev.name);
     if command == "test" {
         let (rows, limit) = self_test(&m, &mut dev);

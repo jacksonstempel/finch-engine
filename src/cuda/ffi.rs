@@ -22,6 +22,9 @@ mod dl {
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
     }
+    #[cfg(target_os = "macos")]
+    pub const NAMES: &[&[u8]] = &[];
+    #[cfg(not(target_os = "macos"))]
     pub const NAMES: &[&[u8]] = &[b"libcuda.so.1\0", b"libcuda.so\0"];
     pub unsafe fn open(name: &[u8]) -> *mut c_void {
         dlopen(name.as_ptr() as _, 2 /* RTLD_NOW */)
