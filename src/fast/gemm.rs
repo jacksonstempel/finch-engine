@@ -68,9 +68,11 @@ instantiate!(micro_avx512: V = 16, MR = 12, FMA = true, "avx512f,avx512bw,avx512
 /// c[r][j] += sum_{p < kc} a[r * a_stride + p] * B[p][j] for r < rows and j < slices * nr; nr = 2V of `micro`.
 /// `panel` holds B as `slices` blocks of nr columns, each block kc rows of nr values (kc <= KC).
 /// `c` has `rows` rounded up to a multiple of MR rows of slices * nr values (the extra rows are scratch).
+/// # Safety
+/// The caller must ensure the current CPU supports the target features required by `micro`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub fn mul_panel<const MR: usize>(
+pub unsafe fn mul_panel<const MR: usize>(
     micro: Micro<MR>, nr: usize, a: &[f32], a_stride: usize, rows: usize, kc: usize, panel: &[f32], slices: usize, c: &mut [f32],
 ) {
     let width = slices * nr;

@@ -168,6 +168,7 @@ extern "C" __global__ void pool(const V16* hb, const u32* res, const f32* key, V
     __shared__ f32 fac[POOL_HEADS];                         // rescale of the running sums when the maximum grew
     __shared__ f32 top[POOL_HEADS], tot[POOL_HEADS];        // running maximum and total weight per head
     u32 p = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (p >= P) return;
     u32 per_row = W >> 3;
     bool own = tid < per_row;
     u32 r0 = res[p], r1 = res[p + 1];
@@ -209,7 +210,7 @@ extern "C" __global__ void pool(const V16* hb, const u32* res, const f32* key, V
             }
             f32 f = ex2((m - m_new) * LOG2E), t = tot[tid] * f;
             for (u32 g = 0; g < POOL_G; g++) {
-                f32 e = ex2((s[g] - m_new) * LOG2E);
+                f32 e = (r + g < r1) ? ex2((s[g] - m_new) * LOG2E) : 0.f;
                 wgt[g * POOL_HEADS + tid] = e;
                 t += e;
             }

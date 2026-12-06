@@ -313,3 +313,34 @@ fn int16_linear_special_rows() {
         assert!(y[120..].iter().all(|v| v.is_finite()), "{name}: the normal row");
     }
 }
+
+#[test]
+fn int16_quantize_tiny_row_and_gelu_extreme_negatives() {
+    // Tiny/subnormal row where I16_TOP / top overflows to +inf must not quantize zeros to -32767.
+    let mut r = Random(7);
+    let lin = r.linear(64, 32);
+    let mut x = vec![0.0f32; 64];
+    x[3] = 1e-38;
+    for (_, name, k) in int16_variants() {
+        let mut y = vec![0f32; 32];
+        k.linear(&x, &lin, Act::None, false, &mut y);
+        for (o, (&g, &b)) in y.iter().zip(&lin.bias).enumerate() {
+            assert!((g - b).abs() < 1e-6, "{name}: output {o}: {g} vs bias {b}");
+        }
+    }
+    // gelu on large negative inputs must return 0.0, not diverge to -inf or -2.
+    for x in [-15.0f32, -1e10, -1e35, -f32::MAX, f32::NEG_INFINITY] {
+        assert_eq!(gelu::<false>(x), 0.0, "gelu<false>({x})");
+        assert_eq!(gelu::<true>(x), 0.0, "gelu<true>({x})");
+    }
+}
+
+#[test]
+#[should_panic(expected = "attention spans must not overlap")]
+fn attention_rejects_overlapping_spans() {
+    let m = model(64, 2);
+    let (_, k) = kernels(2, Isa::Scalar);
+    let qkv = vec![0.0f32; 10 * 3 * 64];
+    let mut out = vec![0.0f32; 10 * 64];
+    k.attention(&qkv, &m, &[Span { start: 0, len: 6 }, Span { start: 4, len: 6 }], &mut out);
+}

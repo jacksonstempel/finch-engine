@@ -19,6 +19,7 @@ void main() {
     float s = 0.0;
     for (uint i = lane; i < width; i += 64) s += x[base + i];
     part[lane] = s;
+    memoryBarrierShared();
     barrier();
     float mean = total() / float(width);
     barrier();
@@ -28,6 +29,7 @@ void main() {
         s += d * d;
     }
     part[lane] = s;
+    memoryBarrierShared();
     barrier();
     float inv = 1.0 / sqrt(total() / float(width) + eps);
     for (uint i = lane; i < width; i += 64) y[base + i] = (x[base + i] - mean) * inv * gb[i] + gb[width + i];

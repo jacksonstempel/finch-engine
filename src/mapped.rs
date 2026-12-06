@@ -19,8 +19,16 @@ unsafe impl Send for Map {}
 unsafe impl Sync for Map {}
 
 impl Map {
-    pub fn open(file: &File) -> Result<Arc<Map>, String> {
-        let len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+    /// Maps `file` read-only (falling back to reading it into memory).
+    ///
+    /// # Safety
+    /// The file must not be modified or truncated by another process while the returned `Map` is alive.
+    pub unsafe fn open(file: &File) -> Result<Arc<Map>, String> {
+        let raw_len = file.metadata().map_err(|e| e.to_string())?.len();
+        let len = usize::try_from(raw_len)
+            .ok()
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| "file is too large to map".to_string())?;
         let map = match os::map(file, len) {
             Some(ptr) => Arc::new(Map { ptr, len, owned: None }),
             None => {
@@ -33,11 +41,15 @@ impl Map {
                 return Ok(Arc::new(Map { ptr: buf.as_ptr() as *const u8, len, owned: Some(buf) }));
             }
         };
-        // read ahead on a thread of its own: one byte per page, in order (the kernel's read-ahead does the rest)
+        // read ahead on a thread of its own: one byte per page, in order (the kernel's read-ahead does the rest).
+        // Stop early if the caller has already dropped the mapping.
         let ahead = map.clone();
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().name("finch-readahead".into()).spawn(move || {
             let mut sum = 0u8;
-            for at in (0..ahead.len).step_by(4096) {
+            for (step, at) in (0..ahead.len).step_by(4096).enumerate() {
+                if step & 255 == 0 && Arc::strong_count(&ahead) == 1 {
+                    break;
+                }
                 // SAFETY: inside the mapping; a volatile read so that it is not optimized away
                 sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(ahead.ptr.add(at)) });
             }
@@ -61,7 +73,9 @@ impl Drop for Map {
 
 /// int8 values: a part of a mapped file, or values of their own (built in memory, or changed: changing a mapped part
 /// copies it first).
-pub enum I8s {
+pub struct I8s(I8sInner);
+
+enum I8sInner {
     Mapped(Arc<Map>, usize, usize), // the map, offset, length
     Owned(Vec<i8>),
 }
@@ -69,42 +83,42 @@ pub enum I8s {
 impl I8s {
     /// `len` values at byte `at` of the map; None if outside it.
     pub fn mapped(map: &Arc<Map>, at: usize, len: usize) -> Option<I8s> {
-        (at.checked_add(len)? <= map.len).then(|| I8s::Mapped(map.clone(), at, len))
+        (at.checked_add(len)? <= map.len).then(|| I8s(I8sInner::Mapped(map.clone(), at, len)))
     }
 }
 
 impl Deref for I8s {
     type Target = [i8];
     fn deref(&self) -> &[i8] {
-        match self {
+        match &self.0 {
             // SAFETY: inside the map (checked in `mapped`); i8 and u8 have the same layout
-            I8s::Mapped(m, at, len) => unsafe { std::slice::from_raw_parts(m.ptr.add(*at) as *const i8, *len) },
-            I8s::Owned(v) => v,
+            I8sInner::Mapped(m, at, len) => unsafe { std::slice::from_raw_parts(m.ptr.add(*at) as *const i8, *len) },
+            I8sInner::Owned(v) => v,
         }
     }
 }
 
 impl DerefMut for I8s {
     fn deref_mut(&mut self) -> &mut [i8] {
-        if let I8s::Mapped(..) = self {
-            *self = I8s::Owned(self.to_vec());
+        if let I8sInner::Mapped(..) = self.0 {
+            self.0 = I8sInner::Owned(self.to_vec());
         }
-        match self {
-            I8s::Owned(v) => v,
-            I8s::Mapped(..) => unreachable!(),
+        match &mut self.0 {
+            I8sInner::Owned(v) => v,
+            I8sInner::Mapped(..) => unreachable!(),
         }
     }
 }
 
 impl From<Vec<i8>> for I8s {
     fn from(v: Vec<i8>) -> I8s {
-        I8s::Owned(v)
+        I8s(I8sInner::Owned(v))
     }
 }
 
 impl FromIterator<i8> for I8s {
     fn from_iter<I: IntoIterator<Item = i8>>(it: I) -> I8s {
-        I8s::Owned(it.into_iter().collect())
+        I8s(I8sInner::Owned(it.into_iter().collect()))
     }
 }
 
@@ -113,7 +127,7 @@ mod os {
     use std::ffi::c_void;
     use std::os::unix::io::AsRawFd;
     extern "C" {
-        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: isize) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> i32;
     }
     pub fn map(file: &std::fs::File, len: usize) -> Option<*const u8> {
@@ -151,7 +165,7 @@ mod os {
             if h.is_null() {
                 return None;
             }
-            let p = MapViewOfFile(h, 4 /* FILE_MAP_READ */, 0, 0, 0);
+            let p = MapViewOfFile(h, 4 /* FILE_MAP_READ */, 0, 0, len);
             CloseHandle(h);
             (!p.is_null()).then_some(p as *const u8)
         }

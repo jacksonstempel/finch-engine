@@ -51,7 +51,7 @@ def binary():
 
 def run(*args, input=None, check=True):
     """Runs `finch ARGS...`; returns its standard output as text (raises FinchError when it fails)."""
-    p = subprocess.run([binary(), *map(str, args)], input=input, capture_output=True, text=True, encoding="utf-8")
+    p = subprocess.run([binary(), *map(str, args)], input=input, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if check and p.returncode != 0:
         said = [line for line in p.stderr.splitlines() if line.strip()]
         raise FinchError(said[-1] if said else "finch stopped (exit code %d)" % p.returncode)
@@ -89,7 +89,7 @@ def predict(sequences, model=None, device="auto", top=None, min_score=None, spec
     if specific:
         args.append("--no-parents")
     if isinstance(sequences, (str, os.PathLike)) and os.path.isfile(sequences):
-        lines = run(os.fspath(sequences), *args).splitlines()
+        lines = run(*args, "--", os.path.abspath(os.fspath(sequences))).splitlines()
         return [_protein(json.loads(line)) for line in lines if line.strip()]
     if isinstance(sequences, os.PathLike) or (isinstance(sequences, str) and sequences.lower().endswith((".fasta", ".fa", ".faa", ".fas", ".txt"))):
         raise FileNotFoundError(os.fspath(sequences))
@@ -102,7 +102,13 @@ def predict(sequences, model=None, device="auto", top=None, min_score=None, spec
     if not pairs:
         return []
     # finch sees its own ids (p0, p1, ...), so that any id (with spaces, repeated) comes back as given
-    fasta = "".join(">p%d\n%s\n" % (i, "".join(str(s).split())) for i, (_, s) in enumerate(pairs))
+    chunks = []
+    for i, (_, s) in enumerate(pairs):
+        clean_s = "".join(str(s).split())
+        if ">" in clean_s:
+            raise ValueError("sequence %d contains '>' (pass a FASTA file path instead of raw FASTA text)" % i)
+        chunks.append(">p%d\n%s\n" % (i, clean_s))
+    fasta = "".join(chunks)
     got = {}
     try:
         out = run("-", *args, input=fasta)

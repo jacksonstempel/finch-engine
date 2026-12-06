@@ -54,7 +54,9 @@ macro_rules! imicro {
         #[inline(never)]
         pub unsafe fn $name(a: &[[u32; PAIRS]; $mr], b: &[u32], c: &mut [f32], stride: usize, pairs: usize) {
             use std::arch::x86_64::*;
-            assert!(pairs <= PAIRS && b.len() >= pairs * 2 * $v && c.len() >= ($mr - 1) * stride + 2 * $v);
+            let b_need = pairs.checked_mul(2 * $v).expect("imicro b size overflow");
+            let c_need = ($mr - 1usize).checked_mul(stride).and_then(|x| x.checked_add(2 * $v)).expect("imicro c size overflow");
+            assert!(pairs <= PAIRS && b.len() >= b_need && c.len() >= c_need);
             let mut acc = [[$zero(); 2]; $mr];
             let bp = b.as_ptr();
             for p in 0..pairs {
@@ -97,9 +99,11 @@ imicro!(imicro_avx512vnni, "avx512f,avx512bw,avx512vl,avx512vnni", MR = 12, V = 
 /// c[r][j] += sum_{p < pairs} A[r][p] . B[p][j] (pairs of terms) for r < rows and j < slices * nr.
 /// `a`: rows of pairs, `a_stride` pairs apart. `panel`: `slices` blocks of nr lanes, each `pairs` rows of nr.
 /// `c` has `rows` rounded up to a multiple of MR rows of slices * nr values (the extra rows are scratch).
+/// # Safety
+/// The caller must ensure the current CPU supports the target features required by `micro`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub fn imul_panel<const MR: usize>(
+pub unsafe fn imul_panel<const MR: usize>(
     micro: IMicro<MR>, nr: usize, a: &[u32], a_stride: usize, rows: usize, pairs: usize, panel: &[u32], slices: usize, c: &mut [f32],
 ) {
     let width = slices * nr;

@@ -58,9 +58,10 @@ pub struct Gpus {
     pub pool: Pool<Job, Out>,
     pub name: String,    // "4 x NVIDIA H100 80GB HBM3 (CUDA)"
     pub startup: String, // the slowest card's start-up
-    pub budget: usize,   // tokens per batch: the smallest card's
+    pub budget: usize,   // tokens per batch: the smallest working card's
     pub limit: Arc<AtomicUsize>, // fewer tokens per batch after a card ran out of memory (run_gpus resets it)
     cards: Vec<String>,  // per worker: the card's name
+    budgets: Vec<usize>, // per worker: each card's batch_tokens()
 }
 
 /// What a worker reports when its card is open.
@@ -107,12 +108,15 @@ impl Gpus {
     /// Opens the cards (CUDA indices), in parallel, each with the weights in `m`. Cards that fail to open are left
     /// out with a message; Err if none opens.
     pub fn open(m: &Arc<Model>, indices: &[usize]) -> Result<Gpus, String> {
+        if indices.is_empty() {
+            return Err("no CUDA devices requested".into());
+        }
         let (model, list) = (m.clone(), indices.to_vec());
         let limit = Arc::new(AtomicUsize::new(usize::MAX));
         let shared = limit.clone();
         let make: Make<Job, Out, Opened> = Arc::new(move |w| {
             let t = Instant::now();
-            let mut g = Gpu::open(&model, Some(&list[w].to_string()))?;
+            let mut g = Gpu::open_index(&model, list[w])?;
             let opened = Opened { name: g.name.clone(), startup: g.startup.clone(), budget: g.batch_tokens(), seconds: t.elapsed().as_secs_f64() };
             let mut busy = Busy { card: list[w], batches: 0, proteins: 0, seconds: 0.0, since: Instant::now() };
             let (terms, limit) = (model.terms.len(), shared.clone());
@@ -126,18 +130,19 @@ impl Gpus {
             Ok((work, opened))
         });
         let (mut pool, infos) = Pool::start(indices.len(), injected(indices.len()), make);
-        let (mut cards, mut errors, mut slowest, mut budget) = (Vec::new(), Vec::new(), None::<Opened>, cuda::BATCH_TOKENS);
+        let (mut cards, mut budgets, mut errors, mut slowest) = (Vec::new(), Vec::new(), Vec::new(), None::<Opened>);
         for (w, info) in infos.into_iter().enumerate() {
             match info {
                 Ok(o) => {
                     cards.push(o.name.clone());
-                    budget = budget.min(o.budget);
+                    budgets.push(o.budget);
                     if slowest.as_ref().map_or(true, |s| o.seconds > s.seconds) {
                         slowest = Some(o);
                     }
                 }
                 Err(e) => {
                     cards.push(format!("CUDA device {}", indices[w]));
+                    budgets.push(cuda::BATCH_TOKENS);
                     errors.push(format!("CUDA device {}: {e}", indices[w]));
                 }
             }
@@ -147,7 +152,7 @@ impl Gpus {
             eprintln!("{e}; not using it");
         }
         pool.names = cards.iter().zip(indices).map(|(n, i)| format!("{n} [card {i}]")).collect();
-        let mut g = Gpus { pool, name: String::new(), startup: format!("cards in parallel, the slowest {:.2} s: {}", slowest.seconds, slowest.startup), budget, limit, cards };
+        let mut g = Gpus { pool, name: String::new(), startup: format!("cards in parallel, the slowest {:.2} s: {}", slowest.seconds, slowest.startup), budget: cuda::BATCH_TOKENS, limit, cards, budgets };
         g.rename();
         Ok(g)
     }
@@ -161,6 +166,7 @@ impl Gpus {
     /// The name of the cards still working: "4 x NAME (CUDA)", or the names joined by " + " when they differ.
     pub fn rename(&mut self) {
         let alive: Vec<&str> = (0..self.cards.len()).filter(|&w| self.pool.is_alive(w)).map(|w| self.cards[w].trim_end_matches(" (CUDA)")).collect();
+        self.budget = (0..self.cards.len()).filter(|&w| self.pool.is_alive(w)).map(|w| self.budgets[w]).min().unwrap_or(cuda::BATCH_TOKENS);
         self.name = match alive.first() {
             None => "no CUDA device".to_string(),
             Some(first) if alive.len() == 1 => format!("{first} (CUDA)"),
