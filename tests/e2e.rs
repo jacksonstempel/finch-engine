@@ -1,0 +1,425 @@
+//! Unified end-to-end tests for the `finch` CLI binary, streaming `finch -`, zero-flag auto-resume,
+//! native `.fasta.gz`, `finch info --json`, and live `finch gui` HTTP server (auth, predict, cache, cancel).
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+fn finch_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_finch")
+}
+
+fn tiny_model() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"))
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("finch-e2e-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Minimal RFC 1952 gzip encoder using a stored DEFLATE block (zero dependencies; works on all OSes).
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    assert!(data.len() <= u16::MAX as usize);
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    crc = !crc;
+    let len = data.len() as u16;
+    let mut out = Vec::with_capacity(10 + 5 + data.len() + 8);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+    out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+/// Deterministic 128-bit FNV-1a run fingerprint matching `finch` for simulating interrupted `-o` runs.
+fn expected_fingerprint(ids: &[&str], seqs: &[&str], model_path: &Path, format_id: u64, top: usize, min_score: f32, no_parents: bool) -> String {
+    struct Fnv128(u128);
+    impl Fnv128 {
+        fn new() -> Self { Self(0x6c62272e07bb0142_62b821756295c58d) }
+        fn bytes(&mut self, b: &[u8]) {
+            for &x in b {
+                self.0 ^= x as u128;
+                self.0 = self.0.wrapping_mul(0x0000000001000000_000000000000013b);
+            }
+        }
+        fn u64(&mut self, v: u64) { self.bytes(&v.to_le_bytes()); }
+        fn str(&mut self, s: &str) { self.u64(s.len() as u64); self.bytes(s.as_bytes()); }
+    }
+    let mut h = Fnv128::new();
+    h.str("finch-run-1");
+    h.u64(seqs.len() as u64);
+    for (id, seq) in ids.iter().zip(seqs) {
+        h.str(id);
+        h.str(seq);
+    }
+    h.str(&model_path.file_name().unwrap().to_string_lossy());
+    h.u64(std::fs::metadata(model_path).unwrap().len());
+    h.u64(format_id);
+    h.u64(top as u64);
+    let min_bits = if min_score == 0.0 { 0.0f32.to_bits() } else { min_score.to_bits() };
+    h.u64(min_bits as u64);
+    h.u64(u64::from(no_parents));
+    format!("{:032x}", h.0)
+}
+
+#[test]
+fn cli_formats_gzip_and_info_json() {
+    let dir = temp_dir("cli");
+    let model = tiny_model();
+    let rec1 = ">sp|P1|ONE\nMKTAYIAKQRQISFVKSHFSRQ\n";
+    let rec2 = ">sp|P2|TWO\nMVLSPADKTNVKAAWGKVGAHA\n";
+    let fasta_text = format!("{rec1}{rec2}");
+
+    let plain = dir.join("in.fasta");
+    let gz_single = dir.join("in.fasta.gz");
+    let gz_multi = dir.join("multi.fasta.gz");
+    let tricky = dir.join("-tricky.fasta");
+    std::fs::write(&plain, &fasta_text).unwrap();
+    std::fs::write(&gz_single, gzip_stored(fasta_text.as_bytes())).unwrap();
+    let mut multi_bytes = gzip_stored(rec1.as_bytes());
+    multi_bytes.extend_from_slice(&gzip_stored(rec2.as_bytes()));
+    std::fs::write(&gz_multi, &multi_bytes).unwrap();
+    std::fs::write(&tricky, &fasta_text).unwrap();
+
+    // 1. All output formats inferred from -o extension (tsv, csv, json, jsonl, gaf)
+    let run_out = |ext: &str| -> String {
+        let out_path = dir.join(format!("out.{ext}"));
+        let res = Command::new(finch_bin())
+            .args(["--device", "cpu", "--model"]).arg(&model)
+            .arg("-o").arg(&out_path)
+            .arg(&plain)
+            .output().unwrap();
+        assert!(res.status.success(), "{ext} stderr: {}", String::from_utf8_lossy(&res.stderr));
+        assert!(!dir.join(format!("out.{ext}.partial")).exists());
+        std::fs::read_to_string(&out_path).unwrap()
+    };
+
+    let tsv = run_out("tsv");
+    assert!(tsv.starts_with("protein_id\tgo_id\tgo_name\tscore\traw_score\n"));
+    let csv = run_out("csv");
+    assert!(csv.starts_with("protein_id,go_id,go_name,score,raw_score\n"));
+    let json = run_out("json");
+    assert!(json.starts_with("[\n") && json.trim_end().ends_with(']'));
+    let jsonl = run_out("jsonl");
+    assert_eq!(jsonl.lines().count(), 2);
+
+    let gaf = run_out("gaf");
+    let gaf_lines: Vec<&str> = gaf.lines().collect();
+    assert_eq!(gaf_lines[0], "!gaf-version: 2.2");
+    assert!(gaf_lines[1].starts_with("!generated-by: finch "));
+    assert!(gaf_lines.len() > 2, "expected GAF rows");
+    for row in &gaf_lines[2..] {
+        let cols: Vec<&str> = row.split('\t').collect();
+        assert_eq!(cols.len(), 17, "GAF row must have 17 columns: {row}");
+        assert_eq!((cols[0], cols[3], cols[5], cols[6], cols[8], cols[11], cols[14]),
+                   ("finch", "enables", "finch:predict", "IEA", "F", "protein", "finch"));
+        assert_eq!(cols[13].len(), 8);
+    }
+
+    // 2. Plain, single-member .fasta.gz, concatenated multi-member .fasta.gz, gzipped stdin '-', and '-- -tricky.fasta' all match byte-for-byte
+    for (label, args) in [
+        ("gz", vec![gz_single.to_string_lossy().into_owned()]),
+        ("multi-gz", vec![gz_multi.to_string_lossy().into_owned()]),
+        ("tricky", vec!["--".into(), tricky.to_string_lossy().into_owned()]),
+    ] {
+        let out_path = dir.join(format!("{label}.tsv"));
+        let res = Command::new(finch_bin())
+            .args(["--device", "cpu", "--model"]).arg(&model)
+            .arg("-o").arg(&out_path)
+            .args(&args)
+            .output().unwrap();
+        assert!(res.status.success(), "{label} stderr: {}", String::from_utf8_lossy(&res.stderr));
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), tsv, "{label} output differed from plain FASTA");
+    }
+
+    let mut stdin_gz = Command::new(finch_bin())
+        .args(["-", "--format", "tsv", "--device", "cpu", "--top", "100000", "--model"]).arg(&model)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    stdin_gz.stdin.take().unwrap().write_all(&multi_bytes).unwrap();
+    let gz_out = stdin_gz.wait_with_output().unwrap();
+    assert!(gz_out.status.success(), "stdin gz stderr: {}", String::from_utf8_lossy(&gz_out.stderr));
+    assert_eq!(String::from_utf8(gz_out.stdout).unwrap(), tsv, "gzipped stdin output differed");
+
+    // 3. Built-in self-test (`finch test`)
+    let test_res = Command::new(finch_bin())
+        .args(["test", "--device", "cpu", "--model"]).arg(&model)
+        .output().unwrap();
+    assert!(test_res.status.success(), "finch test stderr: {}", String::from_utf8_lossy(&test_res.stderr));
+
+    // 4. `finch info --json` reports version, hardware fields, and deterministic 16-hex model fingerprint
+    let info_once = || -> String {
+        let res = Command::new(finch_bin())
+            .args(["info", "--json", "--model"]).arg(&model)
+            .output().unwrap();
+        assert!(res.status.success(), "info stderr: {}", String::from_utf8_lossy(&res.stderr));
+        String::from_utf8(res.stdout).unwrap()
+    };
+    let info1 = info_once();
+    let info2 = info_once();
+    assert_eq!(info1, info2, "finch info --json should be deterministic");
+    for needle in [
+        concat!("\"version\": \"", env!("CARGO_PKG_VERSION"), "\""),
+        "\"cpu\":", "\"cuda\":", "\"metal\":", "\"vulkan\":", "\"models\":",
+        "\"file\": \"finch-tiny.safetensors\"", "\"fingerprint\": \"",
+    ] {
+        assert!(info1.contains(needle), "missing {needle} in info --json:\n{info1}");
+    }
+    let fp_start = info1.find("\"fingerprint\": \"").unwrap() + "\"fingerprint\": \"".len();
+    let fp = &info1[fp_start..fp_start + 16];
+    assert!(fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "bad fingerprint: {fp}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streaming_stdin_interactive_and_bare() {
+    let model = tiny_model();
+    let mut child = Command::new(finch_bin())
+        .args(["-", "--format", "jsonl", "--device", "cpu", "--model"]).arg(&model)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("spawn finch -");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // Batch 1 flushes on blank line while stdin remains open
+    write!(stdin, ">b1_p0\nMKTAYIAKQRQISFVK\n>b1_p1\nMVLSPADKTNVKAAWG\n\n").unwrap();
+    stdin.flush().unwrap();
+    let (mut l0, mut l1) = (String::new(), String::new());
+    assert!(stdout.read_line(&mut l0).unwrap() > 0);
+    assert!(stdout.read_line(&mut l1).unwrap() > 0);
+    assert!(l0.contains("\"protein_id\":\"b1_p0\"") && l0.contains("\"length\":16"), "{l0}");
+    assert!(l1.contains("\"protein_id\":\"b1_p1\"") && l1.contains("\"length\":16"), "{l1}");
+
+    // Batch 2 on same warm process
+    write!(stdin, ">b2_p0\nACDEFGHIKLMNPQRSTVWY\n\n").unwrap();
+    stdin.flush().unwrap();
+    let mut l2 = String::new();
+    assert!(stdout.read_line(&mut l2).unwrap() > 0);
+    assert!(l2.contains("\"protein_id\":\"b2_p0\"") && l2.contains("\"length\":20"), "{l2}");
+
+    drop(stdin);
+    let mut extra = String::new();
+    assert_eq!(stdout.read_line(&mut extra).unwrap(), 0);
+    assert!(child.wait().unwrap().success());
+
+    // Bare sequence without '>' headers & --format json wrapper
+    let mut bare = Command::new(finch_bin())
+        .args(["-", "--format", "jsonl", "--device", "cpu", "--model"]).arg(&model)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    bare.stdin.take().unwrap().write_all(b"MKTAYIAKQR\n").unwrap();
+    let out = bare.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("\"protein_id\":\"query\""));
+
+    let mut jchild = Command::new(finch_bin())
+        .args(["-", "--format", "json", "--device", "cpu", "--model"]).arg(&model)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    jchild.stdin.take().unwrap().write_all(b">a\nMKTAY\n\n>b\nMVLSP\n\n").unwrap();
+    let jout = jchild.wait_with_output().unwrap();
+    assert!(jout.status.success());
+    let jtext = String::from_utf8(jout.stdout).unwrap();
+    assert!(jtext.starts_with("[\n") && jtext.trim_end().ends_with("\n]"));
+    assert!(jtext.contains("\"protein_id\":\"a\"") && jtext.contains("\"protein_id\":\"b\""));
+}
+
+#[test]
+fn auto_resume_and_mismatch_recovery() {
+    let dir = temp_dir("resume");
+    let model = tiny_model();
+    let ids = ["p0", "p1", "p2", "p3"];
+    let seqs = [
+        "MKTAYIAKQRQISFVKSHFSRQ",
+        "MVLSPADKTNVKAAWGKVGAHA",
+        "ACDEFGHIKLMNPQRSTVWYAC",
+        "GLSDGEWQLVLNVWGKVEADIP",
+    ];
+    let fasta = dir.join("in.fasta");
+    let fasta_text: String = ids.iter().zip(seqs).map(|(id, s)| format!(">{id}\n{s}\n")).collect();
+    std::fs::write(&fasta, &fasta_text).unwrap();
+
+    // Reference TSV & JSONL
+    let ref_tsv = dir.join("ref.tsv");
+    let ref_jsonl = dir.join("ref.jsonl");
+    for out in [&ref_tsv, &ref_jsonl] {
+        let r = Command::new(finch_bin())
+            .arg(&fasta).args(["-o"]).arg(out).args(["--device", "cpu", "--model"]).arg(&model)
+            .output().unwrap();
+        assert!(r.status.success(), "stderr: {}", String::from_utf8_lossy(&r.stderr));
+    }
+    let expected_tsv = std::fs::read_to_string(&ref_tsv).unwrap();
+    let expected_jsonl = std::fs::read_to_string(&ref_jsonl).unwrap();
+
+    // 1. TSV resume: torn trailing line + non-contiguous ckpt (0, 1, 3 -> stops at contiguous 2)
+    let out_tsv = dir.join("resumed.tsv");
+    let partial_tsv = dir.join("resumed.tsv.partial");
+    let ckpt_tsv = dir.join("resumed.tsv.partial.ckpt");
+    let prefix_tsv: String = expected_tsv.lines()
+        .filter(|l| l.starts_with("protein_id\t") || l.starts_with("p0\t") || l.starts_with("p1\t"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&partial_tsv, format!("{prefix_tsv}p2\tGO:0000000\ttorn_without_newline")).unwrap();
+    let fp_tsv = expected_fingerprint(&ids, &seqs, &model, 1, usize::MAX, 0.01, false);
+    std::fs::write(&ckpt_tsv, format!("finch-ckpt-1 {fp_tsv}\n0\n1\n3\n")).unwrap();
+
+    let res = Command::new(finch_bin())
+        .arg(&fasta).args(["-o"]).arg(&out_tsv).args(["--device", "cpu", "--model"]).arg(&model)
+        .output().unwrap();
+    assert!(res.status.success(), "stderr: {}", String::from_utf8_lossy(&res.stderr));
+    assert!(String::from_utf8_lossy(&res.stderr).contains("resuming from protein 2 of 4"));
+    assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), expected_tsv);
+    assert!(!partial_tsv.exists() && !ckpt_tsv.exists());
+
+    // 2. JSONL resume: exact byte offsets + uncommitted extra line + torn trailing ckpt line (no \n)
+    let out_jsonl = dir.join("resumed.jsonl");
+    let partial_jsonl = dir.join("resumed.jsonl.partial");
+    let ckpt_jsonl = dir.join("resumed.jsonl.partial.ckpt");
+    let jlines: Vec<&str> = expected_jsonl.lines().collect();
+    let line0 = format!("{}\n", jlines[0]);
+    let line1 = format!("{}\n", jlines[1]);
+    let (off0, off1) = (line0.len(), line0.len() + line1.len());
+    std::fs::write(&partial_jsonl, format!("{line0}{line1}{{\"uncommitted\":true}}\n")).unwrap();
+    let fp_jsonl = expected_fingerprint(&ids, &seqs, &model, 4, usize::MAX, 0.01, false);
+    std::fs::write(&ckpt_jsonl, format!("finch-ckpt-1 {fp_jsonl}\n0 {off0}\n1 {off1}\n2 999999")).unwrap();
+
+    let res = Command::new(finch_bin())
+        .arg(&fasta).args(["-o"]).arg(&out_jsonl).args(["--device", "cpu", "--model"]).arg(&model)
+        .output().unwrap();
+    assert!(res.status.success(), "stderr: {}", String::from_utf8_lossy(&res.stderr));
+    assert!(String::from_utf8_lossy(&res.stderr).contains("resuming from protein 2 of 4"));
+    assert_eq!(std::fs::read_to_string(&out_jsonl).unwrap(), expected_jsonl);
+    assert!(!partial_jsonl.exists() && !ckpt_jsonl.exists());
+
+    // 3. Mismatched setting (--min-score 0.5 vs saved 0.01 fingerprint) starts fresh instead of resuming
+    let out_fresh = dir.join("fresh.tsv");
+    let partial_fresh = dir.join("fresh.tsv.partial");
+    let ckpt_fresh = dir.join("fresh.tsv.partial.ckpt");
+    std::fs::write(&partial_fresh, "CORRUPT OLD PARTIAL\n").unwrap();
+    std::fs::write(&ckpt_fresh, format!("finch-ckpt-1 {fp_tsv}\n0\n1\n")).unwrap();
+
+    let res = Command::new(finch_bin())
+        .arg(&fasta).args(["-o"]).arg(&out_fresh)
+        .args(["--min-score", "0.5", "--device", "cpu", "--model"]).arg(&model)
+        .output().unwrap();
+    assert!(res.status.success(), "stderr: {}", String::from_utf8_lossy(&res.stderr));
+    assert!(!String::from_utf8_lossy(&res.stderr).contains("resuming from"));
+    assert!(!std::fs::read_to_string(&out_fresh).unwrap().contains("CORRUPT"));
+    assert!(!partial_fresh.exists() && !ckpt_fresh.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct KillOnDrop(Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn http_request(port: u16, head: &str, body: &[u8]) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.write_all(head.as_bytes()).unwrap();
+    if !body.is_empty() {
+        s.write_all(body).unwrap();
+    }
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (hdr, resp_body) = raw.split_once("\r\n\r\n").unwrap_or_else(|| panic!("invalid HTTP response: {raw:?}"));
+    let code: u16 = hdr.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    (code, resp_body.to_string())
+}
+
+#[test]
+fn gui_http_auth_predict_and_cancel() {
+    let dir = temp_dir("gui");
+    // Place tiny model as finch-650m.safetensors inside FINCH_HOME so `finch gui` discovers it immediately.
+    std::fs::copy(tiny_model(), dir.join("finch-650m.safetensors")).unwrap();
+
+    let mut child = Command::new(finch_bin())
+        .args(["gui", "--port", "0", "--no-browser"])
+        .env("FINCH_HOME", &dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn finch gui");
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let _guard = KillOnDrop(child);
+
+    // Wait for "finch is running at http://127.0.0.1:<port>/?t=<token>"
+    let mut line = String::new();
+    assert!(stdout.read_line(&mut line).unwrap() > 0, "gui exited before printing URL");
+    let url = line.split("http://127.0.0.1:").nth(1).expect(&line).trim();
+    let (port_str, tok) = url.split_once("/?t=").expect(url);
+    let port: u16 = port_str.parse().unwrap();
+
+    // 1. Auth checks: missing token & evil Host -> 403
+    let (code, _) = http_request(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"), b"");
+    assert_eq!(code, 403);
+    let (code, _) = http_request(port, &format!("GET /?t={tok} HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"), b"");
+    assert_eq!(code, 403);
+
+    // 2. Gzipped POST /predict -> 200 NDJSON with work_total, seq, focus, and term lineage
+    let fasta = b">p1 test\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ\n";
+    let gz = gzip_stored(fasta);
+    let req = format!(
+        "POST /predict?t={tok}&model=650m&device=cpu&specific=on&min=0.01&top=5 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n",
+        gz.len()
+    );
+    let (code, body) = http_request(port, &req, &gz);
+    assert_eq!(code, 200, "{body}");
+    let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
+    assert!(lines.len() >= 2, "{body}");
+    assert!(lines[0].contains("\"work_total\":"), "{}", lines[0]);
+    let prot = lines.iter().find(|l| l.contains("\"terms\":[")).expect(&body);
+    assert!(prot.contains("\"id\":\"p1\"") && prot.contains("\"seq\":\"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ\""), "{prot}");
+    assert!(prot.contains("\"focus\":["), "{prot}");
+
+    // 3. Cached re-report on same input with different min -> kept:true and focus preserved
+    let req_cached = format!(
+        "POST /predict?t={tok}&model=650m&device=cpu&specific=off&min=0.2&top=5 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n",
+        gz.len()
+    );
+    let (code, body2) = http_request(port, &req_cached, &gz);
+    assert_eq!(code, 200, "{body2}");
+    assert!(body2.contains("\"kept\":true") && body2.contains("\"focus\":["), "{body2}");
+
+    // 4. Mid-run TCP socket drop cancels cleanly and leaves the server healthy for the next request
+    let big: String = (0..40).map(|i| format!(">big{i}\n{}\n", "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ".repeat(10))).collect();
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let hdr = format!(
+            "POST /predict?t={tok}&model=650m&device=cpu&specific=on&min=0.01&top=5 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n",
+            big.len()
+        );
+        s.write_all(hdr.as_bytes()).unwrap();
+        s.write_all(big.as_bytes()).unwrap();
+        let mut peek = [0u8; 64];
+        let _ = s.read(&mut peek); // read response start, then drop socket mid-prediction!
+    }
+    let (code, body3) = http_request(port, &req, &gz);
+    assert_eq!(code, 200, "server must stay healthy after mid-run cancel: {body3}");
+    assert!(body3.contains("\"id\":\"p1\""), "{body3}");
+
+    drop(_guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}

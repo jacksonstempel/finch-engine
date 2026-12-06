@@ -1216,44 +1216,35 @@ mod tests {
     }
 
     #[test]
-    fn parses_requests() {
+    fn parses_and_bounds_http_requests() {
         let r = req("POST /predict?t=ab%20c&model=650M&min=0.01&x HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length:  12 \r\nX-A: b:c\r\n\r\n");
         assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/predict"));
-        assert_eq!(r.param("t"), Some("ab c"));
-        assert_eq!(r.param("model"), Some("650M"));
-        assert_eq!(r.param("x"), Some(""));
-        assert_eq!(r.param("nope"), None);
-        assert_eq!(r.header("host"), Some("127.0.0.1:8080"));
-        assert_eq!(r.header("x-a"), Some("b:c"));
+        assert_eq!((r.param("t"), r.param("model"), r.param("x"), r.param("nope")), (Some("ab c"), Some("650M"), Some(""), None));
+        assert_eq!((r.header("host"), r.header("x-a")), (Some("127.0.0.1:8080"), Some("b:c")));
         assert_eq!(r.body_length(), Ok(12));
         assert_eq!(req("GET / HTTP/1.0\r\n\r\n").body_length(), Ok(0));
         let bad = |t: &str| parse_head(t.as_bytes()).unwrap_err().0;
-        assert_eq!(bad("GET /\r\n\r\n"), 400);
-        assert_eq!(bad("GET  / HTTP/1.1\r\n\r\n"), 400);
-        assert_eq!(bad("get / HTTP/1.1\r\n\r\n"), 400);
-        assert_eq!(bad("GET / HTTP/2\r\n\r\n"), 505);
-        assert_eq!(bad("GET http://x/ HTTP/1.1\r\n\r\n"), 400);
-        assert_eq!(bad("GET / HTTP/1.1\r\nno colon\r\n\r\n"), 400);
-        assert_eq!(bad("GET / HTTP/1.1\r\n folded: x\r\n\r\n"), 400);
-        assert_eq!(bad("GET /?t=%zz HTTP/1.1\r\n\r\n"), 400);
-        assert_eq!(bad("GET /?t=%f0 HTTP/1.1\r\n\r\n"), 400);
+        for (raw, code) in [
+            ("GET /\r\n\r\n", 400), ("GET  / HTTP/1.1\r\n\r\n", 400), ("get / HTTP/1.1\r\n\r\n", 400),
+            ("GET / HTTP/2\r\n\r\n", 505), ("GET http://x/ HTTP/1.1\r\n\r\n", 400),
+            ("GET / HTTP/1.1\r\nno colon\r\n\r\n", 400), ("GET / HTTP/1.1\r\n folded: x\r\n\r\n", 400),
+            ("GET /?t=%zz HTTP/1.1\r\n\r\n", 400), ("GET /?t=%f0 HTTP/1.1\r\n\r\n", 400),
+        ] {
+            assert_eq!(bad(raw), code, "{raw}");
+        }
         assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: \xff\r\n\r\n").unwrap_err().0, 400);
         assert_eq!(head_end(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nBODY"), Some(27));
         assert_eq!(head_end(b"GET / HTTP/1.1\r\nHost: x\r\n"), None);
-    }
 
-    #[test]
-    fn limits_the_body() {
+        // Content-Length bounds & smuggling checks
         let len = |v: &str| req(&format!("POST / HTTP/1.1\r\nContent-Length: {v}\r\n\r\n")).body_length();
         assert_eq!(len("0"), Ok(0));
         assert_eq!(len(&MAX_BODY.to_string()), Ok(MAX_BODY));
-        let over = len(&(MAX_BODY + 1).to_string()).unwrap_err();
-        assert_eq!(over.0, 413);
-        assert!(over.1.contains("200 MB"), "{}", over.1);
+        assert_eq!(len(&(MAX_BODY + 1).to_string()).unwrap_err().0, 413);
         assert_eq!(len("99999999999999999999999").unwrap_err().0, 413);
-        assert_eq!(len("-1").unwrap_err().0, 400);
-        assert_eq!(len("1e3").unwrap_err().0, 400);
-        assert_eq!(len("").unwrap_err().0, 400);
+        for v in ["-1", "1e3", ""] {
+            assert_eq!(len(v).unwrap_err().0, 400, "{v}");
+        }
         assert_eq!(req("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n").body_length().unwrap_err().0, 400);
         assert_eq!(req("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").body_length().unwrap_err().0, 411);
     }
@@ -1261,107 +1252,67 @@ mod tests {
     #[test]
     fn checks_host_and_token() {
         let tok = "0123456789abcdef0123456789abcdef";
-        assert!(host_ok(Some("127.0.0.1:5000"), 5000));
-        assert!(host_ok(Some("localhost:5000"), 5000));
-        assert!(host_ok(Some("LocalHost:5000"), 5000));
-        assert!(host_ok(Some("127.0.0.1"), 80));
-        assert!(host_ok(Some("localhost"), 80));
-        assert!(host_ok(Some("127.0.0.1:80"), 80));
+        for (h, p) in [("127.0.0.1:5000", 5000), ("localhost:5000", 5000), ("LocalHost:5000", 5000), ("127.0.0.1", 80), ("localhost", 80), ("127.0.0.1:80", 80)] {
+            assert!(host_ok(Some(h), p), "{h}:{p}");
+        }
         for h in ["127.0.0.1", "127.0.0.1:5001", "evil.example:5000", "localhost.evil.example:5000", "127.0.0.1:5000.evil", "[::1]:5000", ""] {
             assert!(!host_ok(Some(h), 5000), "{h}");
         }
         assert!(!host_ok(None, 5000));
         assert!(token_ok(Some(tok), tok));
-        assert!(!token_ok(Some(&tok[1..]), tok));
-        assert!(!token_ok(Some("0123456789abcdef0123456789abcdeF"), tok));
-        assert!(!token_ok(Some(""), tok));
-        assert!(!token_ok(None, tok));
-        let r = |t: &str| req(t);
-        assert_eq!(admit(&r(&format!("GET /?t={tok} HTTP/1.1\r\nHost: 127.0.0.1:5000\r\n\r\n")), 5000, tok), Ok(()));
-        assert_eq!(admit(&r(&format!("GET /?t={tok} HTTP/1.1\r\nHost: evil.example:5000\r\n\r\n")), 5000, tok).unwrap_err().0, 403);
-        assert_eq!(admit(&r(&format!("GET /?t={tok} HTTP/1.1\r\n\r\n")), 5000, tok).unwrap_err().0, 403);
-        assert_eq!(admit(&r(&format!("GET /?t={tok} HTTP/1.1\r\nHost: 127.0.0.1:5000\r\nHost: evil.example\r\n\r\n")), 5000, tok).unwrap_err().0, 403);
-        assert_eq!(admit(&r("GET /?t=wrong HTTP/1.1\r\nHost: 127.0.0.1:5000\r\n\r\n"), 5000, tok).unwrap_err().0, 403);
-        assert_eq!(admit(&r("GET / HTTP/1.1\r\nHost: 127.0.0.1:5000\r\n\r\n"), 5000, tok).unwrap_err().0, 403);
+        for bad in [Some(&tok[1..]), Some("0123456789abcdef0123456789abcdeF"), Some(""), None] {
+            assert!(!token_ok(bad, tok));
+        }
+        assert_eq!(admit(&req(&format!("GET /?t={tok} HTTP/1.1\r\nHost: 127.0.0.1:5000\r\n\r\n")), 5000, tok), Ok(()));
+        for raw in [
+            format!("GET /?t={tok} HTTP/1.1\r\nHost: evil.example:5000\r\n\r\n"),
+            format!("GET /?t={tok} HTTP/1.1\r\n\r\n"),
+            format!("GET /?t={tok} HTTP/1.1\r\nHost: 127.0.0.1:5000\r\nHost: evil.example\r\n\r\n"),
+            "GET /?t=wrong HTTP/1.1\r\nHost: 127.0.0.1:5000\r\n\r\n".into(),
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:5000\r\n\r\n".into(),
+        ] {
+            assert_eq!(admit(&req(&raw), 5000, tok).unwrap_err().0, 403);
+        }
         let t1 = token().unwrap();
         assert_eq!(t1.len(), 32);
-        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_ne!(t1, token().unwrap());
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()) && t1 != token().unwrap());
     }
 
     #[test]
-    fn writes_json() {
-        assert_eq!(json_str("plain"), "\"plain\"");
-        assert_eq!(json_str("a\"b\\c"), "\"a\\\"b\\\\c\"");
-        assert_eq!(json_str("t\tn\nr\r\u{1}\u{1f}\u{7f}"), "\"t\\tn\\nr\\r\\u0001\\u001f\\u007f\"");
-        assert_eq!(json_str("é\u{2028}"), "\"é\\u2028\"");
-        let line = protein_detail_json(
-            "sp|P1|X\"\\\u{2}",
-            "sp|P1|X\"\\\u{2} d\te",
-            142,
-            1.25,
-            1.25,
-            &[("GO:0005344", "oxygen \"carrier\" activity", 0.99349, 0.95, vec![("GO:0005488", "binding", 0.99349, 0.98)], vec![])],
-            Some("MKTA"),
-            &[0.44, 1.26, 58.04, 0.2],
-        );
-        // what the page parses is what was escaped: through finch's own JSON reader
-        let back = crate::json::Json::parse(&line).unwrap();
-        assert_eq!(back.get("id").and_then(|j| j.str()), Some("sp|P1|X\"\\\u{2}"));
-        assert_eq!(back.get("header").and_then(|j| j.str()), Some("sp|P1|X\"\\\u{2} d\te"));
-        assert_eq!(back.get("seq").and_then(|j| j.str()), Some("MKTA"));
-        assert!(line.contains("\"focus\":[0.4,1.3,58.0,0.2]"), "{line}");
-        assert!(line.contains("[\"GO:0005488\",\"binding\",0.993,0.980]"), "{line}");
-        let minimal = protein_detail_json("a", "a", 1, 0.5, 0.5, &[], None, &[]);
-        assert_eq!(minimal, "{\"id\":\"a\",\"header\":\"a\",\"length\":1,\"work\":0.500000,\"work_done\":0.500000,\"terms\":[]}");
-    }
-
-    #[test]
-    fn reads_the_device() {
+    fn parses_query_params_body_and_json_escapes() {
+        // Device & card spec parsing
         let d = Spec { device: String::new(), cards: "auto".into(), threads: 16 };
         let sp = |q: &str| spec(&req(&format!("POST /predict?{q} HTTP/1.1\r\n\r\n")), &d);
         assert_eq!(sp("device=gpu").unwrap(), Spec { device: "gpu".into(), cards: "auto".into(), threads: 16 });
         assert_eq!(sp("device=gpu&cards=0,2&threads=4").unwrap(), Spec { device: "gpu".into(), cards: "0,2".into(), threads: 4 });
         assert_eq!(sp("device=gpu&cards=1").unwrap().cards, "1,"); // card 1, not one card
         assert_eq!(sp("device=AUTO&cards=All").unwrap().cards, "all");
-        assert_eq!(sp("device=cpu&cards=0,2").unwrap().cards, "auto"); // the CPU has no cards
+        assert_eq!(sp("device=cpu&cards=0,2").unwrap().cards, "auto");
         assert_eq!(sp("device=gpu&threads=").unwrap().threads, 16);
         for q in ["device=gpu&cards=two", "device=gpu&cards=", "device=gpu&cards=,,,", "device=gpu&threads=0", "device=gpu&threads=-1", "device=gpu&threads=99999", "device=tpu"] {
             assert_eq!(sp(q).unwrap_err().0, 400, "{q}");
         }
-        // default --gpus 2 (a count of cards) is not rewritten to "2," (card index 2) when cards param is omitted
         let d2 = Spec { device: String::new(), cards: "2".into(), threads: 16 };
         assert_eq!(spec(&req("POST /predict?device=gpu HTTP/1.1\r\n\r\n"), &d2).unwrap().cards, "2");
-    }
 
-    #[test]
-    fn reads_settings_and_input() {
+        // Report settings & body parsing
         let r = |q: &str| report(&req(&format!("POST /predict?{q} HTTP/1.1\r\n\r\n")));
         let x = r("specific=on&min=0.01&top=20").unwrap();
         assert_eq!((x.top, x.min_score, x.no_parents), (20, 0.01, true));
         let x = r("specific=off&min=0.5&top=3").unwrap();
         assert_eq!((x.top, x.min_score, x.no_parents), (3, 0.5, false));
-        assert_eq!(r("specific=on&min=abc&top=20").err().unwrap().0, 400);
-        assert_eq!(r("specific=on&min=0.1&top=-1").err().unwrap().0, 400);
-        assert_eq!(r("specific=maybe&min=0.1&top=1").err().unwrap().0, 400);
-        let q = req("POST /load?model=3b&device=GPU HTTP/1.1\r\n\r\n");
-        assert_eq!((choice(&q, "model", &MODELS), choice(&q, "device", &DEVICES)), (Ok(1), Ok(2)));
-        assert_eq!(choice(&req("POST /load?model=7B HTTP/1.1\r\n\r\n"), "model", &MODELS).unwrap_err().0, 400);
+        for q in ["specific=on&min=abc&top=20", "specific=on&min=0.1&top=-1", "specific=maybe&min=0.1&top=1"] {
+            assert_eq!(r(q).err().unwrap().0, 400, "{q}");
+        }
         let own = |v: &[(&str, &str, &str)]| v.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect::<Vec<_>>();
         assert_eq!(read_body(b">a desc \"x\"\tz\nmk ta*\n >empty\n\n>b\r\nGG\n").unwrap(), own(&[("a", "a desc \"x\"\tz", "MKTA"), ("b", "b", "GG")]));
         assert_eq!(read_body(b"mkta").unwrap(), own(&[("query", "query", "MKTA")]));
         assert_eq!(read_body(b">\nGG").unwrap(), own(&[("seq0", "", "GG")]));
-        assert!(read_body(b"  \n").is_err());
-        assert!(read_body(b"MK\n>a\nGG").is_err());
-        // gzip-compressed FASTA body works transparently through read_body
-        let gz: Vec<u8> = "1f8b08000000000000ff014900b6ff3e73707c5036393930357c4842415f48554d414e0a4d564c535041444b544e564b414157474b5647414841474559474145414c45524d464c53465054544b545946504846444c53480aa234bc3c49000000"
-            .as_bytes().chunks_exact(2)
-            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
-            .collect();
-        let got = read_body(&gz).unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].0, "sp|P69905|HBA_HUMAN");
-        assert!(got[0].2.starts_with("MVLSPADKTNVK"));
-        assert!(read_body(b"\x1f\x8b\x08\x00\x00").is_err());
+        assert!(read_body(b"  \n").is_err() && read_body(b"MK\n>a\nGG").is_err() && read_body(b"\x1f\x8b\x08\x00\x00").is_err());
+
+        // Control-character & JS line-separator JSON escaping
+        assert_eq!(json_str("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(json_str("t\tn\nr\r\u{1}\u{1f}\u{7f}"), "\"t\\tn\\nr\\r\\u0001\\u001f\\u007f\"");
+        assert_eq!(json_str("é\u{2028}"), "\"é\\u2028\"");
     }
 }

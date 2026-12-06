@@ -109,6 +109,7 @@ jobs:
           assert [x['id'] for x in r] == ['a', 'b c'] and all(len(x['terms']) == 3 for x in r), r
           print('python ok', f.__version__)
           "
+          python -m unittest discover -s tests -p "test_*.py" -v
 
   testpypi:
     needs: test

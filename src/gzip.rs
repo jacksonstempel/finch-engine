@@ -460,24 +460,21 @@ mod tests {
     const VEC_LONG_CODES: &str = "1f8b08000000000000ff05c18101c3300cc3b0dbb6b5892d91ffbf33e0f3fdfd9ee779dff77dcf39e79c73eebdf7de7befbdf7cecccccccccccccccccccceeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee6e922449922449922449922449922449922449922469dbb66ddbb66ddbb66ddbb66ddbb66ddbb66ddbb66ddbb66ddbb66ddbb66ddbb62d000000000000000000000000000000000000000000000000000000000000000000000080aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa7fa3cd881461020000";
 
     #[test]
-    fn crc32_check_value_and_passthrough() {
+    fn decompresses_deflate_modes_multi_member_and_passthrough() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert!(!is_gzip(b">p1\nMKTAY\n"));
-        assert!(is_gzip(&[0x1f, 0x8b, 0x08]));
+        assert!(!is_gzip(b">p1\nMKTAY\n") && is_gzip(&[0x1f, 0x8b, 0x08]));
         let plain = b">p1\nMKTAY\n";
         let got = maybe_gunzip(plain, Some(1024)).unwrap();
-        assert!(matches!(got, Cow::Borrowed(_)));
-        assert_eq!(&*got, plain);
-    }
+        assert!(matches!(got, Cow::Borrowed(_)) && &*got == plain);
 
-    #[test]
-    fn decompresses_stored_fixed_dynamic_and_long_codes() {
-        // Stored block (btype=0)
+        // Stored (btype=0) & Fixed Huffman (btype=1)
         assert_eq!(&*maybe_gunzip(&hex(VEC_STORED), None).unwrap(), FASTA_SHORT);
+        assert_eq!(&*maybe_gunzip(&hex(VEC_FIXED), None).unwrap(), FASTA_SHORT.repeat(4).as_slice());
 
-        // Fixed Huffman (btype=1)
-        let want_fixed: Vec<u8> = FASTA_SHORT.repeat(4);
-        assert_eq!(&*maybe_gunzip(&hex(VEC_FIXED), None).unwrap(), want_fixed.as_slice());
+        // Concatenated multi-member gzip (BGZF / NCBI .faa.gz)
+        let mut multi = hex(VEC_STORED);
+        multi.extend_from_slice(&hex(VEC_FIXED));
+        assert_eq!(&*maybe_gunzip(&multi, None).unwrap(), FASTA_SHORT.repeat(5).as_slice());
 
         // Dynamic Huffman (btype=2) with FEXTRA, FNAME, FCOMMENT, FHCRC
         let mut want_dyn = Vec::new();
@@ -497,14 +494,6 @@ mod tests {
             want_long.resize(want_long.len() + cnt, b'A' + i as u8);
         }
         assert_eq!(&*maybe_gunzip(&hex(VEC_LONG_CODES), None).unwrap(), want_long.as_slice());
-    }
-
-    #[test]
-    fn supports_concatenated_multi_member_gzip() {
-        let mut multi = hex(VEC_STORED);
-        multi.extend_from_slice(&hex(VEC_FIXED));
-        let got = maybe_gunzip(&multi, None).unwrap();
-        assert_eq!(&*got, FASTA_SHORT.repeat(5).as_slice());
     }
 
     #[test]

@@ -379,19 +379,48 @@ impl Model {
 mod tests {
     use super::*;
 
-    #[test]
-    fn fingerprint_and_inspect_tiny_model() {
-        let p = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"));
-        let fp1 = fingerprint(p).unwrap();
-        let fp2 = fingerprint(p).unwrap();
-        assert_eq!(fp1, fp2);
-        assert_eq!(fp1.len(), 16);
-        assert!(fp1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{fp1}");
+    fn st_file(header_json: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = (header_json.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(header_json.as_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
 
-        let info = inspect(p).unwrap();
-        assert_eq!(info.fingerprint, fp1);
-        assert!(info.bytes > 0);
-        assert!(!info.name.is_empty());
-        assert!(info.width > 0 && info.layers > 0 && info.terms > 0);
+    #[test]
+    fn rejects_malformed_safetensors() {
+        let dir = std::env::temp_dir().join(format!("finch-weights-neg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let check_bad = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            assert!(Model::load(&p).is_err(), "{name} should fail Model::load");
+        };
+
+        // Truncated length prefix, absurd >100MB header length, truncated header, non-JSON header
+        check_bad("empty.st", b"");
+        check_bad("short_len.st", &[1, 2, 3]);
+        check_bad("huge_hdr.st", &(u64::MAX).to_le_bytes());
+        check_bad("trunc_hdr.st", &100u64.to_le_bytes());
+        check_bad("bad_json.st", &st_file("{not json", b""));
+        check_bad("arr_hdr.st", &st_file("[]", b""));
+
+        // Non-finite (1e400), negative, reversed, and past-EOF data_offsets
+        check_bad("inf_off.st", &st_file(r#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,1e400]}}"#, &[0; 8]));
+        check_bad("neg_off.st", &st_file(r#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[-4,0]}}"#, &[0; 8]));
+        check_bad("rev_off.st", &st_file(r#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[8,4]}}"#, &[0; 16]));
+        check_bad("short_payload.st", &st_file(r#"{"x":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#, &[0; 4]));
+
+        // Pathological model config values (heads=0, huge layers) must fail cleanly without panicking or OOMing
+        check_bad("zero_heads.st", &st_file(
+            r#"{"__metadata__":{"config":"{\"width\":64,\"heads\":0,\"layers\":1,\"mlp\":128,\"vocab\":33,\"window\":1022,\"pool_heads\":4,\"eps\":1e-5}","terms":"[]","edges":"[]"}}"#,
+            b"",
+        ));
+        check_bad("huge_layers.st", &st_file(
+            r#"{"__metadata__":{"config":"{\"width\":64,\"heads\":4,\"layers\":1000000000,\"mlp\":128,\"vocab\":33,\"window\":1022,\"pool_heads\":4,\"eps\":1e-5}","terms":"[]","edges":"[]"}}"#,
+            b"",
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

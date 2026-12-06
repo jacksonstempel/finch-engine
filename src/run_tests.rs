@@ -51,29 +51,21 @@ fn scores_do_not_depend_on_neighbours_order_batches_or_threads() {
         let twice: Vec<String> = seqs.iter().chain(&seqs).cloned().collect();
         let got = scores(&m, &mut cpu_device(4, isa), &twice, 3000);
         assert!(got[..seqs.len()] == base[..] && got[seqs.len()..] == base[..], "a repeated protein scores differently");
-    }
-}
 
-#[test]
-fn chunked_bucketing_emits_in_exact_input_order_and_computes_focus() {
-    let m = tiny();
-    let isa = cpu::Isa::select("auto").unwrap();
-    // Mixed short/long lengths so longest-first sorting heavily reorders within a chunk
-    let lengths = [3usize, 120, 7, 450, 1, 90, 200, 15, 600, 12];
-    let seqs: Vec<String> = lengths.iter().enumerate()
-        .map(|(i, &n)| (0..n).map(|j| b"ACDEFGHIKLMNPQRSTVWY"[(i * 11 + j * 5) % 20] as char).collect())
-        .collect();
-    let mut emitted_order = Vec::new();
-    let mut progress_seen = vec![false; seqs.len()];
-    let mut dev = cpu_device(2, isa);
-    run_opts(&m, &mut dev, &seqs, 200, None, true, Some(&mut |orig_i, _imm| {
-        progress_seen[orig_i] = true;
-    }), &mut |p, s| {
-        emitted_order.push(p);
-        assert_eq!(s.focus.len(), lengths[p], "focus length mismatch for protein {p}");
-        let mean: f32 = s.focus.iter().sum::<f32>() / lengths[p] as f32;
-        assert!((mean - 1.0).abs() < 1e-4, "protein {p} mean focus {mean}");
-    });
-    assert_eq!(emitted_order, (0..seqs.len()).collect::<Vec<_>>());
-    assert!(progress_seen.iter().all(|&x| x));
+        // Chunked longest-first bucketing still emits in exact original input order and computes valid focus + progress.
+        let mut emitted_order = Vec::new();
+        let mut progress_seen = vec![false; seqs.len()];
+        let mut dev = cpu_device(2, isa);
+        run_opts(&m, &mut dev, &seqs, 2000, None, true, Some(&mut |orig_i, _| {
+            progress_seen[orig_i] = true;
+        }), &mut |p, s| {
+            emitted_order.push(p);
+            assert_eq!(s.raw.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), base[p]);
+            assert_eq!(s.focus.len(), lengths[p], "focus length mismatch for protein {p}");
+            let mean: f32 = s.focus.iter().sum::<f32>() / lengths[p] as f32;
+            assert!((mean - 1.0).abs() < 1e-4, "protein {p} mean focus {mean}");
+        });
+        assert_eq!(emitted_order, (0..seqs.len()).collect::<Vec<_>>());
+        assert!(progress_seen.iter().all(|&x| x));
+    }
 }

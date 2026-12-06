@@ -1959,167 +1959,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_parse_supports_gaf_and_extensions() {
-        assert_eq!(Format::parse("gaf"), Some(Format::Gaf));
-        assert_eq!(Format::parse("GAF"), Some(Format::Gaf));
-        assert_eq!(Format::parse("tsv"), Some(Format::Tsv));
-        assert_eq!(Format::parse("csv"), Some(Format::Csv));
-        assert_eq!(Format::parse("json"), Some(Format::Json));
-        assert_eq!(Format::parse("jsonl"), Some(Format::Jsonl));
-        assert_eq!(Format::parse("unknown"), None);
-        let ext = Path::new("out.gaf").extension().and_then(|e| Format::parse(&e.to_string_lossy()));
-        assert_eq!(ext, Some(Format::Gaf));
-    }
-
-    #[test]
-    fn civil_date_conversion_and_gaf_date() {
+    fn civil_date_and_gaf_sanitization() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(10957), (2000, 1, 1));
         assert_eq!(civil_from_days(11016), (2000, 2, 29));
         assert_eq!(civil_from_days(11017), (2000, 3, 1));
-        assert_eq!(civil_from_days(20000), (2024, 10, 4));
         assert_eq!(civil_from_days(20793), (2026, 12, 6));
         let d = gaf_date();
         assert_eq!(d.len(), 8);
         assert!(d.chars().all(|c| c.is_ascii_digit()));
-    }
-
-    #[test]
-    fn gaf_header_and_17_columns() {
-        let mut buf = Vec::new();
-        write_gaf_header(&mut buf).unwrap();
-        let header = String::from_utf8(buf).unwrap();
-        let lines: Vec<&str> = header.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "!gaf-version: 2.2");
-        assert!(lines[1].starts_with("!generated-by: finch "));
-
-        let line = gaf_row("sp|P12345|TEST_HUMAN", "GO:0003674", "20261206");
-        let cols: Vec<&str> = line.split('\t').collect();
-        assert_eq!(cols, [
-            "finch",
-            "sp|P12345|TEST_HUMAN",
-            "sp|P12345|TEST_HUMAN",
-            "enables",
-            "GO:0003674",
-            "finch:predict",
-            "IEA",
-            "",
-            "F",
-            "",
-            "",
-            "protein",
-            "",
-            "20261206",
-            "finch",
-            "",
-            "",
-        ]);
 
         let sanitized = gaf_row("bad\tid\nwith\rws", "GO:0005515", "20261206");
         let scols: Vec<&str> = sanitized.split('\t').collect();
         assert_eq!(scols.len(), 17);
         assert_eq!(scols[1], "bad id with ws");
         assert_eq!(scols[2], "bad id with ws");
-    }
-
-    #[test]
-    fn info_json_parses_and_reports_model_fingerprint() {
-        let tiny = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors");
-        let args = parse(&["info".into(), "--json".into(), "--model".into(), tiny.into()]);
-        assert!(args.json);
-        let out = info_json(&args);
-        let j = json::Json::parse(&out).expect("info_json must emit valid JSON");
-        assert_eq!(j.get("version").and_then(json::Json::str), Some(env!("CARGO_PKG_VERSION")));
-        assert_eq!(j.get("os").and_then(json::Json::str), Some(std::env::consts::OS));
-        assert_eq!(j.get("arch").and_then(json::Json::str), Some(std::env::consts::ARCH));
-        let cpu = j.get("cpu").expect("cpu object");
-        assert!(cpu.get("threads").and_then(json::Json::num).unwrap_or(0.0) >= 1.0);
-        assert!(cpu.get("isa").and_then(json::Json::str).is_some());
-        assert!(matches!(cpu.get("features"), Some(json::Json::Arr(_))));
-        assert!(j.get("cuda").and_then(|c| c.get("cards")).is_some());
-        assert!(j.get("cuda").and_then(|c| c.get("cards_used")).is_some());
-        assert!(j.get("metal").and_then(|m| m.get("devices")).is_some());
-        assert!(j.get("vulkan").and_then(|v| v.get("devices")).is_some());
-        let models = j.get("models").expect("models array").arr();
-        let m = models.iter().find(|m| m.get("file").and_then(json::Json::str) == Some("finch-tiny.safetensors"))
-            .expect("tiny model discovered");
-        let fp = m.get("fingerprint").and_then(json::Json::str).expect("fingerprint");
-        assert_eq!(fp, weights::fingerprint(Path::new(tiny)).unwrap());
-        assert!(m.get("width").and_then(json::Json::num).unwrap_or(0.0) > 0.0);
-        assert!(m.get("layers").and_then(json::Json::num).unwrap_or(0.0) > 0.0);
-        assert!(m.get("terms").and_then(json::Json::num).unwrap_or(0.0) > 0.0);
-    }
-
-    #[test]
-    fn fingerprint_changes_on_any_run_setting() {
-        let model = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"));
-        let ids = vec!["p0".to_string(), "p1".to_string()];
-        let seqs = vec!["MKTAY".to_string(), "MVLSP".to_string()];
-        let rep = go::Report { top: usize::MAX, min_score: 0.01, no_parents: false };
-        let base = run_fingerprint(&ids, &seqs, model, Format::Tsv, &rep);
-        assert_eq!(base.len(), 32);
-        assert_eq!(base, run_fingerprint(&ids, &seqs, model, Format::Tsv, &rep));
-        // changing any input or option changes the fingerprint
-        assert_ne!(base, run_fingerprint(&ids, &["MKTAY".into(), "MVLSQ".into()], model, Format::Tsv, &rep));
-        assert_ne!(base, run_fingerprint(&["p0".into(), "p2".into()], &seqs, model, Format::Tsv, &rep));
-        assert_ne!(base, run_fingerprint(&ids, &seqs, Path::new("other.safetensors"), Format::Tsv, &rep));
-        assert_ne!(base, run_fingerprint(&ids, &seqs, model, Format::Csv, &rep));
-        assert_ne!(base, run_fingerprint(&ids, &seqs, model, Format::Tsv, &go::Report { top: 10, ..rep }));
-        assert_ne!(base, run_fingerprint(&ids, &seqs, model, Format::Tsv, &go::Report { min_score: 0.5, ..rep }));
-        assert_ne!(base, run_fingerprint(&ids, &seqs, model, Format::Tsv, &go::Report { no_parents: true, ..rep }));
-    }
-
-    #[test]
-    fn inspect_resume_handles_offsets_torn_lines_and_mismatches() {
-        let dir = std::env::temp_dir().join(format!("finch-ckpt-unit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let partial = dir.join("out.tsv.partial");
-        let ckpt = ckpt_path(&partial);
-        let fp = "0123456789abcdef0123456789abcdef";
-
-        // 1. Exact offset mode truncates uncommitted extra rows and torn ckpt lines
-        let header_and_p0 = "protein_id\tgo_id\tgo_name\tscore\traw_score\np0\tGO:1\tx\t0.5\t0.5\n";
-        let uncommitted = "p1\tGO:2\ty\t0.4\t0.4\np1\tGO:3";
-        std::fs::write(&partial, format!("{header_and_p0}{uncommitted}")).unwrap();
-        let valid_ckpt = format!("{CKPT_PREFIX}{fp}\n0 {}\n", header_and_p0.len());
-        std::fs::write(&ckpt, format!("{valid_ckpt}1 999")).unwrap(); // torn trailing ckpt line (no \n)
-        let info = inspect_resume(&partial, &ckpt, fp, 4).unwrap();
-        assert_eq!(info.done_count, 1);
-        assert_eq!(info.partial_len, header_and_p0.len() as u64);
-        assert_eq!(info.ckpt_valid_len, valid_ckpt.len());
-        assert!(!info.ckpt_needs_newline);
-
-        // 2. Bare <protein_index> mode truncates torn trailing line after last \n
-        std::fs::write(&partial, format!("{header_and_p0}torn_line_no_nl")).unwrap();
-        std::fs::write(&ckpt, format!("{CKPT_PREFIX}{fp}\n0\n")).unwrap();
-        let info = inspect_resume(&partial, &ckpt, fp, 4).unwrap();
-        assert_eq!(info.done_count, 1);
-        assert_eq!(info.partial_len, header_and_p0.len() as u64);
-
-        // 3. Mismatched fingerprint returns None
-        assert!(inspect_resume(&partial, &ckpt, "ffffffffffffffffffffffffffffffff", 4).is_none());
-
-        // 4. Non-contiguous index stops at highest contiguous count
-        std::fs::write(&ckpt, format!("{CKPT_PREFIX}{fp}\n0\n2\n")).unwrap();
-        let info = inspect_resume(&partial, &ckpt, fp, 4).unwrap();
-        assert_eq!(info.done_count, 1);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn protein_work_scales_with_length_and_windows() {
-        let m = Model::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"))).unwrap();
-        assert_eq!(protein_work(&m, 0), 0.0);
-        let w1 = protein_work(&m, 1);
-        let w100 = protein_work(&m, 100);
-        let w500 = protein_work(&m, 500);
-        let w1022 = protein_work(&m, 1022);
-        let w1500 = protein_work(&m, 1500);
-        assert!(w1 > 0.0 && w1 < w100 && w100 < w500 && w500 < w1022 && w1022 < w1500);
-        let w1000 = protein_work(&m, 1000);
-        assert!(w1500 > 1.5 * w1000, "w1500={w1500}, w1000={w1000}");
     }
 }

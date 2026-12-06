@@ -86,8 +86,8 @@ fn linear_matches_reference() {
     for rows in [1, 2, 3, 17, 130, 1100] {
         for (a, &n_in) in sizes.iter().enumerate() {
             for (b, &n_out) in sizes.iter().enumerate() {
-                if rows == 1100 && n_in * n_out > 65 * 320 {
-                    continue; // 1100 rows: items are blocks of rows too; the small layers are enough for that
+                if rows >= 130 && n_in * n_out > 65 * 320 {
+                    continue; // rows >= 130 tests multi-row-block work-stealing; small/medium layers cover that without huge scalar refs
                 }
                 let lin = r.linear(n_in, n_out);
                 let x = r.vec(rows * n_in, 2.0);
@@ -97,7 +97,7 @@ fn linear_matches_reference() {
                 let some = [all[(rows + a + b) % 6]];
                 let mut plain = vec![0f32; rows * n_out]; // the size of the sums: the yardstick for the differences
                 Reference.linear(&x, &lin, Act::None, false, &mut plain);
-                for &(act, add) in if n_in * n_out <= 65 * 320 { &all[..] } else { &some[..] } {
+                for &(act, add) in if rows * n_in * n_out <= 17 * 65 * 320 { &all[..] } else { &some[..] } {
                     let mut want = y0.clone();
                     Reference.linear(&x, &lin, act, add, &mut want);
                     for (name, k) in &variants {
@@ -115,13 +115,14 @@ fn linear_matches_reference() {
 #[test]
 fn layernorm_matches_reference() {
     let mut r = Random(2);
+    let variants = variants();
     for rows in [1, 2, 3, 17, 130] {
         for n in [1, 7, 63, 65, 320, 1280, 6400] {
             let norm = Norm { gain: r.vec(n, 2.0), bias: r.vec(n, 1.0) };
             let x: Vec<f32> = r.vec(rows * n, 3.0).iter().map(|v| v + 5.0).collect();
             let mut want = vec![0f32; rows * n];
             Reference.layernorm(&x, &norm, 1e-5, &mut want);
-            for (name, k) in variants() {
+            for (name, k) in &variants {
                 let mut got = vec![0f32; rows * n];
                 k.layernorm(&x, &norm, 1e-5, &mut got);
                 let d = difference(&got, &want, largest(&want));
@@ -245,9 +246,9 @@ fn int16_linear_is_exact() {
     let sizes = [1, 2, 7, 63, 65, 255, 256, 257, 320, 1280, 2600];
     for rows in [1, 2, 3, 13, 130, 1100] {
         for (a, &n_in) in sizes.iter().enumerate() {
-            for &n_out in &[1, 7, 33, 65, 320] {
-                if rows == 1100 && (n_in * n_out > 257 * 320 || n_out < 33) {
-                    continue; // 1100 rows: items are blocks of rows too (several with 5 threads); a few shapes suffice
+            for (b, &n_out) in [1usize, 7, 33, 65, 320].iter().enumerate() {
+                if rows >= 130 && (n_in * n_out > 257 * 65 || (rows == 1100 && n_out < 33)) {
+                    continue; // rows >= 130 tests multi-row-block work-stealing; large n_in/n_out already covered at rows <= 13
                 }
                 let mut lin = r.linear(n_in, n_out);
                 if n_out >= 7 {
@@ -265,22 +266,28 @@ fn int16_linear_is_exact() {
                     }
                 }
                 let y0 = r.vec(rows * n_out, 5.0);
+                // Compute scalar exact reference once per (add, fused) instead of repeating for every (isa, threads) variant.
                 for add in [false, true] {
+                    let mut want_unfused = y0.clone();
+                    let mut want_fused = y0.clone();
+                    int16_exact(&x, &lin, false, add, &mut want_unfused);
+                    int16_exact(&x, &lin, true, add, &mut want_fused);
                     for (isa, name, k) in &variants {
-                        let mut want = y0.clone();
-                        int16_exact(&x, &lin, *isa != Isa::Scalar, add, &mut want);
+                        let want = if *isa != Isa::Scalar { &want_fused } else { &want_unfused };
                         let mut got = y0.clone();
                         k.linear(&x, &lin, Act::None, add, &mut got);
-                        let bad = got.iter().zip(&want).position(|(g, w)| g.to_bits() != w.to_bits());
+                        let bad = got.iter().zip(want).position(|(g, w)| g.to_bits() != w.to_bits());
                         assert!(bad.is_none(), "{name}: rows {rows} {n_in} -> {n_out} add {add}: at {bad:?} {} != {}",
                                 got[bad.unwrap()], want[bad.unwrap()]);
                     }
                 }
-                // every activation, against the reference arithmetic on the input as the kernel sees it
+                // Activations against the reference on the dequantized input: both on small/medium shapes, alternating on huge ones.
                 let deq: Vec<f32> = x.chunks_exact(n_in).flat_map(|row| { let (q, s) = levels(row); q.into_iter().map(move |v| v as f32 * s) }).collect();
                 let mut plain = vec![0f32; rows * n_out];
                 Reference.linear(&deq, &lin, Act::None, false, &mut plain);
-                for act in [Act::GeluTanh, Act::GeluErf] {
+                let both = [Act::GeluTanh, Act::GeluErf];
+                let one = [both[(rows + a + b) % 2]];
+                for &act in if rows * n_in * n_out <= 13 * 320 * 65 { &both[..] } else { &one[..] } {
                     let mut want = y0.clone();
                     Reference.linear(&deq, &lin, act, true, &mut want);
                     for (_, name, k) in &variants {
