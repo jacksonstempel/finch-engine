@@ -14,8 +14,8 @@ const MODELS: [(&str, &str, u64, &str); 2] = [
 ];
 
 /// The folder `finch download` puts weights in, searched after the program's folder and the current one: FINCH_HOME
-/// if set, else the user's data folder (Windows: %LOCALAPPDATA%\finch; elsewhere $XDG_DATA_HOME/finch or
-/// ~/.local/share/finch).
+/// if set, else the user's data folder (Windows: %LOCALAPPDATA%\finch; macOS: ~/Library/Application Support/finch;
+/// elsewhere $XDG_DATA_HOME/finch or ~/.local/share/finch).
 pub fn data_dir() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(d) = var("FINCH_HOME") {
@@ -23,6 +23,11 @@ pub fn data_dir() -> Option<PathBuf> {
     }
     if cfg!(windows) {
         return var("LOCALAPPDATA").map(|d| d.join("finch"));
+    }
+    if cfg!(target_os = "macos") {
+        return var("XDG_DATA_HOME")
+            .or_else(|| var("HOME").map(|h| h.join("Library").join("Application Support")))
+            .map(|d| d.join("finch"));
     }
     var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local").join("share"))).map(|d| d.join("finch"))
 }
@@ -98,6 +103,9 @@ pub fn download(args: &[String]) {
             crate::fail(&format!("download: {file} is {got} bytes, not {bytes}; removed corrupt partial file, run finch download again"));
         }
         if got != bytes {
+            if got > bytes {
+                let _ = std::fs::remove_file(&partial);
+            }
             crate::fail(&format!("download: {file} is {got} bytes, not {bytes}; run finch download again to resume"));
         }
         eprintln!("{file}: checking it");

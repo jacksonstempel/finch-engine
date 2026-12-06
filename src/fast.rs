@@ -44,12 +44,13 @@ pub struct Fast {
 /// integer inputs (a scale per row, from the row) by the int8 weights with 32-bit integer sums (fast/igemm.rs); the
 /// head's in f32 (int8 weights widened to f32), which keeps the scores' last step exact.
 pub fn kernels(threads: usize, isa: Isa) -> (String, Box<dyn Kernels>) {
-    assert!(isa.available(), "instruction set {isa:?} is not supported on this CPU");
+    assert!(isa.available(), "CPU does not support {}", isa.name());
     let name = match isa {
         Isa::Avx512Vnni => "AVX-512+VNNI",
         Isa::Avx512 => "AVX-512",
         Isa::Avx2Vnni => "AVX2+VNNI",
         Isa::Avx2 => "AVX2",
+        Isa::Neon => "NEON",
         Isa::Scalar => "baseline",
     };
     let threads = threads.max(1);
@@ -81,6 +82,9 @@ fn exp<const FMA: bool>(x: f32) -> f32 {
 #[inline(always)]
 #[allow(clippy::excessive_precision)]
 fn gelu<const FMA: bool>(x: f32) -> f32 {
+    if x < -14.0 {
+        return 0.0;
+    }
     const A: f32 = -1.595_769_121_605_731; // -2 sqrt(2/pi)
     if x < -14.0 {
         return 0.0;
@@ -310,13 +314,9 @@ fn quantize_item<const V: usize>(job: &QuantJob, item: usize) {
         };
         let top = lanes::<V>(x, 0.0, |v| v.abs(), |a, b| if b > a { b } else { a });
         let finite = lanes::<V>(x, 0.0, |v| v - v, |a, b| a + b) == 0.0; // NaN for a NaN or an infinity
-        let inv = if top > 0.0 {
-            let r = I16_TOP / top;
-            if r.is_finite() { r } else { 0.0 }
-        } else {
-            0.0
-        };
-        *scale = if !finite { f32::NAN } else { top / I16_TOP };
+        let raw_inv = if top > 0.0 { I16_TOP / top } else { 0.0 };
+        let inv = if raw_inv.is_finite() { raw_inv } else { 0.0 };
+        *scale = if !finite { f32::NAN } else if inv == 0.0 { 0.0 } else { top / I16_TOP };
         // round to nearest, ties to even, by adding 1.5 * 2^23: the sum's last 16 bits are the level (two's
         // complement) for |level| < 2^22; plain float arithmetic, so the loop becomes vector code on every set
         const ROUND: f32 = 12582912.0;
@@ -539,6 +539,8 @@ macro_rules! instantiate {
 // V: f32 per vector register; MR: rows per micro-kernel (fast/gemm.rs has the same numbers)
 // (the VNNI sets differ only in the integer micro-kernel)
 instantiate!(scalar: micro_scalar, imicro_scalar, V = 4, MR = 6, FMA = false); // the build's baseline (x86-64: SSE2)
+#[cfg(target_arch = "aarch64")]
+instantiate!(neon: micro_neon, imicro_neon, V = 4, MR = 8, FMA = true, "neon");
 #[cfg(target_arch = "x86_64")]
 instantiate!(avx2: micro_avx2, imicro_avx2, V = 8, MR = 6, FMA = true, "avx2,fma");
 #[cfg(target_arch = "x86_64")]
@@ -559,6 +561,8 @@ macro_rules! on_isa {
             Isa::Avx2Vnni => avx2vnni::$($item)*,
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => avx2::$($item)*,
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => neon::$($item)*,
             _ => scalar::$($item)*,
         }
     };

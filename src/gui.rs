@@ -157,8 +157,9 @@ fn find_slots(want: Option<&str>) -> Result<Slots, String> {
 /// Whether this computer has a GPU finch can use: an NVIDIA card through CUDA, or a Vulkan device that is not a
 /// software renderer.
 fn have_gpu() -> bool {
+    let metal = !crate::metal::devices().is_empty();
     let cuda = crate::cuda::devices().map_or(false, |(cards, _)| !cards.is_empty());
-    cuda || crate::vk::devices().iter().any(|d| !d.contains("(cpu,"))
+    metal || cuda || crate::vk::devices().iter().any(|d| !d.contains("(cpu,"))
 }
 
 struct Info {
@@ -185,7 +186,7 @@ fn serve(argv: &[String]) -> Result<(), String> {
     }
     let device = match args.device.as_str() {
         "auto" | "cpu" => args.device.clone(),
-        "gpu" | "cuda" => "gpu".to_string(),
+        "gpu" | "cuda" | "metal" | "vulkan" => "gpu".to_string(),
         d => return Err(format!("gui: --device {d}: the page offers auto, cpu and gpu")),
     };
     crate::cpu::Isa::select(&args.isa)?;

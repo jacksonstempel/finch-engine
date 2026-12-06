@@ -60,6 +60,8 @@ macro_rules! instantiate {
     };
 }
 instantiate!(micro_scalar: V = 4, MR = 6, FMA = false);
+#[cfg(target_arch = "aarch64")]
+instantiate!(micro_neon: V = 4, MR = 8, FMA = true, "neon");
 #[cfg(target_arch = "x86_64")]
 instantiate!(micro_avx2: V = 8, MR = 6, FMA = true, "avx2,fma");
 #[cfg(target_arch = "x86_64")]

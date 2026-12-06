@@ -19,7 +19,7 @@ fn scores(m: &Model, dev: &mut Device, seqs: &[String], budget: usize) -> Vec<Ve
 }
 
 fn cpu_device(threads: usize, isa: cpu::Isa) -> Device {
-    Device { name: "test".into(), int16: true, kernels: fast::kernels(threads, isa).1, gpu: None, cuda: None, gpus: None }
+    Device { name: "test".into(), int16: true, kernels: fast::kernels(threads, isa).1, metal: None, gpu: None, cuda: None, gpus: None }
 }
 
 #[test]
