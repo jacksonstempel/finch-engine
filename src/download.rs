@@ -43,6 +43,13 @@ pub fn model_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Appends a file-name suffix (e.g. `".partial"`, `".ckpt"`) preserving the full OS path.
+pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 /// `finch download [650m|3b|all ...] [--to DIR]` (default: 650m into the data folder).
 pub fn download(args: &[String]) {
     let mut names = Vec::new();
@@ -74,9 +81,7 @@ pub fn download(args: &[String]) {
             }
             eprintln!("{file}: not the expected file; downloading it again");
         }
-        let mut partial = path.clone().into_os_string();
-        partial.push(".partial");
-        let partial = PathBuf::from(partial);
+        let partial = with_suffix(&path, ".partial");
         if std::fs::symlink_metadata(&partial).is_ok_and(|m| m.file_type().is_symlink()) {
             let _ = std::fs::remove_file(&partial);
         }
@@ -103,9 +108,6 @@ pub fn download(args: &[String]) {
             crate::fail(&format!("download: {file} is {got} bytes, not {bytes}; removed corrupt partial file, run finch download again"));
         }
         if got != bytes {
-            if got > bytes {
-                let _ = std::fs::remove_file(&partial);
-            }
             crate::fail(&format!("download: {file} is {got} bytes, not {bytes}; run finch download again to resume"));
         }
         eprintln!("{file}: checking it");

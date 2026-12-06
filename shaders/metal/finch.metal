@@ -700,22 +700,3 @@ kernel void finch_pool(
         }
     }
 }
-
-// =================================================================================================
-// 8. finch_sigmoid: elementwise sigmoid (used when --dump taps raw logits before scores)
-// =================================================================================================
-
-struct SigmoidParams {
-    uint count;
-};
-
-kernel void finch_sigmoid(
-    device const float*  logits [[buffer(0)]],
-    device float*        scores [[buffer(1)]],
-    constant SigmoidParams& P   [[buffer(2)]],
-    uint gid                    [[thread_position_in_grid]])
-{
-    if (gid < P.count) {
-        scores[gid] = sigmoid_safe(logits[gid]);
-    }
-}

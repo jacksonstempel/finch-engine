@@ -5,6 +5,8 @@
 //!
 //! Exit code 1 if a device gives wrong results or there is no device.
 #![allow(dead_code)]
+#[path = "../dl.rs"]
+mod dl;
 #[path = "../download.rs"]
 mod download;
 #[path = "../json.rs"]

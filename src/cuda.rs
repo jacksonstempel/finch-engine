@@ -5,17 +5,42 @@
 //! of the scores.
 //!
 //! Every CUDA failure is an Err(String): the caller falls back to another device or reports it.
+pub const BATCH_TOKENS: usize = 32768; // tokens per batch (a longer protein is a batch of its own)
+pub const BATCH_PROTEINS: usize = 512; // proteins per batch at most
+
+#[cfg(target_os = "macos")]
+mod stub {
+    use crate::ops::Batch;
+    use crate::weights::Model;
+    pub struct Pending;
+    pub struct Gpu { pub name: String, pub startup: String }
+    pub fn devices() -> Result<(Vec<String>, String), String> { Ok((Vec::new(), String::new())) }
+    pub fn order() -> Result<Vec<(usize, String, (i32, i32))>, String> { Ok(Vec::new()) }
+    impl Gpu {
+        pub fn open(_m: &Model, _pick: Option<&str>) -> Result<Gpu, String> { Err("no CUDA device on macOS".into()) }
+        pub fn open_index(_m: &Model, _index: usize) -> Result<Gpu, String> { Err("no CUDA device on macOS".into()) }
+        pub fn batch_tokens(&self) -> usize { super::BATCH_TOKENS }
+        pub fn begin(&mut self, _b: &Batch) -> Result<Pending, String> { unreachable!() }
+        pub fn finish(&mut self, _p: Pending) -> Result<Vec<f32>, String> { unreachable!() }
+        pub fn forward(&mut self, _b: &Batch, _focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> { unreachable!() }
+    }
+}
+#[cfg(target_os = "macos")]
+pub use stub::*;
+
+#[cfg(not(target_os = "macos"))]
 #[path = "cuda/ffi.rs"]
 mod ffi;
 
+#[cfg(not(target_os = "macos"))]
+mod imp {
+use super::{ffi::*, BATCH_PROTEINS, BATCH_TOKENS};
+use crate::ops::Batch;
 use crate::weights::{Linear, Model, Norm};
-use ffi::*;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::time::Instant;
 
-pub const BATCH_TOKENS: usize = 32768; // tokens per batch (a longer protein is a batch of its own)
-pub const BATCH_PROTEINS: usize = 512; // proteins per batch at most
 const SLACK: usize = 128; // spare rows after every FP16 matrix (DESIGN.md: kernels may read and write them)
 const ALIGN: usize = 256; // of every pointer handed to a kernel
 
@@ -52,9 +77,14 @@ macro_rules! file {
     };
 }
 
-/// The kernel source files (kernels/NAME.cu), each compiled for both sets and loaded as a module of its own when a
-/// row of the set's table names it. File 0 is the reference kernels.
-static FILES: [(&str, [Image; 2]); 5] = [file!("reference"), file!("rows"), file!("linear_mma"), file!("attention"), file!("linear_sm90")];
+/// The kernel source files (kernels/NAME.cu), each compiled for sm_90a / sm_80 (linear_sm90 is Hopper-only).
+static FILES: [(&str, [Image; 2]); 5] = [
+    file!("reference"),
+    file!("rows"),
+    file!("linear_mma"),
+    file!("attention"),
+    ("linear_sm90", [image!("linear_sm90", "sm90a"), Image { cubin: &[], ptx: "\0" }]),
+];
 
 /// One implementation of an entry point: where it is and how it is launched. The grid is
 /// (ceil(X / per.0), ceil(Y / per.1)) blocks of `block` threads, 1 in a dimension whose `per` is 0; X and Y are the
@@ -367,70 +397,6 @@ struct Layer {
     fc2: Lin,
 }
 
-/// The inputs of one pass (DESIGN.md, "Data on the card"): whole proteins, their windows concatenated.
-pub struct Batch {
-    pub ids: Vec<u32>,     // token ids: every window as <cls> residues <eos>
-    pub pos: Vec<u16>,     // position of each token in its window
-    pub win: Vec<u32>,     // first token of each window
-    pub tok_res: Vec<u32>, // residue row each token blends into
-    pub tok_w: Vec<f32>,   // ... and its weight (cls, eos: 0)
-    pub res: Vec<u32>,     // first residue row of each protein, and the number of rows
-}
-
-impl Batch {
-    pub fn new() -> Batch {
-        Batch { ids: Vec::new(), pos: Vec::new(), win: Vec::new(), tok_res: Vec::new(), tok_w: Vec::new(), res: vec![0] }
-    }
-    /// Adds a protein: its residues' tokens, and its windows as (first residue, blend weight of each of the window's
-    /// residues).
-    pub fn add(&mut self, m: &Model, tokens: &[u32], windows: &[(usize, Vec<f32>)]) {
-        let first = self.res[self.res.len() - 1];
-        let row = |i: usize| first + i as u32;
-        for (start, weights) in windows {
-            let n = weights.len();
-            self.win.push(self.ids.len() as u32);
-            self.ids.push(m.cls);
-            self.ids.extend_from_slice(&tokens[*start..start + n]);
-            self.ids.push(m.eos);
-            self.pos.extend(0..n as u16 + 2);
-            self.tok_res.push(row(*start));
-            self.tok_res.extend((0..n).map(|i| row(start + i)));
-            self.tok_res.push(row(start + n - 1));
-            self.tok_w.push(0.0);
-            self.tok_w.extend_from_slice(weights);
-            self.tok_w.push(0.0);
-        }
-        self.res.push(row(tokens.len()));
-    }
-    pub fn proteins(&self) -> usize {
-        self.res.len() - 1
-    }
-    /// The batch of proteins `range` of this one alone, as `add` would have made it (gpus.rs halves a batch that
-    /// does not fit on a card). A window belongs to the protein whose residue rows hold its first token's row.
-    pub fn part(&self, range: std::ops::Range<usize>) -> Batch {
-        let (r0, r1) = (self.res[range.start], self.res[range.end]);
-        let mut b = Batch::new();
-        let mut tokens = None::<(usize, usize)>; // the part's tokens: its windows are consecutive
-        for (i, &start) in self.win.iter().enumerate() {
-            let row = self.tok_res[start as usize];
-            if row >= r0 && row < r1 {
-                let end = self.win.get(i + 1).map_or(self.ids.len(), |&e| e as usize);
-                let first = tokens.map_or(start as usize, |t| t.0);
-                b.win.push((start as usize - first) as u32);
-                tokens = Some((first, end));
-            }
-        }
-        if let Some((a, z)) = tokens {
-            b.ids.extend_from_slice(&self.ids[a..z]);
-            b.pos.extend_from_slice(&self.pos[a..z]);
-            b.tok_res.extend(self.tok_res[a..z].iter().map(|&row| row - r0));
-            b.tok_w.extend_from_slice(&self.tok_w[a..z]);
-        }
-        b.res = self.res[range.start..=range.end].iter().map(|&row| row - r0).collect();
-        b
-    }
-}
-
 // the buffers of a pass, in the order of `sizes`
 const IDS: usize = 0;
 const POS: usize = 1;
@@ -526,19 +492,14 @@ impl<T: Copy> Pinned<T> {
         f.check((f.cuMemHostAlloc)(&mut p, bytes, MEMHOSTALLOC_PORTABLE), "cuMemHostAlloc")
             .map_err(|e| format!("{e} ({} MB asked)", bytes >> 20))?;
         if !self.ptr.is_null() {
+            // the contents move along: `begin` grows every slot's buffers while the scores of the batch before
+            // may still be waiting in `h_scores` for `finish`
             std::ptr::copy_nonoverlapping(self.ptr, p as *mut T, self.cap);
             let _ = (self.free)(self.ptr as *mut c_void);
         }
         self.ptr = p as *mut T;
         self.cap = need;
         Ok(())
-    }
-    unsafe fn copy_from(&mut self, src: &[T]) -> *const c_void {
-        if !src.is_empty() {
-            assert!(src.len() <= self.cap);
-            std::slice::from_raw_parts_mut(self.ptr, src.len()).copy_from_slice(src);
-        }
-        self.ptr as *const c_void
     }
     unsafe fn slice(&self, len: usize) -> &[T] {
         if len == 0 {
@@ -563,14 +524,8 @@ impl<T> Drop for Pinned<T> {
 
 struct Slot {
     dev: [DevPtr; 8],
-    h_ids: Pinned<u32>,
-    h_pos: Pinned<u16>,
-    h_win: Pinned<u32>,
-    h_tok_res: Pinned<u32>,
-    h_tok_w: Pinned<f32>,
-    h_res: Pinned<u32>,
-    h_scores: Pinned<f32>,
-    h_tiles: Pinned<u32>,
+    h_meta: Pinned<u8>,   // single page-locked staging slab for all 7 H2D metadata arrays
+    h_scores: Pinned<f32>, // page-locked output scores buffer
     h2d_done: Event,
     compute_done: Event,
     d2h_done: Event,
@@ -581,14 +536,8 @@ impl Slot {
     unsafe fn new(f: &Fns) -> Result<Self, String> {
         Ok(Self {
             dev: [0; 8],
-            h_ids: Pinned::empty(f.cuMemFreeHost),
-            h_pos: Pinned::empty(f.cuMemFreeHost),
-            h_win: Pinned::empty(f.cuMemFreeHost),
-            h_tok_res: Pinned::empty(f.cuMemFreeHost),
-            h_tok_w: Pinned::empty(f.cuMemFreeHost),
-            h_res: Pinned::empty(f.cuMemFreeHost),
+            h_meta: Pinned::empty(f.cuMemFreeHost),
             h_scores: Pinned::empty(f.cuMemFreeHost),
-            h_tiles: Pinned::empty(f.cuMemFreeHost),
             h2d_done: Event::new(f)?,
             compute_done: Event::new(f)?,
             d2h_done: Event::new(f)?,
@@ -596,15 +545,24 @@ impl Slot {
         })
     }
     unsafe fn reserve_host(&mut self, f: &Fns, t: usize, p: usize, terms16: usize) -> Result<(), String> {
-        self.h_ids.reserve(f, t)?;
-        self.h_pos.reserve(f, t)?;
-        self.h_win.reserve(f, t + 1)?;
-        self.h_tok_res.reserve(f, t)?;
-        self.h_tok_w.reserve(f, t)?;
-        self.h_res.reserve(f, p + 1)?;
+        // Worst-case 16-byte aligned sum of ids(4t) + pos(2t) + win(4(t+1)) + tok_res(4t) + tok_w(4t) + res(4(p+1)) + tiles(8t)
+        let meta_bytes = (4 * t).next_multiple_of(16) + (2 * t).next_multiple_of(16) + (4 * (t + 1)).next_multiple_of(16)
+            + (4 * t).next_multiple_of(16) + (4 * t).next_multiple_of(16) + (4 * (p + 1)).next_multiple_of(16)
+            + (8 * t).next_multiple_of(16);
+        self.h_meta.reserve(f, meta_bytes)?;
         self.h_scores.reserve(f, p * terms16)?;
-        self.h_tiles.reserve(f, 2 * t)?;
         Ok(())
+    }
+    /// Copies `src` into `h_meta` at `*off` (16-byte aligned), returning `(ptr, byte_len)`.
+    unsafe fn stage<T: Copy>(&mut self, off: &mut usize, src: &[T]) -> (*const c_void, usize) {
+        let bytes = std::mem::size_of_val(src);
+        let dst = self.h_meta.ptr.add(*off);
+        if bytes > 0 {
+            assert!(*off + bytes <= self.h_meta.cap);
+            std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, dst, bytes);
+        }
+        *off += bytes.next_multiple_of(16);
+        (dst as *const c_void, bytes)
     }
 }
 
@@ -786,17 +744,16 @@ impl Gpu {
             return Ok(());
         }
         let mut at = self.c.alloc(need)?;
-        let mut all: Vec<&mut Lin> = self.layers.iter_mut().flat_map(|l| [&mut l.qkv, &mut l.out, &mut l.fc1, &mut l.fc2]).collect();
-        all.push(&mut self.head_dense);
-        all.push(&mut self.head_out);
-        for l in all {
+        let mut widen_jobs = Vec::with_capacity(self.layers.len() * 4 + 2);
+        for l in self.layers.iter_mut().flat_map(|l| [&mut l.qkv, &mut l.out, &mut l.fc1, &mut l.fc2])
+            .chain([&mut self.head_dense, &mut self.head_out])
+        {
             l.w16 = at;
             at += bytes(l) as u64;
+            widen_jobs.push((l.w, l.w16, (l.n_out * l.n_in) as usize));
         }
-        let lins: Vec<Lin> = self.layers.iter().flat_map(|l| [l.qkv, l.out, l.fc1, l.fc2]).chain([self.head_dense, self.head_out]).collect();
-        for l in lins {
-            let n = (l.n_out * l.n_in) as usize;
-            self.launch(WIDEN, n, 1, &[l.w, l.w16], &[n as u32], None)?;
+        for (w_ptr, w16_ptr, n) in widen_jobs {
+            self.launch(WIDEN, n, 1, &[w_ptr, w16_ptr], &[n as u32], None)?;
         }
         self.compute_stream.sync(&self.c.f, "widen")?;
         if self.w16 != 0 {
@@ -1004,22 +961,11 @@ impl Gpu {
     }
 
     /// Launches all kernels of one forward pass on `compute_stream`, using slot `slot`'s metadata and `SCORES` buffer.
-    unsafe fn run_pass(&mut self, slot: usize, t: usize, s: usize, p: usize, r: usize, mut tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<(), String> {
+    unsafe fn run_pass(&mut self, slot: usize, t: usize, s: usize, p: usize, r: usize) -> Result<(), String> {
         let (w, terms16) = (self.width, self.head_out.n_out as usize);
         let e = (1 + self.pool_heads) * w;
-        // a tapped tensor: `rows` rows of the first `keep` of `cols` FP16 columns
-        let mut tap_buf = |g: &mut Gpu, name: &str, buffer: usize, rows: usize, cols: usize, keep: usize| -> Result<(), String> {
-            if let Some(tap) = tap.as_mut() {
-                g.compute_stream.sync(&g.c.f, "tap")?;
-                let half: Vec<u16> = g.c.download(g.bufs[buffer], rows * cols)?;
-                let x: Vec<f32> = half.chunks_exact(cols).flat_map(|row| row[..keep].iter().map(|&h| f16_value(h))).collect();
-                tap(name, &x);
-            }
-            Ok(())
-        };
         let bufs = self.slot_ptrs(slot);
         self.launch(EMBED, t, w, &[bufs[IDS], self.table, bufs[H]], &[t as u32, w as u32], None)?;
-        tap_buf(self, "emb", H, t, w, w)?;
         for i in 0..self.layers.len() {
             let Layer { ln1, qkv, out, ln2, fc1, fc2 } = self.layers[i];
             self.layernorm(H, &ln1, X, t, w, self.eps)?;
@@ -1029,35 +975,32 @@ impl Gpu {
             self.layernorm(H, &ln2, X, t, w, self.eps)?;
             self.linear(X, &fc1, 1, None, FF, t)?;
             self.linear(FF, &fc2, 0, Some(H), H, t)?;
-            tap_buf(self, &format!("layer{i:02}"), H, t, w, w)?;
         }
         let (final_ln, head_ln, dense, out) = (self.final_ln, self.head_ln, self.head_dense, self.head_out);
         self.layernorm(H, &final_ln, X, t, w, self.eps)?;
-        tap_buf(self, "final_ln", X, t, w, w)?;
         self.launch(BLEND, r, w, &[bufs[X], bufs[TOK_RES], bufs[TOK_W], bufs[HB]], &[t as u32, r as u32, w as u32], None)?;
         self.launch(POOL, p, e, &[bufs[HB], bufs[RES], self.key, bufs[POOLED]], &[p as u32, w as u32, self.pool_heads as u32], None)?;
-        tap_buf(self, "pooled", POOLED, p, e, e)?;
         self.layernorm(POOLED, &head_ln, NORMED, p, e, 1e-5)?;
         self.linear(NORMED, &dense, 2, None, HIDDEN, p)?;
         self.linear(HIDDEN, &out, 0, None, LOGITS, p)?;
-        tap_buf(self, "logits", LOGITS, p, terms16, self.terms)?;
         self.launch(SIGMOID, p * terms16, 1, &[bufs[LOGITS], bufs[SCORES]], &[(p * terms16) as u32], None)?;
         Ok(())
     }
 
-    /// Stages batch metadata into slot `slot`'s pinned host buffers and queues async H2D uploads on `h2d_stream`.
+    /// Stages batch metadata into slot `slot`'s pinned slab and queues async H2D uploads on `h2d_stream`.
     unsafe fn stage_and_upload(&mut self, slot: usize, b: &Batch, win: &[u32], tiles: &[u32]) -> Result<(), String> {
         let s_ref = &mut self.slots[slot];
+        let mut off = 0usize;
         let copies = [
-            (s_ref.dev[0], s_ref.h_ids.copy_from(&b.ids), std::mem::size_of_val(&b.ids[..])),
-            (s_ref.dev[1], s_ref.h_pos.copy_from(&b.pos), std::mem::size_of_val(&b.pos[..])),
-            (s_ref.dev[2], s_ref.h_win.copy_from(win), std::mem::size_of_val(win)),
-            (s_ref.dev[3], s_ref.h_tok_res.copy_from(&b.tok_res), std::mem::size_of_val(&b.tok_res[..])),
-            (s_ref.dev[4], s_ref.h_tok_w.copy_from(&b.tok_w), std::mem::size_of_val(&b.tok_w[..])),
-            (s_ref.dev[5], s_ref.h_res.copy_from(&b.res), std::mem::size_of_val(&b.res[..])),
-            (s_ref.dev[7], s_ref.h_tiles.copy_from(tiles), std::mem::size_of_val(tiles)),
+            (s_ref.dev[0], s_ref.stage(&mut off, &b.ids)),
+            (s_ref.dev[1], s_ref.stage(&mut off, &b.pos)),
+            (s_ref.dev[2], s_ref.stage(&mut off, win)),
+            (s_ref.dev[3], s_ref.stage(&mut off, &b.tok_res)),
+            (s_ref.dev[4], s_ref.stage(&mut off, &b.tok_w)),
+            (s_ref.dev[5], s_ref.stage(&mut off, &b.res)),
+            (s_ref.dev[7], s_ref.stage(&mut off, tiles)),
         ];
-        for (dst, src, bytes) in copies {
+        for (dst, (src, bytes)) in copies {
             self.upload_async(dst, src, bytes)?;
         }
         Ok(())
@@ -1092,7 +1035,7 @@ impl Gpu {
 
                 self.c.f.check((self.c.f.cuStreamWaitEvent)(self.compute_stream.ptr, h2d_done, 0), "cuStreamWaitEvent")?;
                 self.tiles = tiles.len() / 2;
-                self.run_pass(slot, t, s, p, r, None)?;
+                self.run_pass(slot, t, s, p, r)?;
                 self.c.f.check((self.c.f.cuEventRecord)(compute_done, self.compute_stream.ptr), "cuEventRecord")?;
 
                 self.c.f.check((self.c.f.cuStreamWaitEvent)(self.d2h_stream.ptr, compute_done, 0), "cuStreamWaitEvent")?;
@@ -1133,47 +1076,20 @@ impl Gpu {
     }
 
     /// The scores (proteins x terms, before the ontology) of a batch, plus optional per-protein attention focus
-    /// (computed from `HB` when `focus_model` is `Some`). `tap` is given only when the intermediate tensors are
-    /// wanted (--dump): it sees "emb", every "layerNN", "final_ln" (tokens x width), "pooled" and "logits"
-    /// (one row per protein), as FP32.
-    pub fn forward(&mut self, b: &Batch, tap: Option<&mut dyn FnMut(&str, &[f32])>, focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
-        if tap.is_none() && focus_model.is_none() {
-            let pending = self.begin(b)?;
-            return Ok((self.finish(pending)?, Vec::new()));
-        }
-        let (t, s, p, r, win, tiles) = self.validate(b)?;
-        let (w, terms16) = (self.width, self.head_out.n_out as usize);
-        // SAFETY: as in open; every buffer holds what the kernels are told to read and write (reserve)
-        unsafe {
-            self.c.make_current()?;
-            self.sync_all()?;
-            self.reserve(t, p)?;
-            let start = Instant::now();
-            self.stage_and_upload(0, b, &win, &tiles)?;
-            self.h2d_stream.sync(&self.c.f, "upload")?;
-            self.times[8] += start.elapsed().as_secs_f64();
-            self.tiles = tiles.len() / 2;
-            self.run_pass(0, t, s, p, r, tap)?;
-            self.compute_stream.sync(&self.c.f, "forward")?;
-            let start = Instant::now();
-            let scores: Vec<f32> = self.c.download(self.slots[0].dev[6], p * terms16)?;
-            let mut focuses = Vec::new();
-            if let Some(m) = focus_model {
-                let half: Vec<u16> = self.c.download(self.bufs[HB], r * w)?;
-                let mut hb = Vec::new();
-                focuses.reserve(p);
-                for i in 0..p {
-                    let a = b.res[i] as usize * w;
-                    let z = b.res[i + 1] as usize * w;
-                    hb.clear();
-                    hb.extend(half[a..z].iter().map(|&h| f16_value(h)));
-                    focuses.push(crate::ops::focus(m, &hb));
-                }
-            }
-            self.times[9] += start.elapsed().as_secs_f64();
-            let scores = scores.chunks_exact(terms16).flat_map(|row| row[..self.terms].iter().copied()).collect();
-            Ok((scores, focuses))
-        }
+    /// (computed from `HB` when `focus_model` is `Some`).
+    pub fn forward(&mut self, b: &Batch, focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
+        let pending = self.begin(b)?;
+        let scores = self.finish(pending)?;
+        let focuses = if let Some(m) = focus_model {
+            let r = b.res[b.res.len() - 1] as usize;
+            // SAFETY: `finish` synchronized `d2h_done` (after `compute_done`), so `HB` holds this batch's blended states.
+            let half: Vec<u16> = unsafe { self.c.download(self.bufs[HB], r * self.width)? };
+            let hb: Vec<f32> = half.into_iter().map(f16_value).collect();
+            crate::ops::focus_from_batch(m, &hb, &b.res)
+        } else {
+            Vec::new()
+        };
+        Ok((scores, focuses))
     }
 }
 
@@ -1246,28 +1162,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_part_of_a_batch_is_the_batch_of_those_proteins() {
-        let m = Model::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"))).unwrap();
-        let lengths = [5usize, 1, 1022, 1023, 2600, 40, 3, 1500];
-        let seqs: Vec<String> = lengths.iter().enumerate().map(|(i, &n)| (0..n).map(|j| b"ACDEFGHIKLMNPQRSTVWY"[(i * 7 + j * 13) % 20] as char).collect()).collect();
-        let batch_of = |range: std::ops::Range<usize>| {
-            let mut b = Batch::new();
-            for s in &seqs[range] {
-                let windows = crate::seq::windows(s.len(), m.window);
-                let plan: Vec<(usize, Vec<f32>)> = windows.iter().map(|w| w.0).zip(crate::seq::join_weights(&windows)).collect();
-                b.add(&m, &crate::seq::tokens(&m, s), &plan);
-            }
-            b
-        };
-        let all = batch_of(0..seqs.len());
-        for range in [0..1, 0..4, 4..8, 2..3, 3..6, 7..8, 0..8] {
-            let (a, b) = (all.part(range.clone()), batch_of(range.clone()));
-            assert!(a.ids == b.ids && a.pos == b.pos && a.win == b.win && a.tok_res == b.tok_res && a.res == b.res, "part {range:?}");
-            assert!(a.tok_w.iter().map(|x| x.to_bits()).eq(b.tok_w.iter().map(|x| x.to_bits())), "part {range:?}: weights");
-        }
-    }
-
-    #[test]
     fn attention_tiles_cover_every_token_once() {
         let lens = [3u32, 1, 127, 128, 129, 300, 2, 64, 64, 1, 1024, 5, 122, 7];
         let mut win = vec![0u32];
@@ -1320,3 +1214,6 @@ mod tests {
         }
     }
 }
+}
+#[cfg(not(target_os = "macos"))]
+pub use imp::*;

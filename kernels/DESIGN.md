@@ -99,7 +99,7 @@ move the widening into the multiply's load path only if that share is material.
 ## Checks and timing
 
 - Per-layer references: `tools/golden.py` tensors (from the int8-rounded weights), compared with `tools/compare.py`
-  through `--dump`; tolerances for this path are wider than the FP32 ones (FP16 storage): set from
+  through `--dump` (the option was removed after 0.8.1: these comparisons need a build up to 0.8.1); tolerances for this path are wider than the FP32 ones (FP16 storage): set from
   `tools/precision_test.py`, not by eye. (Done: `TOL['cuda']` in `tools/compare.py` is 3 times what
   `tools/golden.py --store16`, PyTorch in FP64 with every stored tensor rounded to FP16, shows on the 650M goldens.)
 - Final scores: the self-test stored in the weights file, and fidelity against PyTorch FP32 on the 2,500.
@@ -193,4 +193,5 @@ What the host guarantees:
   takes the calls whose sizes the first refuses, the reference kernel those that both refuse. `linear` in the sm_90a
   set: `linear_sm90`, then `linear_mma`; in the sm_80 set: `linear_mma`.
 - `FINCH_CUDA_REF=1` (or a list of entry names) makes `finch` use the reference kernels for those entry points:
-  `--dump` of both runs and `tools/compare.py` then compare an optimized kernel with the oracle.
+  `finch test` of both runs then compares an optimized kernel with the oracle (up to 0.8.1, `--dump` of both runs
+  and `tools/compare.py` compared them tensor by tensor).

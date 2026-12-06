@@ -1,4 +1,5 @@
 """Smoke and integration tests for `finch_engine.Session` against `testdata/tiny/finch-tiny.safetensors`."""
+import gzip
 import os
 import pathlib
 import sys
@@ -78,16 +79,29 @@ class SessionTests(unittest.TestCase):
             self.assertEqual([r["id"] for r in res], [name for name, _ in many])
             self.assertTrue(all(r["length"] == 132 for r in res))
 
-            # FASTA file path works on a warm session too
+            # FASTA file path (.fasta and .fasta.gz) works identically on a warm session
             with tempfile.NamedTemporaryFile("w", suffix=".fasta", delete=False) as tf:
                 tf.write(">f1\nMKTAYIAKQR\n>f1\nMVLSPADKTN\n")
                 fasta_path = tf.name
+            gz_path = fasta_path + ".gz"
+            with gzip.open(gz_path, "wb") as gf:
+                gf.write(b">f1\nMKTAYIAKQR\n>f1\nMVLSPADKTN\n")
             try:
                 ref_file = finch_engine.predict(fasta_path, model=TINY_MODEL, device="cpu", top=3)
-                got_file = finch.predict(fasta_path)
-                self.assertEqual(got_file, ref_file)
+                self.assertEqual(finch.predict(fasta_path), ref_file)
+                self.assertEqual(finch.predict(gz_path), ref_file)
+                self.assertEqual(finch_engine.predict(gz_path, model=TINY_MODEL, device="cpu", top=3), ref_file)
             finally:
                 os.unlink(fasta_path)
+                os.unlink(gz_path)
+
+            # Nonexistent .fasta.gz raises FileNotFoundError (not treated as a raw sequence)
+            with self.assertRaises(FileNotFoundError):
+                finch.predict("/nonexistent/missing.fasta.gz")
+            with self.assertRaises(FileNotFoundError):
+                finch_engine.predict("/nonexistent/missing.fasta.gz", model=TINY_MODEL, device="cpu")
+            # Session stays healthy after FileNotFoundError
+            self.assertIsNone(finch._proc.poll())
 
         # Open and immediately close without predicting exits cleanly
         with finch_engine.Session(model=TINY_MODEL, device="cpu") as unused:

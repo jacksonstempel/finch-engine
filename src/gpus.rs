@@ -6,7 +6,8 @@
 //! A card that runs out of memory on a batch halves it (and the halves, as needed) and lowers the tokens of the
 //! batches made after it (`limit`), as the one-card path does; a protein that does not fit on its own is handed back
 //! (`Out::unfit`) and computed on the CPU by `run_gpus`. The card keeps working either way.
-use crate::cuda::{self, Batch, Gpu};
+use crate::cuda::{self, Gpu};
+use crate::ops::Batch;
 use crate::pool::{Make, Pool, Work};
 use crate::weights::Model;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +29,7 @@ pub struct Out {
 /// `g.forward` of batch `b` (proteins `first`.. of the job's batch), appended to `out`; on running out of memory the
 /// batch is halved and each half run the same way, and `limit` lowered to half the tokens that did not fit.
 fn fitted(g: &mut Gpu, b: &Batch, first: usize, terms: usize, limit: &AtomicUsize, focus_model: Option<&Model>, out: &mut Out) -> Result<(), String> {
-    match g.forward(b, None, focus_model) {
+    match g.forward(b, focus_model) {
         Ok((s, f)) => {
             out.scores.extend_from_slice(&s);
             out.focus.extend(f);

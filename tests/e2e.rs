@@ -2,7 +2,7 @@
 //! native `.fasta.gz`, `finch info --json`, and live `finch gui` HTTP server (auth, predict, cache, cancel).
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -42,37 +42,6 @@ fn gzip_stored(data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out
-}
-
-/// Deterministic 128-bit FNV-1a run fingerprint matching `finch` for simulating interrupted `-o` runs.
-fn expected_fingerprint(ids: &[&str], seqs: &[&str], model_path: &Path, format_id: u64, top: usize, min_score: f32, no_parents: bool) -> String {
-    struct Fnv128(u128);
-    impl Fnv128 {
-        fn new() -> Self { Self(0x6c62272e07bb0142_62b821756295c58d) }
-        fn bytes(&mut self, b: &[u8]) {
-            for &x in b {
-                self.0 ^= x as u128;
-                self.0 = self.0.wrapping_mul(0x0000000001000000_000000000000013b);
-            }
-        }
-        fn u64(&mut self, v: u64) { self.bytes(&v.to_le_bytes()); }
-        fn str(&mut self, s: &str) { self.u64(s.len() as u64); self.bytes(s.as_bytes()); }
-    }
-    let mut h = Fnv128::new();
-    h.str("finch-run-1");
-    h.u64(seqs.len() as u64);
-    for (id, seq) in ids.iter().zip(seqs) {
-        h.str(id);
-        h.str(seq);
-    }
-    h.str(&model_path.file_name().unwrap().to_string_lossy());
-    h.u64(std::fs::metadata(model_path).unwrap().len());
-    h.u64(format_id);
-    h.u64(top as u64);
-    let min_bits = if min_score == 0.0 { 0.0f32.to_bits() } else { min_score.to_bits() };
-    h.u64(min_bits as u64);
-    h.u64(u64::from(no_parents));
-    format!("{:032x}", h.0)
 }
 
 #[test]
@@ -254,29 +223,36 @@ fn auto_resume_and_mismatch_recovery() {
     let fasta_text: String = ids.iter().zip(seqs).map(|(id, s)| format!(">{id}\n{s}\n")).collect();
     std::fs::write(&fasta, &fasta_text).unwrap();
 
-    // Reference TSV & JSONL
+    // Reference TSV & JSONL, and the checkpoint fingerprint of each run (finch says it with FINCH_DEBUG)
     let ref_tsv = dir.join("ref.tsv");
     let ref_jsonl = dir.join("ref.jsonl");
-    for out in [&ref_tsv, &ref_jsonl] {
+    let fingerprints: Vec<String> = [&ref_tsv, &ref_jsonl].iter().map(|out| {
         let r = Command::new(finch_bin())
             .arg(&fasta).args(["-o"]).arg(out).args(["--device", "cpu", "--model"]).arg(&model)
-            .output().unwrap();
-        assert!(r.status.success(), "stderr: {}", String::from_utf8_lossy(&r.stderr));
-    }
+            .env("FINCH_DEBUG", "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert!(r.status.success(), "stderr: {stderr}");
+        stderr.lines().find_map(|l| l.strip_prefix("checkpoint fingerprint ")).expect("no fingerprint line").to_string()
+    }).collect();
+    let (fp_tsv, fp_jsonl) = (&fingerprints[0], &fingerprints[1]);
     let expected_tsv = std::fs::read_to_string(&ref_tsv).unwrap();
     let expected_jsonl = std::fs::read_to_string(&ref_jsonl).unwrap();
 
-    // 1. TSV resume: torn trailing line + non-contiguous ckpt (0, 1, 3 -> stops at contiguous 2)
+    // 1. TSV resume: exact byte offsets + torn trailing line + non-contiguous ckpt (0, 1, 3 -> stops at contiguous 2)
     let out_tsv = dir.join("resumed.tsv");
     let partial_tsv = dir.join("resumed.tsv.partial");
     let ckpt_tsv = dir.join("resumed.tsv.partial.ckpt");
-    let prefix_tsv: String = expected_tsv.lines()
-        .filter(|l| l.starts_with("protein_id\t") || l.starts_with("p0\t") || l.starts_with("p1\t"))
+    let prefix0: String = expected_tsv.lines()
+        .filter(|l| l.starts_with("protein_id\t") || l.starts_with("p0\t"))
         .map(|l| format!("{l}\n"))
         .collect();
-    std::fs::write(&partial_tsv, format!("{prefix_tsv}p2\tGO:0000000\ttorn_without_newline")).unwrap();
-    let fp_tsv = expected_fingerprint(&ids, &seqs, &model, 1, usize::MAX, 0.01, false);
-    std::fs::write(&ckpt_tsv, format!("finch-ckpt-1 {fp_tsv}\n0\n1\n3\n")).unwrap();
+    let prefix1: String = expected_tsv.lines()
+        .filter(|l| l.starts_with("p1\t"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let (tsv_off0, tsv_off1) = (prefix0.len(), prefix0.len() + prefix1.len());
+    std::fs::write(&partial_tsv, format!("{prefix0}{prefix1}p2\tGO:0000000\ttorn_without_newline")).unwrap();
+    std::fs::write(&ckpt_tsv, format!("finch-ckpt-1 {fp_tsv}\n0 {tsv_off0}\n1 {tsv_off1}\n3 {tsv_off1}\n")).unwrap();
 
     let res = Command::new(finch_bin())
         .arg(&fasta).args(["-o"]).arg(&out_tsv).args(["--device", "cpu", "--model"]).arg(&model)
@@ -295,7 +271,6 @@ fn auto_resume_and_mismatch_recovery() {
     let line1 = format!("{}\n", jlines[1]);
     let (off0, off1) = (line0.len(), line0.len() + line1.len());
     std::fs::write(&partial_jsonl, format!("{line0}{line1}{{\"uncommitted\":true}}\n")).unwrap();
-    let fp_jsonl = expected_fingerprint(&ids, &seqs, &model, 4, usize::MAX, 0.01, false);
     std::fs::write(&ckpt_jsonl, format!("finch-ckpt-1 {fp_jsonl}\n0 {off0}\n1 {off1}\n2 999999")).unwrap();
 
     let res = Command::new(finch_bin())
@@ -311,7 +286,7 @@ fn auto_resume_and_mismatch_recovery() {
     let partial_fresh = dir.join("fresh.tsv.partial");
     let ckpt_fresh = dir.join("fresh.tsv.partial.ckpt");
     std::fs::write(&partial_fresh, "CORRUPT OLD PARTIAL\n").unwrap();
-    std::fs::write(&ckpt_fresh, format!("finch-ckpt-1 {fp_tsv}\n0\n1\n")).unwrap();
+    std::fs::write(&ckpt_fresh, format!("finch-ckpt-1 {fp_tsv}\n0 {tsv_off0}\n1 {tsv_off1}\n")).unwrap();
 
     let res = Command::new(finch_bin())
         .arg(&fasta).args(["-o"]).arg(&out_fresh)

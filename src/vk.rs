@@ -11,13 +11,14 @@
 //! yielding freezes the desktop and gets killed by Windows. On a fast GPU that is a handful of submits per pass.
 //!
 //! Every Vulkan failure is an Err(String): the caller falls back to the CPU or reports it.
+#[cfg(any(test, feature = "devtools"))]
 #[path = "vk/check.rs"]
 pub mod check;
 #[path = "vk/ffi.rs"]
 mod ffi;
 
 use crate::ops::Span;
-use crate::weights::{Linear, Model, Norm};
+use crate::weights::{Linear, Model};
 use ffi::*;
 use std::ptr::{null, null_mut};
 
@@ -189,7 +190,6 @@ unsafe fn probe(f: &Fns, p: &Phys) -> Caps {
     }
     let has_ext = |ext: &str| names.iter().any(|s| s == ext);
     let ext_f16 = has_ext("VK_KHR_shader_float16_int8");
-    let ext_16bit = has_ext("VK_KHR_16bit_storage");
     let ext_mem_model = has_ext("VK_KHR_vulkan_memory_model");
     let ext_coopmat = has_ext("VK_KHR_cooperative_matrix");
 
@@ -238,7 +238,7 @@ unsafe fn probe(f: &Fns, p: &Phys) -> Caps {
         (f.vkGetPhysicalDeviceFeatures2)(p.pd, &mut f2);
 
         float16 = (is_12 || ext_f16) && fl.shaderFloat16 != 0;
-        storage16 = (is_11 || ext_16bit) && st.storageBuffer16BitAccess != 0;
+        storage16 = st.storageBuffer16BitAccess != 0;
         mem_model_ok = (is_12 || ext_mem_model) && mm.vulkanMemoryModel != 0;
         coop_feature_ok = ext_coopmat && cm.cooperativeMatrix != 0;
 
@@ -921,9 +921,8 @@ impl Gpu {
         ((self.budget / SUBMIT_SECONDS * BATCH_SECONDS / per_token.max(1.0)) as usize).clamp(1024.min(self.cap), self.cap)
     }
 
-    /// As ops::encode: final hidden states (tokens, width) for the token list and its windows. `tap` is given only
-    /// when the intermediate tensors are wanted (--dump): then it sees "emb", every "layerNN" and "final_ln".
-    pub fn encode(&mut self, _m: &Model, ids: &[u32], spans: &[Span], tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<Vec<f32>, String> {
+    /// As ops::encode: final hidden states (tokens, width) for the token list and its windows.
+    pub fn encode(&mut self, _m: &Model, ids: &[u32], spans: &[Span]) -> Result<Vec<f32>, String> {
         if ids.iter().any(|&id| id as usize >= self.vocab) {
             return Err("a token outside the vocabulary".into());
         }
@@ -938,7 +937,6 @@ impl Gpu {
             return Err("the windows do not tile the token list".into());
         }
         let mut out = Vec::with_capacity(ids.len() * self.width);
-        let mut taps: Vec<(String, Vec<f32>)> = Vec::new();
         let mut i = 0;
         while i < spans.len() {
             // as many whole windows as the buffers hold (one always fits)
@@ -948,17 +946,14 @@ impl Gpu {
             }
             let (a, b) = (spans[i].start, spans[j - 1].start + spans[j - 1].len);
             // SAFETY: as in open
-            unsafe { self.forward(&ids[a..b], &spans[i..j], tap.is_some().then_some(&mut taps), &mut out)? };
+            unsafe { self.forward(&ids[a..b], &spans[i..j], &mut out)? };
             i = j;
-        }
-        if let Some(tap) = tap {
-            taps.iter().for_each(|(name, x)| tap(name, x));
         }
         Ok(out)
     }
 
-    /// One pass over at most `cap` tokens; appends the final hidden states to `out` and the tapped tensors to `taps`.
-    unsafe fn forward(&mut self, ids: &[u32], spans: &[Span], mut taps: Option<&mut Vec<(String, Vec<f32>)>>, out: &mut Vec<f32>) -> Result<(), String> {
+    /// One pass over at most `cap` tokens; appends the final hidden states to `out`.
+    unsafe fn forward(&mut self, ids: &[u32], spans: &[Span], out: &mut Vec<f32>) -> Result<(), String> {
         let (t, w) = (ids.len(), self.width);
         // per token: (start, length) of its window; and the keys of all tokens before it (the cost of attention)
         let tok: Vec<u32> = spans.iter().flat_map(|s| std::iter::repeat([(s.start - spans[0].start) as u32, s.len as u32]).take(s.len)).flatten().collect();
@@ -968,29 +963,14 @@ impl Gpu {
         }
         self.d.upload(self.bufs[IDS], 0, ids)?;
         self.d.upload(self.bufs[TOK], 0, &tok)?;
-        let mut tap_index = 0;
-        let mut tap = |g: &mut Gpu, name: String, buffer: usize| -> Result<(), String> {
-            if let Some(taps) = taps.as_mut() {
-                g.flush()?;
-                if tap_index == taps.len() {
-                    taps.push((name, Vec::new()));
-                }
-                g.d.download(g.bufs[buffer], t * w, &mut taps[tap_index].1)?;
-                tap_index += 1;
-            }
-            Ok(())
-        };
         self.run(self.embed, 0, t, None)?;
-        tap(self, "emb".into(), X)?;
         for i in 0..self.layers.len() {
             for op in self.layers[i] {
                 self.run(op, 0, t, Some(&keys))?;
             }
-            tap(self, format!("layer{i:02}"), X)?;
         }
         self.run(self.final_ln, 0, t, None)?;
         self.flush()?;
-        tap(self, "final_ln".into(), H)?;
         self.d.download(self.bufs[H], t * w, out)
     }
 

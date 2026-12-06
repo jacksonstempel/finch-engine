@@ -45,19 +45,9 @@ pub struct Fast {
 /// head's in f32 (int8 weights widened to f32), which keeps the scores' last step exact.
 pub fn kernels(threads: usize, isa: Isa) -> (String, Box<dyn Kernels>) {
     assert!(isa.available(), "CPU does not support {}", isa.name());
-    let name = match isa {
-        Isa::Avx512Vnni => "AVX-512+VNNI",
-        Isa::Avx512 => "AVX-512",
-        Isa::Avx2Vnni => "AVX2+VNNI",
-        Isa::Avx2 => "AVX2",
-        Isa::NeonI8mm => "NEON+I8MM",
-        Isa::NeonDot => "NEON+DOT",
-        Isa::Neon => "NEON",
-        Isa::Scalar => "baseline",
-    };
     let threads = threads.max(1);
     let fast = Fast { isa, pool: pool::Pool::new(threads), xq: Mutex::new((Vec::new(), Vec::new())) };
-    (format!("CPU ({name}, {threads} thread{})", if threads == 1 { "" } else { "s" }), Box::new(fast))
+    (format!("CPU ({}, {threads} thread{})", isa.label(), if threads == 1 { "" } else { "s" }), Box::new(fast))
 }
 
 // ---- vector math: branch-free, so that loops over it become vector code; no platform libm ----
@@ -88,9 +78,6 @@ fn gelu<const FMA: bool>(x: f32) -> f32 {
         return 0.0;
     }
     const A: f32 = -1.595_769_121_605_731; // -2 sqrt(2/pi)
-    if x < -14.0 {
-        return 0.0;
-    }
     x / (1.0 + exp::<FMA>(x * fma::<FMA>(x * x, 0.044715 * A, A)))
 }
 
@@ -555,28 +542,6 @@ macro_rules! instantiate {
             pub unsafe fn quantize(job: &QuantJob, item: usize, _scratch: &mut Vec<f32>) {
                 quantize_item::<$v>(job, item)
             }
-            /// GFLOP/s of the micro-kernel alone on one thread, with A and B in the L1 cache.
-            pub unsafe fn microbench(int16: bool) -> f64 {
-                let a = [[0x0003_0001u32; igemm::PAIRS]; $mr];
-                let b = vec![0x0001_0002u32; igemm::PAIRS * 2 * $v];
-                let (af, bf) = ([[0.5f32; KC]; $mr], vec![0.25f32; KC * 2 * $v]);
-                let mut c = vec![0f32; $mr * 2 * $v];
-                let calls = 20_000;
-                let (start, mut best) = (std::time::Instant::now(), f64::INFINITY);
-                while start.elapsed().as_secs_f64() < 0.5 {
-                    let t = std::time::Instant::now();
-                    for _ in 0..calls {
-                        if int16 {
-                            igemm::$imicro(std::hint::black_box(&a), &b, &mut c, 2 * $v, igemm::PAIRS);
-                        } else {
-                            gemm::$micro(std::hint::black_box(&af), &bf, &mut c, 2 * $v);
-                        }
-                    }
-                    best = best.min(t.elapsed().as_secs_f64());
-                }
-                std::hint::black_box(&c);
-                2.0 * (calls * $mr * 2 * $v * KC) as f64 / best / 1e9
-            }
             $(#[target_feature(enable = $features)])?
             pub unsafe fn layernorm(job: &NormJob, item: usize, _scratch: &mut Vec<f32>) {
                 layernorm_item::<$v, $fma>(job, item)
@@ -589,25 +554,53 @@ macro_rules! instantiate {
     };
 }
 
+/// Integer-only ISA extension (VNNI / DotProd / I8MM): shares FP32 `linear`/`quantize`/`layernorm`/`attention`
+/// with its base ISA to avoid duplicating identical FP32 machine code.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! instantiate_int {
+    ($mod:ident: $imicro:ident, V = $v:expr, MR = $mr:expr, FMA = $fma:expr, PACK = $pack:expr, $features:literal) => {
+        mod $mod {
+            use super::*;
+            #[target_feature(enable = $features)]
+            pub unsafe fn ilinear(job: &ILinearJob, item: usize, scratch: &mut Vec<f32>) {
+                ilinear_item::<$v, $mr, $fma, $pack>(igemm::$imicro, job, item, scratch)
+            }
+        }
+    };
+}
+
 // V: f32 per vector register; MR: rows per micro-kernel (fast/gemm.rs has the same numbers)
-// (the VNNI sets differ only in the integer micro-kernel)
 instantiate!(scalar: micro_scalar, imicro_scalar, V = 4, MR = 6, FMA = false, PACK = 2); // the build's baseline (x86-64: SSE2)
 #[cfg(target_arch = "aarch64")]
 instantiate!(neon: micro_neon, imicro_neon, V = 4, MR = 8, FMA = true, PACK = 2, "neon");
 #[cfg(target_arch = "aarch64")]
-instantiate!(neondot: micro_neon, imicro_neon_dot, V = 4, MR = 8, FMA = true, PACK = 4, "neon,dotprod");
+instantiate_int!(neondot: imicro_neon_dot, V = 4, MR = 8, FMA = true, PACK = 4, "neon,dotprod");
 #[cfg(target_arch = "aarch64")]
-instantiate!(neoni8mm: micro_neon, imicro_neon_i8mm, V = 4, MR = 8, FMA = true, PACK = 8, "neon,i8mm");
+instantiate_int!(neoni8mm: imicro_neon_i8mm, V = 4, MR = 8, FMA = true, PACK = 8, "neon,i8mm");
 #[cfg(target_arch = "x86_64")]
 instantiate!(avx2: micro_avx2, imicro_avx2, V = 8, MR = 6, FMA = true, PACK = 2, "avx2,fma");
 #[cfg(target_arch = "x86_64")]
-instantiate!(avx2vnni: micro_avx2, imicro_avx2vnni, V = 8, MR = 6, FMA = true, PACK = 2, "avx2,fma,avxvnni");
+instantiate_int!(avx2vnni: imicro_avx2vnni, V = 8, MR = 6, FMA = true, PACK = 2, "avx2,fma,avxvnni");
 #[cfg(target_arch = "x86_64")]
 instantiate!(avx512: micro_avx512, imicro_avx512, V = 16, MR = 12, FMA = true, PACK = 2, "avx512f,avx512bw,avx512vl");
 #[cfg(target_arch = "x86_64")]
-instantiate!(avx512vnni: micro_avx512, imicro_avx512vnni, V = 16, MR = 12, FMA = true, PACK = 2, "avx512f,avx512bw,avx512vl,avx512vnni");
+instantiate_int!(avx512vnni: imicro_avx512vnni, V = 16, MR = 12, FMA = true, PACK = 2, "avx512f,avx512bw,avx512vl,avx512vnni");
 
-macro_rules! on_isa {
+macro_rules! on_base_isa {
+    ($isa:expr, $($item:tt)*) => {
+        match $isa {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512Vnni | Isa::Avx512 => avx512::$($item)*,
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2Vnni | Isa::Avx2 => avx2::$($item)*,
+            #[cfg(target_arch = "aarch64")]
+            Isa::NeonI8mm | Isa::NeonDot | Isa::Neon => neon::$($item)*,
+            _ => scalar::$($item)*,
+        }
+    };
+}
+
+macro_rules! on_int_isa {
     ($isa:expr, $($item:tt)*) => {
         match $isa {
             #[cfg(target_arch = "x86_64")]
@@ -666,11 +659,11 @@ impl Fast {
         let _t = Timer::start("cpu.linear");
         let rows = x.len() / lin.n_in;
         assert!(x.len() == rows * lin.n_in && y.len() == rows * lin.n_out);
-        let nr = 2 * on_isa!(self.isa, V);
+        let nr = 2 * on_base_isa!(self.isa, V);
         let grid = self.grid(rows, lin.n_out.div_ceil(nr), COLUMNS / nr);
         if !int16 {
             let job = LinearJob { x, lin, act, add, y: Out::new(y), rows, grid };
-            return self.run(grid.0 * grid.1, &|i, scratch| unsafe { on_isa!(self.isa, linear(&job, i, scratch)) });
+            return self.run(grid.0 * grid.1, &|i, scratch| unsafe { on_base_isa!(self.isa, linear(&job, i, scratch)) });
         }
         let mut buffers = self.xq.lock().unwrap_or_else(|e| e.into_inner());
         let (xq, xs) = &mut *buffers;
@@ -685,10 +678,10 @@ impl Fast {
             let _t = Timer::start("cpu.quantize");
             let items = self.items(rows.div_ceil(64), 1, ITEMS);
             let job = QuantJob { x, n_in: lin.n_in, xq: Out::new(&mut xq[..rows * pairs]), xs: Out::new(&mut xs[..rows]), rows, items };
-            self.run(items, &|i, scratch| unsafe { on_isa!(self.isa, quantize(&job, i, scratch)) });
+            self.run(items, &|i, scratch| unsafe { on_base_isa!(self.isa, quantize(&job, i, scratch)) });
         }
         let job = ILinearJob { xq: &xq[..rows * pairs], xs: &xs[..rows], lin, act, add, y: Out::new(y), rows, grid };
-        self.run(grid.0 * grid.1, &|i, scratch| unsafe { on_isa!(self.isa, ilinear(&job, i, scratch)) });
+        self.run(grid.0 * grid.1, &|i, scratch| unsafe { on_int_isa!(self.isa, ilinear(&job, i, scratch)) });
     }
 }
 
@@ -707,7 +700,7 @@ impl Kernels for Fast {
         assert!(x.len() == rows * norm.gain.len() && y.len() == x.len() && norm.bias.len() == norm.gain.len());
         let items = self.items(rows.div_ceil(64), 1, ITEMS); // 64 rows or more each: less is not worth a thread
         let job = NormJob { x, norm, eps, y: Out::new(y), rows, items };
-        self.run(items, &|i, scratch| unsafe { on_isa!(self.isa, layernorm(&job, i, scratch)) });
+        self.run(items, &|i, scratch| unsafe { on_base_isa!(self.isa, layernorm(&job, i, scratch)) });
     }
 
     fn attention(&self, qkv: &[f32], m: &Model, spans: &[Span], out: &mut [f32]) {
@@ -723,70 +716,7 @@ impl Kernels for Fast {
             assert!(ordered.windows(2).all(|w| w[0].1 <= w[1].0), "attention spans must not overlap");
         }
         let job = AttentionJob { qkv, m, spans, out: Out::new(out) };
-        self.run(spans.len() * m.heads, &|i, scratch| unsafe { on_isa!(self.isa, attention(&job, i, scratch)) });
-    }
-}
-
-/// `finch abench`: the speed of attention (10 windows of 412 tokens, as in a batch of typical proteins) and of
-/// layer normalization on the model's shapes (random inputs; the best of the runs within a second).
-pub fn abench(m: &Model, k: &dyn Kernels) {
-    let mut seed = 7u64;
-    let mut random = move || {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
-    };
-    let (n, windows, w) = (412, 10, m.width);
-    let spans: Vec<Span> = (0..windows).map(|i| Span { start: i * n, len: n }).collect();
-    let qkv: Vec<f32> = (0..windows * n * 3 * w).map(|_| 4.0 * random()).collect();
-    let mut out = vec![0f32; windows * n * w];
-    let best = |f: &mut dyn FnMut()| {
-        let (start, mut best, mut runs) = (std::time::Instant::now(), f64::INFINITY, 0);
-        while runs < 3 || start.elapsed().as_secs_f64() < 1.0 {
-            let t = std::time::Instant::now();
-            f();
-            best = best.min(t.elapsed().as_secs_f64());
-            runs += 1;
-        }
-        best
-    };
-    let t = best(&mut || k.attention(&qkv, m, &spans, &mut out));
-    println!("attention {windows} x {n} tokens, width {w}, {} heads: {:7.1} GFLOP/s, {:8.3} ms", m.heads, 4.0 * (windows * n * n * w) as f64 / t / 1e9, t * 1e3);
-    let x = &qkv[..windows * n * w];
-    let t = best(&mut || k.layernorm(x, &m.layers[0].ln1, m.eps, &mut out));
-    println!("layernorm {} x {w}: {:8.3} ms, {:6.1} GB/s", windows * n, t * 1e3, 8.0 * x.len() as f64 / t / 1e9);
-}
-
-/// `finch kbench`: the speed of the linear kernel on the models' layer shapes (random weights; one protein of 400
-/// residues and a full batch; the best of the runs within a second).
-pub fn kbench(threads: usize, isa: Isa) {
-    assert!(isa.available(), "instruction set {isa:?} is not supported on this CPU");
-    let (name, k) = kernels(threads, isa);
-    println!("{name}");
-    // SAFETY: `isa` came from `Isa::select`, which only hands out instruction sets that this CPU has.
-    for (what, int16) in [("int16 (the encoder)", true), ("f32 (the head)", false)] {
-        println!("micro-kernel alone, {what}, 1 thread, data in L1: {:7.1} GFLOP/s", unsafe { on_isa!(isa, microbench(int16)) });
-    }
-    let mut seed = 1u64;
-    let mut random = move || {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
-    };
-    for rows in [402, 4096] {
-        for (n_in, n_out, act) in [(1280, 3840, Act::None), (1280, 5120, Act::GeluTanh), (5120, 1280, Act::None), (2560, 10240, Act::None)] {
-            let w = (0..n_out * n_in).map(|_| (random() * 254.0) as i8).collect();
-            let lin = Linear { n_out, n_in, w, scale: vec![1e-3; n_out], bias: vec![0.0; n_out] };
-            let x: Vec<f32> = (0..rows * n_in).map(|_| random()).collect();
-            let mut y = vec![0f32; rows * n_out];
-            let (start, mut best, mut runs) = (std::time::Instant::now(), f64::INFINITY, 0);
-            while runs < 3 || start.elapsed().as_secs_f64() < 1.0 {
-                let t = std::time::Instant::now();
-                k.linear(&x, &lin, act, false, &mut y);
-                best = best.min(t.elapsed().as_secs_f64());
-                runs += 1;
-            }
-            let gelu = if act == Act::GeluTanh { " + GELU" } else { "" };
-            println!("linear rows {rows:5} {n_in:5} -> {n_out:5}: {:7.1} GFLOP/s, {:8.3} ms{gelu}", 2.0 * (rows * n_in * n_out) as f64 / best / 1e9, best * 1e3);
-        }
+        self.run(spans.len() * m.heads, &|i, scratch| unsafe { on_base_isa!(self.isa, attention(&job, i, scratch)) });
     }
 }
 

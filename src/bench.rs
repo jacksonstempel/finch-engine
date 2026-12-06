@@ -9,7 +9,7 @@
 //! Timing: one untimed pass (warm-up: kernels loaded, buffers grown, caches filled), then timed passes until at
 //! least `seconds` have passed and at least 3 passes have run; when the warm-up alone took longer than `seconds`,
 //! one timed pass. Start-up (weights file, device) is reported apart, by main.
-use crate::{fail, run, Device, Model};
+use crate::{run, Backend, Device, Model};
 use std::time::Instant;
 
 const SEED: u64 = 0x5eed_f1c4;
@@ -74,13 +74,13 @@ pub struct Progress {
 /// of once through: kernels loaded, buffers grown, clocks up); on a processor or through Vulkan (an integrated GPU),
 /// where once through takes seconds to minutes, six proteins of lengths spread over the set's (every tenth by length),
 /// in one batch (twice through Vulkan, after a warm-up of once). The time it takes follows the device.
-pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, progress: &mut dyn FnMut(Progress)) -> Vec<(String, String)> {
+pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(String, String)>, String> {
     // several cards: the set 8 times per card, so every card has several batches to work on
-    let cards = dev.gpus.as_ref().map_or(1, |g| g.pool.alive());
+    let cards = dev.cards_alive();
     let set = proteins();
     let mean = set.iter().map(String::len).sum::<usize>() as f64 / set.len() as f64;
     let path = dev.path();
-    let metal_simd = dev.metal.as_ref().is_some_and(|g| g.uses_simdgroup());
+    let metal_simd = matches!(&dev.backend, Backend::Metal(g) if g.uses_simdgroup());
     let (piece, times): (Vec<String>, usize) = match path {
         "cuda" => (set.iter().cycle().take(set.len() * if cards > 1 { 8 * cards } else { 1 }).cloned().collect(), if cards > 1 { 3 } else { 10 }),
         "metal" if metal_simd => (set.clone(), 3),
@@ -91,11 +91,12 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
         }
     };
     let size = piece.iter().map(String::len).sum::<usize>();
-    let run_piece = |dev: &mut Device| {
-        run(m, dev, &piece, budget, None, &mut |_, _| {});
+    let run_piece = |dev: &mut Device| -> Result<(), String> {
+        run(m, dev, &piece, budget, &mut |_, _| {});
         if dev.path() != path {
-            fail(&format!("bench: the {path} device failed during the bench (see above); no speed to report"));
+            return Err(format!("bench: the {path} device failed during the bench (see above); no speed to report"));
         }
+        Ok(())
     };
     // a GPU's warm-up, whose time gives the bar its pace (the page moves it between finch's lines)
     let gpu = path == "cuda" || path == "vulkan" || path == "metal";
@@ -103,7 +104,7 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
     if gpu {
         progress(Progress { fraction: 0.0, next: 0.0, eta: 0.0, line: "warming up".to_string() });
         let t = Instant::now();
-        run_piece(dev);
+        run_piece(dev)?;
         each = t.elapsed().as_secs_f64();
     }
     let start = Instant::now();
@@ -114,7 +115,7 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
         progress(Progress { fraction: at, next: (i + 1) as f64 / times as f64, eta: each, line: line.clone() });
         let t = Instant::now();
         if gpu {
-            run_piece(dev);
+            run_piece(dev)?;
         } else {
             // on a processor a piece takes seconds: the bar follows its layers
             // SAFETY: the hook calls `progress` only during run_piece below, on this thread, and the guard removes it
@@ -136,13 +137,13 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
                     unsafe { (*tell)(Progress { fraction: f(layer), next: f(layer + 1), eta: per, line: line.clone() }) };
                 }
             })));
-            run_piece(dev);
+            run_piece(dev)?;
         }
         rates.push(size as f64 / t.elapsed().as_secs_f64().max(1e-9));
     }
     progress(Progress { fraction: 1.0, next: 1.0, eta: 0.0, line: String::new() });
     let total = start.elapsed().as_secs_f64().max(1e-9);
-    let cards = dev.gpus.as_ref().map_or(1, |g| g.pool.alive().max(1));
+    let cards = dev.cards_alive();
     let rps = (size * times) as f64 / total;
     let pps = rps / mean; // proteins of the set's mean length per second, for the time of 20,000
     let mut lengths = lengths();
@@ -167,9 +168,12 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
         "cuda" => format!("CUDA tensor cores (16-bit), {cards} card{}", if cards == 1 { "" } else { "s" }),
         "metal" if metal_simd => "Metal simdgroup_matrix (16-bit input, 32-bit accumulate)".to_string(),
         "metal" => "Metal (32-bit floating point)".to_string(),
-        "vulkan" => match dev.gpu.as_ref().map(|g| g.tier()) {
-            Some(crate::vk::Tier::CoopMat) => "Vulkan cooperative matrix (16-bit input, 32-bit accumulate)".to_string(),
-            Some(crate::vk::Tier::F16) => "Vulkan tiled (16-bit input, 32-bit accumulate)".to_string(),
+        "vulkan" => match &dev.backend {
+            Backend::Vulkan { gpu, .. } => match gpu.tier() {
+                crate::vk::Tier::CoopMat => "Vulkan cooperative matrix (16-bit input, 32-bit accumulate)".to_string(),
+                crate::vk::Tier::F16 => "Vulkan tiled (16-bit input, 32-bit accumulate)".to_string(),
+                crate::vk::Tier::Fp32 => "Vulkan (32-bit floating point)".to_string(),
+            },
             _ => "Vulkan (32-bit floating point)".to_string(),
         },
         "cpu-int16" => "16-bit integer multiplies".to_string(),
@@ -177,7 +181,7 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
     };
     rows.push(("arithmetic".to_string(), arithmetic));
     rows.push(("finch".to_string(), env!("CARGO_PKG_VERSION").to_string()));
-    rows
+    Ok(rows)
 }
 
 /// 262144.7 -> "262,145".

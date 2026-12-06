@@ -31,8 +31,7 @@ except Exception:  # pragma: no cover - not installed as a package
 
 __all__ = ["predict", "Session", "download", "run", "binary", "FinchError", "__version__"]
 
-_AA_LETTERS = frozenset("ACDEFGHIKLMNPQRSTVWY")
-_MAX_RESIDUES = 100_000
+_FILE_EXTS = (".fasta", ".fa", ".faa", ".fas", ".txt", ".gz")
 
 
 class FinchError(RuntimeError):
@@ -87,100 +86,38 @@ def _cli_args(model=None, device="auto", top=None, min_score=None, specific=Fals
     return args
 
 
-def _clean_seq(seq):
-    """Mirrors `seq::clean` in Rust: strip whitespace/ASCII digits/gaps, uppercase, drop one trailing '*'."""
-    s = "".join(c for c in str(seq) if not c.isspace() and not ("0" <= c <= "9") and c not in "-.").upper()
-    if s.endswith("*"):
-        s = s[:-1]
-    return s
-
-
-def _has_amino_acid(cleaned):
-    return any(c in _AA_LETTERS for c in cleaned)
-
-
-def _is_nucleotide(cleaned):
-    """Mirrors `seq::is_nucleotide` in Rust."""
-    n = len(cleaned)
-    if n < 20:
-        return False
-    acgtun = sum(1 for c in cleaned if c in "ACGTUN")
-    if acgtun * 10 < n * 9:
-        return False
-    bases = sum(1 for group in ("A", "C", "G", "TU") if sum(1 for c in cleaned if c in group) * 20 >= n)
-    return bases >= 3
-
-
-def _read_fasta_pairs(path):
-    with open(path, "rb") as f:
-        raw = f.read()
-    if raw.startswith(b"\x1f\x8b"):
-        raise FinchError("%s: a gzip-compressed file: unzip it first" % path)
-    if raw.startswith(b"\xff\xfe"):
-        text = raw[2:].decode("utf-16-le", errors="replace")
-    elif raw.startswith(b"\xfe\xff"):
-        text = raw[2:].decode("utf-16-be", errors="replace")
-    elif raw.startswith(b"\xef\xbb\xbf"):
-        text = raw[3:].decode("utf-8", errors="replace")
+def _normalize_input(sequences):
+    """Returns (file_path, None) for an existing file, or (None, [(name, seq), ...]) for in-memory sequences."""
+    if isinstance(sequences, (str, os.PathLike)) and os.path.isfile(sequences):
+        return os.path.abspath(os.fspath(sequences)), None
+    if isinstance(sequences, os.PathLike) or (isinstance(sequences, str) and sequences.lower().endswith(_FILE_EXTS)):
+        raise FileNotFoundError(os.fspath(sequences))
+    if isinstance(sequences, str):
+        pairs = [("query", sequences)]
+    elif isinstance(sequences, dict):
+        pairs = list(sequences.items())
     else:
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            text = raw.decode("latin-1")
-    if "\0" in text:
-        raise FinchError("%s: not a text file; give a plain FASTA file" % path)
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    if not any(l.lstrip().startswith(">") for l in lines):
-        return [("query", text)]
-    records = []
-    cur_id = None
-    cur_chunks = []
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith(">"):
-            if cur_id is not None:
-                records.append((cur_id, "".join(cur_chunks)))
-            header = line[1:].strip()
-            cur_id = header.split()[0] if header else "seq%d" % len(records)
-            cur_chunks = []
-        else:
-            if cur_id is None:
-                raise FinchError("%s: sequence data before the first '>' header" % path)
-            cur_chunks.append(line)
-    if cur_id is not None:
-        records.append((cur_id, "".join(cur_chunks)))
-    return records
+        pairs = [(item[0], item[1]) if isinstance(item, (tuple, list)) else (str(i + 1), item) for i, item in enumerate(sequences)]
+    return None, pairs
 
 
-def _dedup_names(names):
-    seen = set()
-    taken = set(names)
-    next_k = {}
-    out = []
-    for name in names:
-        if name not in seen:
-            seen.add(name)
-            out.append(name)
-        else:
-            k = next_k.get(name, 2)
-            while True:
-                cand = "%s_%d" % (name, k)
-                k += 1
-                if cand not in taken and cand not in seen:
-                    break
-            next_k[name] = k
-            seen.add(cand)
-            out.append(cand)
-    return out
+def _format_pairs_fasta(pairs):
+    """Formats (name, seq) pairs using internal ids p0, p1, ... so arbitrary/repeated names round-trip cleanly.
+    Empty sequences are sent as '-' (which Rust cleans to empty) so blank lines never appear mid-batch."""
+    chunks = []
+    for i, (_, s) in enumerate(pairs):
+        clean_s = "".join(str(s).split())
+        if ">" in clean_s:
+            raise ValueError("sequence %d contains '>' (pass a FASTA file path instead of raw FASTA text)" % i)
+        chunks.append(">p%d\n%s\n" % (i, clean_s or "-"))
+    return "".join(chunks)
 
 
 def predict(sequences, model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None):
     """Predicts GO molecular-function terms.
 
     sequences: a sequence, a list of sequences, a dict {id: sequence}, a list of (id, sequence) pairs, or the path of a
-        FASTA file.
+        FASTA file (plain or .gz, UniProt, or GenBank).
     model: a weights file, or "650m" / "3b" (default: the 650M weights from `download()`, or a finch*.safetensors next
         to the program or in the current folder).
     device: "auto" (an NVIDIA card, else another GPU, else the CPU), "gpu", "cpu", or as `finch --help` says.
@@ -193,27 +130,13 @@ def predict(sequences, model=None, device="auto", top=None, min_score=None, spec
     length 0 and no terms; if none can be read, FinchError.
     """
     args = _cli_args(model=model, device=device, top=top, min_score=min_score, specific=specific, threads=threads, gpus=gpus)
-    if isinstance(sequences, (str, os.PathLike)) and os.path.isfile(sequences):
-        lines = run(*args, "--", os.path.abspath(os.fspath(sequences))).splitlines()
+    file_path, pairs = _normalize_input(sequences)
+    if file_path is not None:
+        lines = run(*args, "--", file_path).splitlines()
         return [_protein(json.loads(line)) for line in lines if line.strip()]
-    if isinstance(sequences, os.PathLike) or (isinstance(sequences, str) and sequences.lower().endswith((".fasta", ".fa", ".faa", ".fas", ".txt"))):
-        raise FileNotFoundError(os.fspath(sequences))
-    if isinstance(sequences, str):
-        pairs = [("query", sequences)]
-    elif isinstance(sequences, dict):
-        pairs = list(sequences.items())
-    else:
-        pairs = [(item[0], item[1]) if isinstance(item, (tuple, list)) else (str(i + 1), item) for i, item in enumerate(sequences)]
     if not pairs:
         return []
-    # finch sees its own ids (p0, p1, ...), so that any id (with spaces, repeated) comes back as given
-    chunks = []
-    for i, (_, s) in enumerate(pairs):
-        clean_s = "".join(str(s).split())
-        if ">" in clean_s:
-            raise ValueError("sequence %d contains '>' (pass a FASTA file path instead of raw FASTA text)" % i)
-        chunks.append(">p%d\n%s\n" % (i, clean_s))
-    fasta = "".join(chunks)
+    fasta = _format_pairs_fasta(pairs)
     got = {}
     try:
         out = run("-", *args, input=fasta)
@@ -239,6 +162,8 @@ class Session:
 
     def __init__(self, model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None):
         cmd = [binary(), "-", *_cli_args(model=model, device=device, top=top, min_score=min_score, specific=specific, threads=threads, gpus=gpus)]
+        env = os.environ.copy()
+        env["FINCH_STREAM_DELIM"] = "1"
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -248,6 +173,7 @@ class Session:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=env,
         )
         self._stderr_lines = collections.deque(maxlen=64)
         self._stderr_lock = threading.Lock()
@@ -255,7 +181,6 @@ class Session:
         self._stderr_thread.start()
         self._lock = threading.Lock()
         self._closed = False
-        self._seq_counter = 0
 
     def _drain_stderr(self):
         stream = self._proc.stderr
@@ -296,57 +221,15 @@ class Session:
                 self.close()
                 raise FinchError(msg)
 
-            from_file = False
-            if isinstance(sequences, (str, os.PathLike)) and os.path.isfile(sequences):
-                pairs = _read_fasta_pairs(os.fspath(sequences))
-                from_file = True
-            elif isinstance(sequences, os.PathLike) or (isinstance(sequences, str) and sequences.lower().endswith((".fasta", ".fa", ".faa", ".fas", ".txt"))):
-                raise FileNotFoundError(os.fspath(sequences))
-            elif isinstance(sequences, str):
-                pairs = [("query", sequences)]
-            elif isinstance(sequences, dict):
-                pairs = list(sequences.items())
+            file_path, pairs = _normalize_input(sequences)
+            if file_path is not None:
+                if "\n" in file_path or "\r" in file_path:
+                    raise FinchError("file path contains a newline")
+                payload = "@%s\n\n" % file_path
             else:
-                pairs = [(item[0], item[1]) if isinstance(item, (tuple, list)) else (str(i + 1), item) for i, item in enumerate(sequences)]
-
-            if not pairs:
-                return []
-
-            to_send = []
-            mapped = []
-            any_nucleotide = False
-            for i, (name, raw_s) in enumerate(pairs):
-                if not from_file:
-                    clean_s = "".join(str(raw_s).split())
-                    if ">" in clean_s:
-                        raise ValueError("sequence %d contains '>' (pass a FASTA file path instead of raw FASTA text)" % i)
-                cleaned = _clean_seq(raw_s)
-                if not _has_amino_acid(cleaned):
-                    mapped.append((name, None))
-                elif _is_nucleotide(cleaned):
-                    any_nucleotide = True
-                    mapped.append((name, None))
-                elif len(cleaned) > _MAX_RESIDUES:
-                    raise FinchError("%s has %d residues; finch takes proteins of at most %d" % (name, len(cleaned), _MAX_RESIDUES))
-                else:
-                    pid = "p%d" % self._seq_counter
-                    self._seq_counter += 1
-                    to_send.append((pid, cleaned))
-                    mapped.append((name, pid))
-
-            if not to_send:
-                if any_nucleotide:
-                    raise FinchError("DNA or RNA: finch takes protein sequences")
-                raise FinchError("no protein sequences: none of the input has amino-acid letters")
-
-            if from_file:
-                valid = [(name, pid) for name, pid in mapped if pid is not None]
-                deduped = _dedup_names([name for name, _ in valid])
-                mapped = [(name, pid) for name, (_, pid) in zip(deduped, valid)]
-
-            # Trailing blank line flushes the batch immediately in `finch -`
-            payload = "".join(">%s\n%s\n" % (pid, seq) for pid, seq in to_send) + "\n"
-            expected = len(to_send)
+                if not pairs:
+                    return []
+                payload = _format_pairs_fasta(pairs) + "\n"
 
             write_err = []
             writer_thread = None
@@ -369,8 +252,10 @@ class Session:
                     self.close()
                     raise FinchError(msg) from None
 
+            rows = []
             got = {}
-            while len(got) < expected:
+            req_err = None
+            while True:
                 line = self._proc.stdout.readline()
                 if not line:
                     if writer_thread is not None:
@@ -379,18 +264,31 @@ class Session:
                     self.close()
                     raise FinchError(msg)
                 stripped = line.strip()
-                if stripped:
-                    r = json.loads(stripped)
+                if not stripped:
+                    break
+                r = json.loads(stripped)
+                if "error" in r:
+                    req_err = r["error"]
+                elif file_path is not None:
+                    rows.append(r)
+                else:
                     got[r["protein_id"]] = r
 
             if writer_thread is not None:
                 writer_thread.join(timeout=5.0)
-                if write_err and len(got) < expected:
+                if write_err and not rows and not got and req_err is None:
                     msg = self._error_message()
                     self.close()
                     raise FinchError(msg)
 
-            return [_protein(got.get(pid, {"length": 0, "terms": []}), name) for name, pid in mapped]
+            if req_err is not None:
+                if "no protein sequences" in req_err:
+                    raise FinchError("no protein sequences: none of the input has amino-acid letters")
+                raise FinchError(req_err)
+
+            if file_path is not None:
+                return [_protein(r) for r in rows]
+            return [_protein(got.get("p%d" % i, {"length": 0, "terms": []}), name) for i, (name, _) in enumerate(pairs)]
 
     def close(self):
         """Closes stdin so the finch subprocess exits cleanly and releases memory."""

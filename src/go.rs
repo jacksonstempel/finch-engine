@@ -2,11 +2,30 @@
 use crate::weights::Model;
 
 pub struct Ontology {
-    steps: Vec<(u32, u32)>, // (child, parent), every child's own incoming steps come before its outgoing ones
-    parents: Vec<Vec<u32>>, // direct is_a parents of each term
+    steps: Vec<(u32, u32)>,  // (child, parent), every child's incoming steps come before its outgoing ones
+    parents: Vec<Vec<u32>>,  // direct is_a parents of each term
+    dist_to_root: Vec<usize>, // shortest distance from each term to a root (0 for roots)
 }
 
 impl Ontology {
+    fn from_parents(parents: Vec<Vec<u32>>, steps: Vec<(u32, u32)>) -> Ontology {
+        // Compute shortest distance to a root in reverse topological order (parents before children).
+        let n = parents.len();
+        let mut dist = vec![usize::MAX; n];
+        for (i, ps) in parents.iter().enumerate() {
+            if ps.is_empty() {
+                dist[i] = 0;
+            }
+        }
+        for &(c, p) in steps.iter().rev() {
+            let dp = dist[p as usize];
+            if dp != usize::MAX && dp + 1 < dist[c as usize] {
+                dist[c as usize] = dp + 1;
+            }
+        }
+        Ontology { steps, parents, dist_to_root: dist }
+    }
+
     pub fn new(m: &Model) -> Result<Ontology, String> {
         let n = m.terms.len();
         let mut parents = vec![Vec::new(); n];
@@ -30,7 +49,7 @@ impl Ontology {
         if seen != n {
             return Err("the is_a graph has a cycle".to_string());
         }
-        Ok(Ontology { steps, parents })
+        Ok(Ontology::from_parents(parents, steps))
     }
 
     /// Each term gets the maximum score over itself and its is_a descendants.
@@ -80,25 +99,13 @@ impl Ontology {
                 }
             }
         }
-        let mut dist: std::collections::HashMap<usize, usize> = std::collections::HashMap::with_capacity(ancestors.len());
-        fn to_root(u: usize, parents: &[Vec<u32>], dist: &mut std::collections::HashMap<usize, usize>) -> usize {
-            if let Some(&d) = dist.get(&u) {
-                return d;
-            }
-            let d = parents[u].iter().map(|&p| 1 + to_root(p as usize, parents, dist)).min().unwrap_or(0);
-            dist.insert(u, d);
-            d
-        }
-        for &a in &ancestors {
-            to_root(a, &self.parents, &mut dist);
-        }
         let score = |u: usize| prop.get(u).copied().unwrap_or(0.0);
         let mut chain = Vec::new();
         let mut in_chain = std::collections::HashSet::new();
         let mut cur = j;
         while let Some(&best) = self.parents[cur].iter().min_by(|&&a, &&b| {
             let (au, bu) = (a as usize, b as usize);
-            dist[&au].cmp(&dist[&bu])
+            self.dist_to_root[au].cmp(&self.dist_to_root[bu])
                 .then_with(|| score(bu).total_cmp(&score(au)))
                 .then_with(|| au.cmp(&bu))
         }) {
@@ -158,7 +165,7 @@ mod tests {
             ((state >> 33) % 50) as f32 / 50.0
         };
         let (prop, raw): (Vec<f32>, Vec<f32>) = (0..n).map(|_| (next(), next())).unzip();
-        let ontology = Ontology { steps: Vec::new(), parents: Vec::new() };
+        let ontology = Ontology { steps: Vec::new(), parents: Vec::new(), dist_to_root: Vec::new() };
         let mut all: Vec<usize> = (0..n).filter(|&j| prop[j] >= 0.1).collect();
         all.sort_by(|&a, &b| prop[b].total_cmp(&prop[a]).then(raw[b].total_cmp(&raw[a])).then(a.cmp(&b)));
         for top in [0, 1, 20, 500, all.len() - 1, all.len(), usize::MAX] {
@@ -186,7 +193,21 @@ mod tests {
             vec![8],    // 7
             vec![0],    // 8
         ];
-        let ontology = Ontology { steps: Vec::new(), parents };
+        let edges: Vec<(u32, u32)> = parents.iter().enumerate()
+            .flat_map(|(c, ps)| ps.iter().map(move |&p| (c as u32, p)))
+            .collect();
+        let mut pending = vec![0u32; parents.len()];
+        for &(_, p) in &edges { pending[p as usize] += 1; }
+        let mut frontier: Vec<u32> = (0..parents.len() as u32).filter(|&j| pending[j as usize] == 0).collect();
+        let mut steps = Vec::new();
+        while let Some(j) = frontier.pop() {
+            for &p in &parents[j as usize] {
+                steps.push((j, p));
+                pending[p as usize] -= 1;
+                if pending[p as usize] == 0 { frontier.push(p); }
+            }
+        }
+        let ontology = Ontology::from_parents(parents, steps);
         let prop = [0.99, 0.70, 0.90, 0.65, 0.60, 0.55, 0.50, 0.52, 0.54];
         // Root has empty lineage
         assert_eq!(ontology.lineage(0, &prop, 0.5), (vec![], vec![]));

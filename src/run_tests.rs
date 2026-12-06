@@ -10,7 +10,7 @@ fn tiny() -> Model {
 /// Raw scores of each protein, as bits.
 fn scores(m: &Model, dev: &mut Device, seqs: &[String], budget: usize) -> Vec<Vec<u32>> {
     let mut out = vec![Vec::new(); seqs.len()];
-    run(m, dev, seqs, budget, None, &mut |p, s| {
+    run(m, dev, seqs, budget, &mut |p, s| {
         assert!(out[p].is_empty(), "protein {p} emitted twice");
         out[p] = s.raw.iter().map(|x| x.to_bits()).collect();
     });
@@ -19,7 +19,7 @@ fn scores(m: &Model, dev: &mut Device, seqs: &[String], budget: usize) -> Vec<Ve
 }
 
 fn cpu_device(threads: usize, isa: cpu::Isa) -> Device {
-    Device { name: "test".into(), int16: true, kernels: fast::kernels(threads, isa).1, metal: None, gpu: None, cuda: None, gpus: None }
+    Device::cpu(threads, isa)
 }
 
 #[test]
@@ -56,7 +56,7 @@ fn scores_do_not_depend_on_neighbours_order_batches_or_threads() {
         let mut emitted_order = Vec::new();
         let mut progress_seen = vec![false; seqs.len()];
         let mut dev = cpu_device(2, isa);
-        run_opts(&m, &mut dev, &seqs, 2000, None, true, Some(&mut |orig_i, _| {
+        run_opts(&m, &mut dev, &seqs, 2000, true, Some(&mut |orig_i, _| {
             progress_seen[orig_i] = true;
         }), &mut |p, s| {
             emitted_order.push(p);
@@ -67,5 +67,35 @@ fn scores_do_not_depend_on_neighbours_order_batches_or_threads() {
         });
         assert_eq!(emitted_order, (0..seqs.len()).collect::<Vec<_>>());
         assert!(progress_seen.iter().all(|&x| x));
+    }
+}
+
+/// On an NVIDIA card (passes without one): the pipelined path, which starts a batch before the scores of the one
+/// before are read, gives the scores of the path that runs one batch at a time, bit for bit, also when each batch
+/// holds more proteins than the one before (the card's buffers then grow while scores wait to be read).
+#[test]
+fn cuda_pipelined_scores_are_those_of_one_batch_at_a_time() {
+    let m = tiny();
+    let Ok(g) = cuda::Gpu::open(&m, None) else { return };
+    let mut dev = Device { name: g.name.clone(), backend: Backend::Cuda(g), threads: 1, isa: cpu::Isa::Scalar, fallback_cpu: None };
+    // longest first, as run_opts orders a chunk; with 2000 tokens to a batch: batches of 40, 80 and 200 proteins
+    // (a card's buffers hold 64 proteins when it is opened, so they grow twice, each time with a batch pending)
+    let lengths: Vec<usize> = [(48usize, 40usize), (23, 80), (8, 200)].iter().flat_map(|&(n, count)| vec![n; count]).collect();
+    let seqs: Vec<String> = lengths.iter().enumerate()
+        .map(|(i, &n)| (0..n).map(|j| b"ACDEFGHIKLMNPQRSTVWY"[(i * 7 + j * 13) % 20] as char).collect())
+        .collect();
+    let scores_of = |dev: &mut Device, pipelined: bool| -> Vec<Vec<u32>> {
+        let mut out = vec![Vec::new(); seqs.len()];
+        let done = {
+            let mut emit = |p: usize, s: Scores| out[p] = s.raw.iter().map(|x| x.to_bits()).collect();
+            run_full_gpu(&m, dev, &seqs, 2000, false, pipelined, &mut emit)
+        };
+        assert_eq!(done, seqs.len(), "the card failed during the test");
+        out
+    };
+    let pipelined = scores_of(&mut dev, true); // first, on a card whose buffers have not grown yet
+    let one_at_a_time = scores_of(&mut dev, false);
+    for (p, (a, b)) in pipelined.iter().zip(&one_at_a_time).enumerate() {
+        assert!(a == b, "protein {p} ({} residues): the pipelined path scores it differently", lengths[p]);
     }
 }

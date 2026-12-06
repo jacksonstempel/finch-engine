@@ -322,27 +322,17 @@ fn read_dynamic_trees(bits: &mut Bits<'_>) -> Result<(Huff, Huff), String> {
     while lens.len() < total {
         match cl.decode(bits)? {
             sym @ 0..=15 => lens.push(sym as u8),
-            16 => {
-                let prev = *lens.last().ok_or("gzip: repeat code with no previous length")?;
-                let n = bits.take(2)? as usize + 3;
+            sym @ 16..=18 => {
+                let (val, extra, base) = match sym {
+                    16 => (*lens.last().ok_or("gzip: repeat code with no previous length")?, 2, 3),
+                    17 => (0u8, 3, 3),
+                    _ => (0u8, 7, 11),
+                };
+                let n = bits.take(extra)? as usize + base;
                 if lens.len() + n > total {
                     return Err("gzip: code-length repeat exceeds header count".into());
                 }
-                lens.resize(lens.len() + n, prev);
-            }
-            17 => {
-                let n = bits.take(3)? as usize + 3;
-                if lens.len() + n > total {
-                    return Err("gzip: zero-length repeat exceeds header count".into());
-                }
-                lens.resize(lens.len() + n, 0);
-            }
-            18 => {
-                let n = bits.take(7)? as usize + 11;
-                if lens.len() + n > total {
-                    return Err("gzip: zero-length repeat exceeds header count".into());
-                }
-                lens.resize(lens.len() + n, 0);
+                lens.resize(lens.len() + n, val);
             }
             _ => return Err("gzip: invalid code-length symbol".into()),
         }
@@ -381,9 +371,7 @@ fn inflate_huff(
                 }
                 check_limit(out.len(), length, limit)?;
                 let start = out.len() - dist;
-                if dist >= length {
-                    out.extend_from_within(start..start + length);
-                } else if dist == 1 {
+                if dist == 1 {
                     let b = out[start];
                     out.resize(out.len() + length, b);
                 } else {

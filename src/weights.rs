@@ -76,6 +76,15 @@ struct Reader {
     header: Json,
 }
 
+fn parse_offsets(entry: &Json) -> Option<(u64, u64)> {
+    let Json::Arr(arr) = entry.get("data_offsets")? else { return None };
+    if arr.len() != 2 {
+        return None;
+    }
+    let (a, b) = (json_u64(&arr[0])?, json_u64(&arr[1])?);
+    (b >= a).then_some((a, b))
+}
+
 impl Reader {
     fn entry(&self, name: &str, dtype: &str) -> Result<(Vec<usize>, u64, usize), String> {
         let e = self.header.get(name).ok_or_else(|| format!("tensor {name} is missing"))?;
@@ -91,14 +100,7 @@ impl Reader {
             .map(json_usize)
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| format!("tensor {name}: bad shape"))?;
-        let off_arr = match e.get("data_offsets") {
-            Some(Json::Arr(a)) if a.len() == 2 => a,
-            _ => return Err(format!("tensor {name}: bad offsets")),
-        };
-        let (a, b) = (
-            json_u64(&off_arr[0]).ok_or_else(|| format!("tensor {name}: bad offsets"))?,
-            json_u64(&off_arr[1]).ok_or_else(|| format!("tensor {name}: bad offsets"))?,
-        );
+        let (a, b) = parse_offsets(e).ok_or_else(|| format!("tensor {name}: bad offsets"))?;
         let size: usize = if dtype == "I8" { 1 } else { 4 };
         let elems = shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .ok_or_else(|| format!("tensor {name}: shape overflow"))?;
@@ -120,12 +122,9 @@ impl Reader {
         }
         .ok_or_else(|| "the weights file is shorter than its header says".to_string())
     }
-    fn f32(&mut self, name: &str) -> Result<(Vec<usize>, Vec<f32>), String> {
-        let (shape, at, n) = self.entry(name, "F32")?;
-        Ok((shape, self.bytes(at, n)?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()))
-    }
     fn vec(&mut self, name: &str, len: usize) -> Result<Vec<f32>, String> {
-        let (_, v) = self.f32(name)?;
+        let (_, at, n) = self.entry(name, "F32")?;
+        let v: Vec<f32> = self.bytes(at, n)?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         if v.len() != len {
             return Err(format!("tensor {name}: {} values, expected {len}", v.len()));
         }
@@ -177,15 +176,9 @@ fn header_raw(path: &Path) -> Result<(File, u64, Vec<u8>, Json), String> {
                 if k == "__metadata__" {
                     continue;
                 }
-                let Some(arr) = e.get("data_offsets").and_then(|o| match o { Json::Arr(a) if a.len() == 2 => Some(a), _ => None }) else {
+                let Some((_, b)) = parse_offsets(e) else {
                     return Err(format!("{name}: not a weights file"));
                 };
-                let (Some(a), Some(b)) = (json_u64(&arr[0]), json_u64(&arr[1])) else {
-                    return Err(format!("{name}: not a weights file"));
-                };
-                if b < a {
-                    return Err(format!("{name}: not a weights file"));
-                }
                 end = end.max(b);
             }
         }
@@ -231,13 +224,6 @@ fn fingerprint_parts(file: &mut File, size: u64, header_bytes: &[u8]) -> Result<
     Ok(digest[..8].iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Fast structural fingerprint (16 hex chars) of a weights file, without reading the full file.
-#[allow(dead_code)]
-pub fn fingerprint(path: &Path) -> Result<String, String> {
-    let (mut file, size, raw, _) = header_raw(path)?;
-    fingerprint_parts(&mut file, size, &raw).map_err(|e| format!("{}: {e}", path.display()))
-}
-
 /// Summary metadata of a weights file, read from its header plus 12 KB of sampled payload.
 pub struct ModelInfo {
     pub bytes: u64,
@@ -246,6 +232,39 @@ pub struct ModelInfo {
     pub layers: usize,
     pub terms: usize,
     pub fingerprint: String,
+}
+
+/// Discovers `finch*.safetensors` across `download::model_dirs()` (plus an explicit path if given),
+/// one per file name (the earliest directory's, unless that one is cut short and a later one is whole) and sorted
+/// smallest-first.
+pub fn discover(extra: Option<&str>) -> Vec<(u64, std::path::PathBuf)> {
+    let mut found: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    let mut push_unique = |p: std::path::PathBuf| {
+        let Some(fname) = p.file_name() else { return };
+        let entry = (std::fs::metadata(&p).map_or(0, |m| m.len()), p.clone());
+        match found.iter().position(|(_, q)| q.file_name() == Some(fname)) {
+            Some(i) if check(&found[i].1).is_err() && check(&p).is_ok() => found[i] = entry,
+            Some(_) => {}
+            None => found.push(entry),
+        }
+    };
+    if let Some(w) = extra {
+        let p = Path::new(w);
+        if p.is_file() {
+            push_unique(p.to_path_buf());
+        }
+    }
+    for dir in crate::download::model_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("finch") && name.ends_with(".safetensors") {
+                push_unique(e.path());
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// Reads metadata and fast fingerprint of a finch weights file without mapping its tensors.

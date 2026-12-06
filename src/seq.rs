@@ -172,6 +172,16 @@ pub struct StreamStats {
     pub odd_first: Option<String>,
 }
 
+/// One event yielded by `StreamReader::next_event`.
+pub enum StreamEvent {
+    /// A batch of cleaned proteins flushed by token budget, blank line (non-delimited), or EOF.
+    Batch(Vec<Record>),
+    /// End of a blank-line-delimited request (`FINCH_STREAM_DELIM=1`): remaining records or a per-request error.
+    DelimEnd(Result<Vec<Record>, String>),
+    /// Interactive `@<path>` file directive (`FINCH_STREAM_DELIM=1`).
+    File(String),
+}
+
 enum StreamMode {
     Start,
     Fasta,
@@ -189,11 +199,15 @@ pub struct StreamReader<R> {
     buf: Vec<u8>,
     pending: std::collections::VecDeque<String>,
     first_chunk: bool,
+    delim: bool,
     mode: StreamMode,
     current: Option<Record>,
     record_count: usize,
     ready: Vec<Record>,
     ready_tokens: usize,
+    req_valid: usize,
+    req_empty: Vec<String>,
+    req_nuc: usize,
     eof: bool,
     pub stats: StreamStats,
 }
@@ -205,13 +219,51 @@ impl<R: std::io::BufRead> StreamReader<R> {
             buf: Vec::with_capacity(4096),
             pending: std::collections::VecDeque::new(),
             first_chunk: true,
+            delim: false,
             mode: StreamMode::Start,
             current: None,
             record_count: 0,
             ready: Vec::new(),
             ready_tokens: 0,
+            req_valid: 0,
+            req_empty: Vec::new(),
+            req_nuc: 0,
             eof: false,
             stats: StreamStats::default(),
+        }
+    }
+
+    pub fn with_delim(mut self, delim: bool) -> Self {
+        self.delim = delim;
+        self
+    }
+
+    fn reset_req(&mut self) {
+        self.mode = StreamMode::Start;
+        self.current = None;
+        self.ready.clear();
+        self.ready_tokens = 0;
+        self.req_valid = 0;
+        self.req_empty.clear();
+        self.req_nuc = 0;
+    }
+
+    /// A request that cannot be read (`FINCH_STREAM_DELIM`): its error is its answer; `drain`: the rest of it, up to
+    /// its blank line, is skipped first.
+    fn failed_req(&mut self, e: String, drain: bool) -> StreamEvent {
+        if drain {
+            self.drain_to_blank();
+        }
+        self.reset_req();
+        StreamEvent::DelimEnd(Err(e))
+    }
+
+    /// Drains lines up to and including the next blank line (or EOF) after an interactive error or `@path`.
+    fn drain_to_blank(&mut self) {
+        while let Ok(Some(line)) = self.next_line() {
+            if line.trim().is_empty() {
+                break;
+            }
         }
     }
 
@@ -226,12 +278,18 @@ impl<R: std::io::BufRead> StreamReader<R> {
         if !has_amino_acid(&seq) {
             self.stats.empty_count += 1;
             if self.stats.empty_sample.len() < 4 {
-                self.stats.empty_sample.push(r.id);
+                self.stats.empty_sample.push(r.id.clone());
+            }
+            if self.delim {
+                self.req_empty.push(r.id);
             }
         } else if is_nucleotide(&seq) {
             self.stats.nucleotide_count += 1;
             if self.stats.nucleotide_sample.len() < 4 {
                 self.stats.nucleotide_sample.push(r.id);
+            }
+            if self.delim {
+                self.req_nuc += 1;
             }
         } else {
             let len = seq.chars().count();
@@ -246,6 +304,7 @@ impl<R: std::io::BufRead> StreamReader<R> {
             }
             let tokens: usize = windows(len, window).iter().map(|&(_, s)| s + 2).sum();
             self.ready_tokens += tokens;
+            self.req_valid += 1;
             self.ready.push(Record { seq, ..r });
         }
         Ok(())
@@ -256,6 +315,21 @@ impl<R: std::io::BufRead> StreamReader<R> {
         self.ready_tokens = 0;
         dedup_ids(&mut out);
         out
+    }
+
+    fn finish_delim_req(&mut self) -> StreamEvent {
+        let out = self.take_ready();
+        let res = if self.req_valid == 0 && self.req_nuc > 0 {
+            Err("DNA or RNA: finch takes protein sequences".to_string())
+        } else if self.req_valid == 0 && !self.req_empty.is_empty() {
+            let n = self.req_empty.len();
+            let sample = format!("{}{}", self.req_empty[..n.min(3)].join(", "), if n > 3 { ", ..." } else { "" });
+            Err(format!("no protein sequences ({} without amino-acid letters: {sample})", if n == 1 { "the one".to_string() } else { format!("all {n}") }))
+        } else {
+            Ok(out)
+        };
+        self.reset_req();
+        StreamEvent::DelimEnd(res)
     }
 
     /// Reads the next raw line (handling UTF-8 BOM, Latin-1 fallback, CRLF, and lone CR). Returns `Ok(None)` at EOF.
@@ -306,8 +380,8 @@ impl<R: std::io::BufRead> StreamReader<R> {
         Ok(Some(line))
     }
 
-    /// Returns the next batch of cleaned, validated proteins, or `Ok(None)` when the stream reaches EOF.
-    pub fn next_batch(&mut self, window: usize, budget: usize) -> Result<Option<Vec<Record>>, String> {
+    /// Returns the next streaming event, or `Ok(None)` at EOF.
+    pub fn next_event(&mut self, window: usize, budget: usize) -> Result<Option<StreamEvent>, String> {
         let budget = budget.max(1);
         loop {
             let Some(raw_line) = self.next_line()? else {
@@ -315,35 +389,23 @@ impl<R: std::io::BufRead> StreamReader<R> {
                 match std::mem::replace(&mut self.mode, StreamMode::Start) {
                     StreamMode::Start => return Ok(None),
                     StreamMode::NonFasta(text) => {
-                        let recs = read_records(&text)?;
-                        let (out, skipped) = proteins(recs)?;
-                        self.stats.empty_count += skipped.empty.len();
-                        for id in skipped.empty {
-                            if self.stats.empty_sample.len() < 4 {
-                                self.stats.empty_sample.push(id);
-                            }
+                        for r in read_records(&text)? {
+                            self.push_cleaned(r, window)?;
                         }
-                        self.stats.nucleotide_count += skipped.nucleotide.len();
-                        for id in skipped.nucleotide {
-                            if self.stats.nucleotide_sample.len() < 4 {
-                                self.stats.nucleotide_sample.push(id);
-                            }
-                        }
-                        for r in &out {
-                            if r.seq.chars().any(|c| !c.is_alphabetic()) {
-                                self.stats.odd_count += 1;
-                                if self.stats.odd_first.is_none() {
-                                    self.stats.odd_first = Some(r.id.clone());
-                                }
-                            }
-                        }
-                        return Ok((!out.is_empty()).then_some(out));
+                        dedup_ids(&mut self.ready); // as `proteins` does for the same text read from a file
+                        return Ok((!self.ready.is_empty()).then(|| StreamEvent::Batch(self.take_ready())));
                     }
                     StreamMode::Fasta => {
                         if let Some(r) = self.current.take() {
-                            self.push_cleaned(r, window)?;
+                            if let Err(e) = self.push_cleaned(r, window) {
+                                return if self.delim { Ok(Some(self.failed_req(e, false))) } else { Err(e) };
+                            }
                         }
-                        return Ok((!self.ready.is_empty()).then(|| self.take_ready()));
+                        return if self.delim {
+                            Ok(Some(self.finish_delim_req()))
+                        } else {
+                            Ok((!self.ready.is_empty()).then(|| StreamEvent::Batch(self.take_ready())))
+                        };
                     }
                 }
             };
@@ -351,7 +413,18 @@ impl<R: std::io::BufRead> StreamReader<R> {
                 StreamMode::Start => {
                     let trimmed = raw_line.trim();
                     if trimmed.is_empty() {
+                        if self.delim {
+                            return Ok(Some(self.finish_delim_req()));
+                        }
                         continue;
+                    }
+                    if self.delim {
+                        // the path as sent, spaces included (only the line ending is gone)
+                        if let Some(path) = raw_line.strip_prefix('@') {
+                            let path = path.to_string();
+                            self.drain_to_blank();
+                            return Ok(Some(StreamEvent::File(path)));
+                        }
                     }
                     if let Some(header) = trimmed.strip_prefix('>') {
                         self.mode = StreamMode::Fasta;
@@ -369,29 +442,50 @@ impl<R: std::io::BufRead> StreamReader<R> {
                 StreamMode::Fasta => {
                     let trimmed = raw_line.trim();
                     if trimmed.is_empty() {
+                        if self.delim {
+                            if let Some(r) = self.current.take() {
+                                if let Err(e) = self.push_cleaned(r, window) {
+                                    return Ok(Some(self.failed_req(e, false)));
+                                }
+                            }
+                            return Ok(Some(self.finish_delim_req()));
+                        }
                         if self.current.as_ref().is_some_and(|r| !r.seq.is_empty()) {
                             if let Some(r) = self.current.take() {
                                 self.push_cleaned(r, window)?;
                             }
                         }
                         if !self.ready.is_empty() {
-                            return Ok(Some(self.take_ready()));
+                            return Ok(Some(StreamEvent::Batch(self.take_ready())));
                         }
                     } else if let Some(header) = trimmed.strip_prefix('>') {
                         if let Some(r) = self.current.take() {
-                            self.push_cleaned(r, window)?;
+                            if let Err(e) = self.push_cleaned(r, window) {
+                                return if self.delim { Ok(Some(self.failed_req(e, true))) } else { Err(e) };
+                            }
                         }
                         self.current = Some(self.make_record(header));
                         if self.ready_tokens >= budget && !self.ready.is_empty() {
-                            return Ok(Some(self.take_ready()));
+                            return Ok(Some(StreamEvent::Batch(self.take_ready())));
                         }
                     } else if let Some(r) = self.current.as_mut() {
                         r.seq.push_str(trimmed);
                     } else {
-                        return Err("sequence data before the first '>' header".to_string());
+                        let e = "sequence data before the first '>' header".to_string();
+                        return if self.delim { Ok(Some(self.failed_req(e, true))) } else { Err(e) };
                     }
                 }
             }
+        }
+    }
+
+    /// Returns the next batch of cleaned, validated proteins, or `Ok(None)` when the stream reaches EOF.
+    #[cfg(test)]
+    pub fn next_batch(&mut self, window: usize, budget: usize) -> Result<Option<Vec<Record>>, String> {
+        match self.next_event(window, budget)? {
+            Some(StreamEvent::Batch(v)) => Ok(Some(v)),
+            Some(StreamEvent::DelimEnd(r)) => r.map(Some),
+            Some(StreamEvent::File(_)) | None => Ok(None),
         }
     }
 }

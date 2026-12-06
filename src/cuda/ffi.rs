@@ -2,8 +2,14 @@
 //! NVIDIA driver installs is opened at run time (libcuda.so.1 / nvcuda.dll), so a computer without it simply has no
 //! CUDA device. Signatures and constants are those of cuda.h (CUDA 13.0); where the header renames a function
 //! (`#define cuMemAlloc cuMemAlloc_v2`), the library's name is used: those are the ones every driver exports.
+#![cfg(not(target_os = "macos"))]
 #![allow(non_snake_case)]
 use std::ffi::{c_char, c_void, CStr};
+
+#[cfg(unix)]
+const LIB_NAMES: &[&[u8]] = &[b"libcuda.so.1\0", b"libcuda.so\0"];
+#[cfg(windows)]
+const LIB_NAMES: &[&[u8]] = &[b"nvcuda.dll\0"];
 
 pub type CuResult = i32;
 pub type Ptr = *mut c_void; // CUcontext, CUmodule, CUfunction, CUstream, CUevent
@@ -14,42 +20,6 @@ pub type DevPtr = u64; // CUdeviceptr
 #[repr(C, align(128))]
 pub struct TMap(pub [u64; 16]);
 
-#[cfg(unix)]
-mod dl {
-    use std::ffi::{c_char, c_int, c_void};
-    #[cfg_attr(target_os = "linux", link(name = "dl"))] // dlopen lives in libdl before glibc 2.34
-    extern "C" {
-        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
-    }
-    #[cfg(target_os = "macos")]
-    pub const NAMES: &[&[u8]] = &[];
-    #[cfg(not(target_os = "macos"))]
-    pub const NAMES: &[&[u8]] = &[b"libcuda.so.1\0", b"libcuda.so\0"];
-    pub unsafe fn open(name: &[u8]) -> *mut c_void {
-        dlopen(name.as_ptr() as _, 2 /* RTLD_NOW */)
-    }
-    pub unsafe fn sym(lib: *mut c_void, name: &[u8]) -> *mut c_void {
-        dlsym(lib, name.as_ptr() as _)
-    }
-}
-
-#[cfg(windows)]
-mod dl {
-    use std::ffi::{c_char, c_void};
-    extern "system" {
-        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
-        fn GetProcAddress(lib: *mut c_void, name: *const c_char) -> *mut c_void;
-    }
-    pub const NAMES: &[&[u8]] = &[b"nvcuda.dll\0"];
-    pub unsafe fn open(name: &[u8]) -> *mut c_void {
-        LoadLibraryA(name.as_ptr() as _)
-    }
-    pub unsafe fn sym(lib: *mut c_void, name: &[u8]) -> *mut c_void {
-        GetProcAddress(lib, name.as_ptr() as _)
-    }
-}
-
 macro_rules! cu_fns {
     ($($name:ident: fn($($arg:ty),*) -> CuResult;)*) => {
         /// The driver's functions, looked up by name when the library is opened.
@@ -57,7 +27,7 @@ macro_rules! cu_fns {
         impl Fns {
             unsafe fn load(lib: *mut c_void) -> Result<Fns, String> {
                 Ok(Fns { $($name: {
-                    let p = dl::sym(lib, concat!(stringify!($name), "\0").as_bytes());
+                    let p = crate::dl::sym(lib, concat!(stringify!($name), "\0").as_bytes());
                     if p.is_null() {
                         return Err(concat!("the CUDA library lacks ", stringify!($name)).to_string());
                     }
@@ -127,7 +97,10 @@ impl Fns {
     pub fn open() -> Result<Fns, String> {
         // SAFETY: the symbols are looked up by their documented names and called with their documented signatures
         unsafe {
-            let lib = dl::NAMES.iter().map(|name| dl::open(name)).find(|p| !p.is_null()).ok_or("no CUDA library (NVIDIA driver) on this computer")?;
+            let lib = crate::dl::open_any(LIB_NAMES);
+            if lib.is_null() {
+                return Err("no CUDA library (NVIDIA driver) on this computer".into());
+            }
             let f = Fns::load(lib)?;
             f.check((f.cuInit)(0), "cuInit")?;
             Ok(f)

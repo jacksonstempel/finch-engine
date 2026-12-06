@@ -19,6 +19,19 @@ impl Isa {
         Isa::Avx2, Isa::Avx2Vnni, Isa::Avx512, Isa::Avx512Vnni,
     ];
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Isa::Avx512Vnni => "AVX-512+VNNI",
+            Isa::Avx512 => "AVX-512",
+            Isa::Avx2Vnni => "AVX2+VNNI",
+            Isa::Avx2 => "AVX2",
+            Isa::NeonI8mm => "NEON+I8MM",
+            Isa::NeonDot => "NEON+DOT",
+            Isa::Neon => "NEON",
+            Isa::Scalar => "baseline",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Isa::Scalar => "scalar",

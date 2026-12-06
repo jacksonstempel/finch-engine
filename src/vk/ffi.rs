@@ -8,47 +8,18 @@ pub type Handle = u64; // non-dispatchable handles (buffers, pipelines, ...)
 pub type Ptr = *mut c_void; // dispatchable handles (instance, physical device, device, queue, command buffer)
 pub type VkResult = i32;
 
-#[cfg(unix)]
-mod dl {
-    use std::ffi::{c_char, c_int, c_void};
-    #[cfg_attr(target_os = "linux", link(name = "dl"))] // dlopen lives in libdl before glibc 2.34
-    extern "C" {
-        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
-    }
-    #[cfg(target_os = "macos")]
-    pub const NAMES: &[&[u8]] = &[
-        b"libvulkan.1.dylib\0",
-        b"libvulkan.dylib\0",
-        b"libMoltenVK.dylib\0",
-        b"/opt/homebrew/lib/libvulkan.1.dylib\0",
-        b"/usr/local/lib/libvulkan.1.dylib\0",
-    ];
-    #[cfg(not(target_os = "macos"))]
-    pub const NAMES: &[&[u8]] = &[b"libvulkan.so.1\0", b"libvulkan.so\0"];
-    pub unsafe fn open(name: &[u8]) -> *mut c_void {
-        dlopen(name.as_ptr() as _, 2 /* RTLD_NOW */)
-    }
-    pub unsafe fn sym(lib: *mut c_void, name: &[u8]) -> *mut c_void {
-        dlsym(lib, name.as_ptr() as _)
-    }
-}
-
+#[cfg(target_os = "macos")]
+const LIB_NAMES: &[&[u8]] = &[
+    b"libvulkan.1.dylib\0",
+    b"libvulkan.dylib\0",
+    b"libMoltenVK.dylib\0",
+    b"/opt/homebrew/lib/libvulkan.1.dylib\0",
+    b"/usr/local/lib/libvulkan.1.dylib\0",
+];
+#[cfg(all(unix, not(target_os = "macos")))]
+const LIB_NAMES: &[&[u8]] = &[b"libvulkan.so.1\0", b"libvulkan.so\0"];
 #[cfg(windows)]
-mod dl {
-    use std::ffi::{c_char, c_void};
-    extern "system" {
-        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
-        fn GetProcAddress(lib: *mut c_void, name: *const c_char) -> *mut c_void;
-    }
-    pub const NAMES: &[&[u8]] = &[b"vulkan-1.dll\0"];
-    pub unsafe fn open(name: &[u8]) -> *mut c_void {
-        LoadLibraryA(name.as_ptr() as _)
-    }
-    pub unsafe fn sym(lib: *mut c_void, name: &[u8]) -> *mut c_void {
-        GetProcAddress(lib, name.as_ptr() as _)
-    }
-}
+const LIB_NAMES: &[&[u8]] = &[b"vulkan-1.dll\0"];
 
 // ----------------------------------------------------------------------------- structs (vulkan_core.h subset)
 
@@ -321,8 +292,11 @@ pub fn check(r: VkResult, what: &str) -> Result<(), String> {
 pub fn instance() -> Result<(Fns, Ptr), String> {
     // SAFETY: the symbols are looked up by their documented names and called with their documented signatures
     unsafe {
-        let lib = dl::NAMES.iter().map(|name| dl::open(name)).find(|p| !p.is_null()).ok_or("no Vulkan library on this computer")?;
-        let gipa = dl::sym(lib, b"vkGetInstanceProcAddr\0");
+        let lib = crate::dl::open_any(LIB_NAMES);
+        if lib.is_null() {
+            return Err("no Vulkan library on this computer".into());
+        }
+        let gipa = crate::dl::sym(lib, b"vkGetInstanceProcAddr\0");
         if gipa.is_null() {
             return Err("the Vulkan library lacks vkGetInstanceProcAddr".into());
         }

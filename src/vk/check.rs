@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 use super::*;
 use crate::ops::{self, Act, Kernels, Reference};
-use crate::weights::Layer;
+use crate::weights::{Layer, Norm};
 
 struct Rng(u64);
 
@@ -137,13 +137,13 @@ fn compare_tier(pick: Option<&str>, width: usize, heads: usize, ffn: usize, lens
         k.linear(&f, &l.fc2, Act::None, true, &mut want);
         out.push(("linear, wide input", error(&x3, &want)));
     }
-    let whole = g.encode(&m, &ids, &spans, None)?;
-    out.push(("encoder", error(&whole, &ops::encode(&k, &m, &ids, &spans, &mut |_, _| {}))));
+    let whole = g.encode(&m, &ids, &spans)?;
+    out.push(("encoder", error(&whole, &ops::encode(&k, &m, &ids, &spans))));
     (g.budget, g.adapt) = (1.0, false); // one workgroup row per dispatch, one dispatch per submit
-    out.push(("cut small", error(&g.encode(&m, &ids, &spans, None)?, &whole) * 1e9)); // must be identical
+    out.push(("cut small", error(&g.encode(&m, &ids, &spans)?, &whole) * 1e9)); // must be identical
     let mut single = Vec::new();
     for s in &spans {
-        single.extend(g.encode(&m, &ids[s.start..s.start + s.len], &[Span { start: 0, len: s.len }], None)?);
+        single.extend(g.encode(&m, &ids[s.start..s.start + s.len], &[Span { start: 0, len: s.len }])?);
     }
     out.push(("window by window", error(&single, &whole) * 1e9));
     Ok((tier, out))

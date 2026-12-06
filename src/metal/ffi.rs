@@ -4,7 +4,7 @@
 #![cfg(target_os = "macos")]
 #![allow(non_snake_case, dead_code)]
 
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 
 pub type Id = *mut c_void;
 pub type Sel = *mut c_void;
@@ -32,11 +32,6 @@ pub const CMD_STATUS_ERROR: usize = 5;
 pub const GPU_FAMILY_APPLE7: isize = 1007;
 pub const GPU_FAMILY_APPLE8: isize = 1008;
 pub const GPU_FAMILY_APPLE9: isize = 1009;
-
-extern "C" {
-    fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
-}
 
 /// RAII Objective-C autorelease pool guard so temporary Foundation/Metal objects never leak.
 pub struct AutoPool {
@@ -84,9 +79,7 @@ pub struct Rt {
     sel_newFunctionWithName: Sel,
     sel_newComputePipelineState: Sel,
     sel_maxTotalThreadsPerThreadgroup: Sel,
-    sel_threadExecutionWidth: Sel,
     sel_contents: Sel,
-    sel_length: Sel,
     sel_commandBuffer: Sel,
     sel_computeCommandEncoder: Sel,
     sel_setComputePipelineState: Sel,
@@ -142,20 +135,12 @@ impl Rt {
     pub fn open() -> Result<Rt, String> {
         unsafe {
             let load_lib = |path: &[u8]| -> Result<*mut c_void, String> {
-                let p = dlopen(path.as_ptr() as _, 2 /* RTLD_NOW */);
-                if p.is_null() {
-                    Err(format!("cannot open {}", String::from_utf8_lossy(&path[..path.len() - 1])))
-                } else {
-                    Ok(p)
-                }
+                let p = crate::dl::open(path);
+                if p.is_null() { Err(format!("cannot open {}", String::from_utf8_lossy(&path[..path.len() - 1]))) } else { Ok(p) }
             };
             let load_sym = |lib: *mut c_void, name: &[u8]| -> Result<*mut c_void, String> {
-                let p = dlsym(lib, name.as_ptr() as _);
-                if p.is_null() {
-                    Err(format!("missing symbol {}", String::from_utf8_lossy(&name[..name.len() - 1])))
-                } else {
-                    Ok(p)
-                }
+                let p = crate::dl::sym(lib, name);
+                if p.is_null() { Err(format!("missing symbol {}", String::from_utf8_lossy(&name[..name.len() - 1]))) } else { Ok(p) }
             };
 
             let objc = load_lib(b"/usr/lib/libobjc.A.dylib\0")?;
@@ -173,12 +158,8 @@ impl Rt {
                 std::mem::transmute(load_sym(objc, b"objc_autoreleasePoolPop\0")?);
             let create_default: unsafe extern "C" fn() -> Id =
                 std::mem::transmute(load_sym(metal, b"MTLCreateSystemDefaultDevice\0")?);
-            let copy_all_ptr = dlsym(metal, b"MTLCopyAllDevices\0".as_ptr() as _);
-            let copy_all = if copy_all_ptr.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute(copy_all_ptr))
-            };
+            let copy_all_ptr = crate::dl::sym(metal, b"MTLCopyAllDevices\0");
+            let copy_all = if copy_all_ptr.is_null() { None } else { Some(std::mem::transmute(copy_all_ptr)) };
 
             let sel = |s: &[u8]| sel_registerName(s.as_ptr() as _);
             Ok(Rt {
@@ -209,9 +190,7 @@ impl Rt {
                 sel_newFunctionWithName: sel(b"newFunctionWithName:\0"),
                 sel_newComputePipelineState: sel(b"newComputePipelineStateWithFunction:error:\0"),
                 sel_maxTotalThreadsPerThreadgroup: sel(b"maxTotalThreadsPerThreadgroup\0"),
-                sel_threadExecutionWidth: sel(b"threadExecutionWidth\0"),
                 sel_contents: sel(b"contents\0"),
-                sel_length: sel(b"length\0"),
                 sel_commandBuffer: sel(b"commandBuffer\0"),
                 sel_computeCommandEncoder: sel(b"computeCommandEncoder\0"),
                 sel_setComputePipelineState: sel(b"setComputePipelineState:\0"),

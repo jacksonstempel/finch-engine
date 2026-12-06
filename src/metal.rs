@@ -16,7 +16,7 @@
 mod ffi;
 
 #[cfg(not(target_os = "macos"))]
-use crate::cuda::Batch;
+use crate::ops::Batch;
 #[cfg(not(target_os = "macos"))]
 use crate::weights::Model;
 
@@ -39,7 +39,7 @@ impl Gpu {
     pub fn speed(&self) -> f64 { 0.0 }
     pub fn batch_tokens(&self) -> usize { 1024 }
     pub fn uses_simdgroup(&self) -> bool { false }
-    pub fn forward(&mut self, _b: &Batch, _tap: Option<&mut dyn FnMut(&str, &[f32])>, _focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
+    pub fn forward(&mut self, _b: &Batch, _focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
         Err("Metal is only available on macOS".into())
     }
 }
@@ -47,8 +47,7 @@ impl Gpu {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::ffi::{MTLSize, Obj, Rt, GPU_FAMILY_APPLE7, GPU_FAMILY_APPLE8, GPU_FAMILY_APPLE9};
-    use crate::cuda::Batch;
-    use crate::ops::check_stop;
+    use crate::ops::{check_stop, Batch};
     use crate::weights::{Linear, Model, Norm};
     use std::time::Instant;
 
@@ -85,24 +84,18 @@ mod imp {
     #[derive(Clone, Copy)]
     struct PoolParams { proteins: u32, width: u32, pool_heads: u32 }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SigmoidParams { count: u32 }
-
-    #[derive(Clone, Copy)]
     struct LinBufs {
-        w: usize,
-        sb: usize,
+        w: Obj,
+        sb: Obj,
         n_in: u32,
         n_out: u32,
     }
 
-    #[derive(Clone, Copy)]
     struct LayerBufs {
-        ln1: usize,
+        ln1: Obj,
         qkv: LinBufs,
         out: LinBufs,
-        ln2: usize,
+        ln2: Obj,
         fc1: LinBufs,
         fc2: LinBufs,
     }
@@ -117,8 +110,7 @@ mod imp {
     const P_ATTN: usize = 6;
     const P_BLEND: usize = 7;
     const P_POOL: usize = 8;
-    const P_SIGMOID: usize = 9;
-    const PIPE_COUNT: usize = 10;
+    const PIPE_COUNT: usize = 9;
 
     // Dynamic activation buffer indices
     const IDS: usize = 0;
@@ -136,9 +128,8 @@ mod imp {
     const POOLED: usize = 12;
     const HEAD_X: usize = 13;
     const HEAD_H: usize = 14;
-    const LOGITS: usize = 15;
-    const SCORES: usize = 16;
-    const ACT_COUNT: usize = 17;
+    const SCORES: usize = 15;
+    const ACT_COUNT: usize = 16;
 
     pub struct Gpu {
         pub name: String,
@@ -151,12 +142,11 @@ mod imp {
         acts: Vec<Obj>,
         cap: (usize, usize, usize), // (tokens, residues, proteins)
         max_cap_tokens: usize,
-        weights: Vec<Obj>,
-        embed_buf: usize,
-        rot_buf: usize,
-        final_ln_buf: usize,
-        pool_key_buf: usize,
-        head_ln_buf: usize,
+        embed: Obj,
+        rot: Obj,
+        final_ln: Obj,
+        pool_key: Obj,
+        head_ln: Obj,
         head_dense: LinBufs,
         head_out: LinBufs,
         layers: Vec<LayerBufs>,
@@ -235,7 +225,6 @@ mod imp {
     impl Gpu {
         /// Opens a Metal GPU and uploads all encoder + pooling + head weights into unified memory.
         pub fn open(m: &Model, pick: Option<&str>) -> Result<Gpu, String> {
-            let t_open = Instant::now();
             let (w, ffn, hd) = (m.width, m.ffn, m.head_dim);
             let pooled_w = (1 + m.pool_heads) * w;
             if w == 0 || ffn == 0 || hd == 0 || m.terms.is_empty() || m.head_dense.n_out == 0
@@ -285,7 +274,6 @@ mod imp {
                     rt.new_pipeline(dev.ptr, lib.ptr, "finch_attention")?,
                     rt.new_pipeline(dev.ptr, lib.ptr, "finch_blend")?,
                     rt.new_pipeline(dev.ptr, lib.ptr, "finch_pool")?,
-                    rt.new_pipeline(dev.ptr, lib.ptr, "finch_sigmoid")?,
                 ];
                 let comp_s = t_comp.elapsed().as_secs_f64();
 
@@ -295,44 +283,35 @@ mod imp {
 
                 // Upload all encoder + pooling + head weights once into shared unified memory.
                 let t_up = Instant::now();
-                let mut weights: Vec<Obj> = Vec::new();
-                let embed_buf = weights.len();
-                weights.push(alloc_copy(&rt, &dev, &m.embed)?);
-                let rot_buf = weights.len();
-                weights.push(alloc_pair(&rt, &dev, &m.cos, &m.sin)?);
-                let final_ln_buf = weights.len();
-                weights.push(alloc_pair(&rt, &dev, &m.final_ln.gain, &m.final_ln.bias)?);
-                let pool_key_buf = weights.len();
-                weights.push(alloc_copy(&rt, &dev, &m.pool)?);
-                let head_ln_buf = weights.len();
-                weights.push(alloc_pair(&rt, &dev, &m.head_ln.gain, &m.head_ln.bias)?);
+                let embed = alloc_copy(&rt, &dev, &m.embed)?;
+                let rot = alloc_pair(&rt, &dev, &m.cos, &m.sin)?;
+                let final_ln = alloc_pair(&rt, &dev, &m.final_ln.gain, &m.final_ln.bias)?;
+                let pool_key = alloc_copy(&rt, &dev, &m.pool)?;
+                let head_ln = alloc_pair(&rt, &dev, &m.head_ln.gain, &m.head_ln.bias)?;
 
-                unsafe fn push_norm(rt: &Rt, dev: &Obj, weights: &mut Vec<Obj>, n: &Norm) -> Result<usize, String> {
-                    let id = weights.len();
-                    weights.push(alloc_pair(rt, dev, &n.gain, &n.bias)?);
-                    Ok(id)
-                }
-                unsafe fn push_lin(rt: &Rt, dev: &Obj, weights: &mut Vec<Obj>, l: &Linear) -> Result<LinBufs, String> {
-                    let w_id = weights.len();
-                    weights.push(alloc_copy(rt, dev, &*l.w)?);
-                    let sb_id = weights.len();
-                    weights.push(alloc_pair(rt, dev, &l.scale, &l.bias)?);
-                    Ok(LinBufs { w: w_id, sb: sb_id, n_in: l.n_in as u32, n_out: l.n_out as u32 })
-                }
+                let up_norm = |n: &Norm| alloc_pair(&rt, &dev, &n.gain, &n.bias);
+                let up_lin = |l: &Linear| -> Result<LinBufs, String> {
+                    Ok(LinBufs {
+                        w: alloc_copy(&rt, &dev, &*l.w)?,
+                        sb: alloc_pair(&rt, &dev, &l.scale, &l.bias)?,
+                        n_in: l.n_in as u32,
+                        n_out: l.n_out as u32,
+                    })
+                };
 
                 let mut layers = Vec::with_capacity(m.layers.len());
                 for l in &m.layers {
                     layers.push(LayerBufs {
-                        ln1: push_norm(&rt, &dev, &mut weights, &l.ln1)?,
-                        qkv: push_lin(&rt, &dev, &mut weights, &l.qkv)?,
-                        out: push_lin(&rt, &dev, &mut weights, &l.out)?,
-                        ln2: push_norm(&rt, &dev, &mut weights, &l.ln2)?,
-                        fc1: push_lin(&rt, &dev, &mut weights, &l.fc1)?,
-                        fc2: push_lin(&rt, &dev, &mut weights, &l.fc2)?,
+                        ln1: up_norm(&l.ln1)?,
+                        qkv: up_lin(&l.qkv)?,
+                        out: up_lin(&l.out)?,
+                        ln2: up_norm(&l.ln2)?,
+                        fc1: up_lin(&l.fc1)?,
+                        fc2: up_lin(&l.fc2)?,
                     });
                 }
-                let head_dense = push_lin(&rt, &dev, &mut weights, &m.head_dense)?;
-                let head_out = push_lin(&rt, &dev, &mut weights, &m.head_out)?;
+                let head_dense = up_lin(&m.head_dense)?;
+                let head_out = up_lin(&m.head_out)?;
                 let up_s = t_up.elapsed().as_secs_f64();
 
                 // Compute safe upper token batch size from working set and maxBufferLength.
@@ -356,12 +335,11 @@ mod imp {
                     acts: Vec::new(),
                     cap: (0, 0, 0),
                     max_cap_tokens,
-                    weights,
-                    embed_buf,
-                    rot_buf,
-                    final_ln_buf,
-                    pool_key_buf,
-                    head_ln_buf,
+                    embed,
+                    rot,
+                    final_ln,
+                    pool_key,
+                    head_ln,
                     head_dense,
                     head_out,
                     layers,
@@ -383,18 +361,18 @@ mod imp {
                 };
 
                 // Calibrate linear speed on 128 zero rows of layer 0 fc1 (2nd run, after warm-up).
-                if let Some(fc1) = g.layers.first().map(|l| l.fc1) {
+                if !g.layers.is_empty() {
                     g.reserve(128, 128, 1)?;
                     let h_ptr = g.rt.buffer_contents(g.acts[H].ptr) as *mut f32;
                     std::ptr::write_bytes(h_ptr, 0, 128 * w);
                     for _ in 0..2 {
                         let wall = Instant::now();
-                        let gpu_dt = g.calibrate_linear(fc1, 128)?;
+                        let gpu_dt = g.calibrate_linear(&g.layers[0].fc1, 128)?;
                         let dt = if gpu_dt > 0.0 { gpu_dt } else { wall.elapsed().as_secs_f64() }.max(1e-6);
+                        let fc1 = &g.layers[0].fc1;
                         g.speed_flops = (2.0 * 128.0 * fc1.n_in as f64 * fc1.n_out as f64 / dt).max(MIN_FLOPS);
                     }
                 }
-                let _ = t_open;
                 Ok(g)
             }
         }
@@ -441,7 +419,6 @@ mod imp {
                 cp * self.pooled_w * 4,         // POOLED
                 cp * self.pooled_w * 4,         // HEAD_X
                 cp * self.head_hidden * 4,      // HEAD_H
-                cp * self.terms * 4,            // LOGITS
                 cp * self.terms * 4,            // SCORES
             ];
             // Release old buffers first so peak memory does not double on growth.
@@ -456,13 +433,13 @@ mod imp {
             Ok(())
         }
 
-        unsafe fn encode_linear(&self, enc: super::ffi::Id, x_buf: usize, lin: LinBufs, y_buf: usize, rows: usize, flags: u32, allow_simd: bool) {
+        unsafe fn encode_linear(&self, enc: super::ffi::Id, x_buf: usize, lin: &LinBufs, y_buf: usize, rows: usize, flags: u32, allow_simd: bool) {
             let p = LinearParams { row0: 0, rows: rows as u32, n_in4: lin.n_in / 4, n_out: lin.n_out, flags };
             let use_simd = allow_simd && self.simdgroup && !self.force_ref && rows >= 16;
             self.rt.set_pipeline(enc, self.pipes[if use_simd { P_LINEAR_SIMD } else { P_LINEAR }].ptr);
             self.rt.set_buffer(enc, self.acts[x_buf].ptr, 0, 0);
-            self.rt.set_buffer(enc, self.weights[lin.w].ptr, 0, 1);
-            self.rt.set_buffer(enc, self.weights[lin.sb].ptr, 0, 2);
+            self.rt.set_buffer(enc, lin.w.ptr, 0, 1);
+            self.rt.set_buffer(enc, lin.sb.ptr, 0, 2);
             self.rt.set_buffer(enc, self.acts[y_buf].ptr, 0, 3);
             self.rt.set_bytes(enc, &p, 4);
             if use_simd {
@@ -476,7 +453,7 @@ mod imp {
             }
         }
 
-        unsafe fn calibrate_linear(&self, lin: LinBufs, rows: usize) -> Result<f64, String> {
+        unsafe fn calibrate_linear(&self, lin: &LinBufs, rows: usize) -> Result<f64, String> {
             let _pool = self.rt.pool();
             let cb = self.rt.command_buffer(self.queue.ptr)?;
             let enc = self.rt.compute_encoder(cb)?;
@@ -486,8 +463,7 @@ mod imp {
         }
 
         /// Full forward pass on Metal (`Batch` -> raw GO scores `(proteins, terms)` and optional per-protein focus).
-        /// Supports `--dump` taps ("emb", "layerNN", "final_ln", "pooled", "logits").
-        pub fn forward(&mut self, b: &Batch, mut tap: Option<&mut dyn FnMut(&str, &[f32])>, focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
+        pub fn forward(&mut self, b: &Batch, focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
             let t = b.ids.len();
             if b.res.len() < 2 || b.res[0] != 0 || t == 0 || b.win.first() != Some(&0)
                 || b.pos.len() != t || b.tok_res.len() != t || b.tok_w.len() != t {
@@ -562,167 +538,107 @@ mod imp {
                 copy_in(&self.rt, &self.acts[PROT_RES], b.res.as_ptr() as *const u8, (p + 1) * 4);
 
                 let w = self.width;
-                let encode_embed = |enc: super::ffi::Id| {
-                    let pr = EmbedParams { row0: 0, rows: t as u32, width: w as u32 };
-                    self.rt.set_pipeline(enc, self.pipes[P_EMBED].ptr);
-                    self.rt.set_buffer(enc, self.acts[IDS].ptr, 0, 0);
-                    self.rt.set_buffer(enc, self.weights[self.embed_buf].ptr, 0, 1);
-                    self.rt.set_buffer(enc, self.acts[X].ptr, 0, 2);
-                    self.rt.set_bytes(enc, &pr, 3);
-                    self.rt.dispatch(enc, MTLSize::new(w.div_ceil(64), t, 1), MTLSize::new(64, 1, 1));
-                };
-                let encode_norm = |enc: super::ffi::Id, x_buf: usize, gb_buf: usize, y_buf: usize, rows: usize, width: usize, eps: f32| {
+                let encode_norm = |enc: super::ffi::Id, x_buf: usize, gb: &Obj, y_buf: usize, rows: usize, width: usize, eps: f32| {
                     let pr = NormParams { row0: 0, rows: rows as u32, width: width as u32, eps };
                     self.rt.set_pipeline(enc, self.pipes[P_NORM].ptr);
                     self.rt.set_buffer(enc, self.acts[x_buf].ptr, 0, 0);
-                    self.rt.set_buffer(enc, self.weights[gb_buf].ptr, 0, 1);
+                    self.rt.set_buffer(enc, gb.ptr, 0, 1);
                     self.rt.set_buffer(enc, self.acts[y_buf].ptr, 0, 2);
                     self.rt.set_bytes(enc, &pr, 3);
                     self.rt.dispatch(enc, MTLSize::new(1, rows, 1), MTLSize::new(256, 1, 1));
                 };
-                let encode_rotary = |enc: super::ffi::Id| {
-                    let pr = RotaryParams { row0: 0, rows: t as u32, width: w as u32, pairs: (self.head_dim / 2) as u32 };
-                    self.rt.set_pipeline(enc, self.pipes[P_ROTARY].ptr);
-                    self.rt.set_buffer(enc, self.acts[QKV].ptr, 0, 0);
-                    self.rt.set_buffer(enc, self.weights[self.rot_buf].ptr, 0, 1);
-                    self.rt.set_buffer(enc, self.acts[TOK].ptr, 0, 2);
+
+                let _pool = self.rt.pool();
+                let mut cb = self.rt.command_buffer(self.queue.ptr)?;
+                let mut enc = self.rt.compute_encoder(cb)?;
+                {
+                    let pr = EmbedParams { row0: 0, rows: t as u32, width: w as u32 };
+                    self.rt.set_pipeline(enc, self.pipes[P_EMBED].ptr);
+                    self.rt.set_buffer(enc, self.acts[IDS].ptr, 0, 0);
+                    self.rt.set_buffer(enc, self.embed.ptr, 0, 1);
+                    self.rt.set_buffer(enc, self.acts[X].ptr, 0, 2);
                     self.rt.set_bytes(enc, &pr, 3);
                     self.rt.dispatch(enc, MTLSize::new(w.div_ceil(64), t, 1), MTLSize::new(64, 1, 1));
-                };
-                let encode_attn = |enc: super::ffi::Id| {
-                    let pr = AttentionParams { row0: 0, rows: t as u32, width4: (w / 4) as u32, hd4: (self.head_dim / 4) as u32 };
-                    let tiled = !self.force_ref;
-                    self.rt.set_pipeline(enc, self.pipes[if tiled { P_ATTN_TILED } else { P_ATTN }].ptr);
-                    self.rt.set_buffer(enc, self.acts[QKV].ptr, 0, 0);
-                    self.rt.set_buffer(enc, self.acts[TOK].ptr, 0, 1);
-                    self.rt.set_buffer(enc, self.acts[CTX].ptr, 0, 2);
-                    self.rt.set_bytes(enc, &pr, 3);
-                    if tiled {
-                        self.rt.dispatch(enc, MTLSize::new(self.heads, t.div_ceil(32), 1), MTLSize::new(32, 1, 1));
-                    } else {
-                        self.rt.dispatch(enc, MTLSize::new(self.heads, t.div_ceil(32), 1), MTLSize::new(1, 32, 1));
-                    }
-                };
-                let encode_layer = |enc: super::ffi::Id, l: &LayerBufs| {
-                    encode_norm(enc, X, l.ln1, H, t, w, self.eps);
-                    self.encode_linear(enc, H, l.qkv, QKV, t, 0, true);
-                    encode_rotary(enc);
-                    encode_attn(enc);
-                    self.encode_linear(enc, CTX, l.out, X, t, 2, true);
-                    encode_norm(enc, X, l.ln2, H, t, w, self.eps);
-                    self.encode_linear(enc, H, l.fc1, FFN, t, 1, true);
-                    self.encode_linear(enc, FFN, l.fc2, X, t, 2, true);
-                };
-                let encode_tail = |enc: super::ffi::Id, separate_logits: bool| {
-                    // final_ln -> blend -> pool -> head_ln (eps=1e-5) -> head_dense (erf-GELU) -> head_out -> sigmoid
-                    encode_norm(enc, X, self.final_ln_buf, H, t, w, self.eps);
-                    {
-                        let pr = BlendParams { residues: r as u32, width: w as u32 };
-                        self.rt.set_pipeline(enc, self.pipes[P_BLEND].ptr);
-                        self.rt.set_buffer(enc, self.acts[H].ptr, 0, 0);
-                        self.rt.set_buffer(enc, self.acts[RES_OFF].ptr, 0, 1);
-                        self.rt.set_buffer(enc, self.acts[RES_TOK].ptr, 0, 2);
-                        self.rt.set_buffer(enc, self.acts[RES_W].ptr, 0, 3);
-                        self.rt.set_buffer(enc, self.acts[HB].ptr, 0, 4);
-                        self.rt.set_bytes(enc, &pr, 5);
-                        self.rt.dispatch(enc, MTLSize::new(w.div_ceil(64), r, 1), MTLSize::new(64, 1, 1));
-                    }
-                    {
-                        let pr = PoolParams { proteins: p as u32, width: w as u32, pool_heads: self.pool_heads as u32 };
-                        self.rt.set_pipeline(enc, self.pipes[P_POOL].ptr);
-                        self.rt.set_buffer(enc, self.acts[HB].ptr, 0, 0);
-                        self.rt.set_buffer(enc, self.acts[PROT_RES].ptr, 0, 1);
-                        self.rt.set_buffer(enc, self.weights[self.pool_key_buf].ptr, 0, 2);
-                        self.rt.set_buffer(enc, self.acts[POOLED].ptr, 0, 3);
-                        self.rt.set_bytes(enc, &pr, 4);
-                        self.rt.dispatch(enc, MTLSize::new(p, 1, 1), MTLSize::new(256, 1, 1));
-                    }
-                    encode_norm(enc, POOLED, self.head_ln_buf, HEAD_X, p, self.pooled_w, 1e-5);
-                    // Keep the classification head in FP32 (`allow_simd = false`) for exact final scores!
-                    self.encode_linear(enc, HEAD_X, self.head_dense, HEAD_H, p, 4, false);
-                    if separate_logits {
-                        self.encode_linear(enc, HEAD_H, self.head_out, LOGITS, p, 0, false);
-                        let pr = SigmoidParams { count: (p * self.terms) as u32 };
-                        self.rt.set_pipeline(enc, self.pipes[P_SIGMOID].ptr);
-                        self.rt.set_buffer(enc, self.acts[LOGITS].ptr, 0, 0);
-                        self.rt.set_buffer(enc, self.acts[SCORES].ptr, 0, 1);
-                        self.rt.set_bytes(enc, &pr, 2);
-                        self.rt.dispatch(enc, MTLSize::new((p * self.terms).div_ceil(256), 1, 1), MTLSize::new(256, 1, 1));
-                    } else {
-                        self.encode_linear(enc, HEAD_H, self.head_out, SCORES, p, 8, false);
-                    }
-                };
+                }
 
                 let mut gpu_dt = 0.0;
-                if tap.is_none() {
-                    let _pool = self.rt.pool();
-                    let mut cb = self.rt.command_buffer(self.queue.ptr)?;
-                    let mut enc = self.rt.compute_encoder(cb)?;
-                    encode_embed(enc);
-                    let n_layers = self.layers.len();
-                    for (li, l) in self.layers.iter().enumerate() {
-                        encode_layer(enc, l);
-                        // Commit every 6 layers so GUI STOP stays responsive and command buffers stay short.
-                        if (li + 1) % 6 == 0 && li + 1 < n_layers {
-                            self.rt.end_encoding(enc);
-                            gpu_dt += self.rt.commit_and_wait(cb)?;
-                            check_stop();
-                            cb = self.rt.command_buffer(self.queue.ptr)?;
-                            enc = self.rt.compute_encoder(cb)?;
-                        }
-                    }
-                    encode_tail(enc, false);
-                    self.rt.end_encoding(enc);
-                    gpu_dt += self.rt.commit_and_wait(cb)?;
-                } else {
-                    let tap = tap.as_mut().unwrap();
-                    let read_slice = |buf: usize, len: usize| -> &[f32] {
-                        std::slice::from_raw_parts(self.rt.buffer_contents(self.acts[buf].ptr) as *const f32, len)
-                    };
+                let n_layers = self.layers.len();
+                for (li, l) in self.layers.iter().enumerate() {
+                    encode_norm(enc, X, &l.ln1, H, t, w, self.eps);
+                    self.encode_linear(enc, H, &l.qkv, QKV, t, 0, true);
                     {
-                        let _pool = self.rt.pool();
-                        let cb = self.rt.command_buffer(self.queue.ptr)?;
-                        let enc = self.rt.compute_encoder(cb)?;
-                        encode_embed(enc);
+                        let pr = RotaryParams { row0: 0, rows: t as u32, width: w as u32, pairs: (self.head_dim / 2) as u32 };
+                        self.rt.set_pipeline(enc, self.pipes[P_ROTARY].ptr);
+                        self.rt.set_buffer(enc, self.acts[QKV].ptr, 0, 0);
+                        self.rt.set_buffer(enc, self.rot.ptr, 0, 1);
+                        self.rt.set_buffer(enc, self.acts[TOK].ptr, 0, 2);
+                        self.rt.set_bytes(enc, &pr, 3);
+                        self.rt.dispatch(enc, MTLSize::new(w.div_ceil(64), t, 1), MTLSize::new(64, 1, 1));
+                    }
+                    {
+                        let pr = AttentionParams { row0: 0, rows: t as u32, width4: (w / 4) as u32, hd4: (self.head_dim / 4) as u32 };
+                        let tiled = !self.force_ref;
+                        self.rt.set_pipeline(enc, self.pipes[if tiled { P_ATTN_TILED } else { P_ATTN }].ptr);
+                        self.rt.set_buffer(enc, self.acts[QKV].ptr, 0, 0);
+                        self.rt.set_buffer(enc, self.acts[TOK].ptr, 0, 1);
+                        self.rt.set_buffer(enc, self.acts[CTX].ptr, 0, 2);
+                        self.rt.set_bytes(enc, &pr, 3);
+                        let threads = if tiled { MTLSize::new(32, 1, 1) } else { MTLSize::new(1, 32, 1) };
+                        self.rt.dispatch(enc, MTLSize::new(self.heads, t.div_ceil(32), 1), threads);
+                    }
+                    self.encode_linear(enc, CTX, &l.out, X, t, 2, true);
+                    encode_norm(enc, X, &l.ln2, H, t, w, self.eps);
+                    self.encode_linear(enc, H, &l.fc1, FFN, t, 1, true);
+                    self.encode_linear(enc, FFN, &l.fc2, X, t, 2, true);
+                    // Commit every 6 layers so GUI STOP stays responsive and command buffers stay short.
+                    if (li + 1) % 6 == 0 && li + 1 < n_layers {
                         self.rt.end_encoding(enc);
                         gpu_dt += self.rt.commit_and_wait(cb)?;
-                        tap("emb", read_slice(X, t * w));
-                    }
-                    for (li, l) in self.layers.iter().enumerate() {
                         check_stop();
-                        let _pool = self.rt.pool();
-                        let cb = self.rt.command_buffer(self.queue.ptr)?;
-                        let enc = self.rt.compute_encoder(cb)?;
-                        encode_layer(enc, l);
-                        self.rt.end_encoding(enc);
-                        gpu_dt += self.rt.commit_and_wait(cb)?;
-                        tap(&format!("layer{li:02}"), read_slice(X, t * w));
-                    }
-                    {
-                        let _pool = self.rt.pool();
-                        let cb = self.rt.command_buffer(self.queue.ptr)?;
-                        let enc = self.rt.compute_encoder(cb)?;
-                        encode_tail(enc, true);
-                        self.rt.end_encoding(enc);
-                        gpu_dt += self.rt.commit_and_wait(cb)?;
-                        tap("final_ln", read_slice(H, t * w));
-                        tap("pooled", read_slice(POOLED, p * self.pooled_w));
-                        tap("logits", read_slice(LOGITS, p * self.terms));
+                        cb = self.rt.command_buffer(self.queue.ptr)?;
+                        enc = self.rt.compute_encoder(cb)?;
                     }
                 }
+
+                // final_ln -> blend -> pool -> head_ln (eps=1e-5) -> head_dense (erf-GELU) -> head_out (sigmoid)
+                encode_norm(enc, X, &self.final_ln, H, t, w, self.eps);
+                {
+                    let pr = BlendParams { residues: r as u32, width: w as u32 };
+                    self.rt.set_pipeline(enc, self.pipes[P_BLEND].ptr);
+                    self.rt.set_buffer(enc, self.acts[H].ptr, 0, 0);
+                    self.rt.set_buffer(enc, self.acts[RES_OFF].ptr, 0, 1);
+                    self.rt.set_buffer(enc, self.acts[RES_TOK].ptr, 0, 2);
+                    self.rt.set_buffer(enc, self.acts[RES_W].ptr, 0, 3);
+                    self.rt.set_buffer(enc, self.acts[HB].ptr, 0, 4);
+                    self.rt.set_bytes(enc, &pr, 5);
+                    self.rt.dispatch(enc, MTLSize::new(w.div_ceil(64), r, 1), MTLSize::new(64, 1, 1));
+                }
+                {
+                    let pr = PoolParams { proteins: p as u32, width: w as u32, pool_heads: self.pool_heads as u32 };
+                    self.rt.set_pipeline(enc, self.pipes[P_POOL].ptr);
+                    self.rt.set_buffer(enc, self.acts[HB].ptr, 0, 0);
+                    self.rt.set_buffer(enc, self.acts[PROT_RES].ptr, 0, 1);
+                    self.rt.set_buffer(enc, self.pool_key.ptr, 0, 2);
+                    self.rt.set_buffer(enc, self.acts[POOLED].ptr, 0, 3);
+                    self.rt.set_bytes(enc, &pr, 4);
+                    self.rt.dispatch(enc, MTLSize::new(p, 1, 1), MTLSize::new(256, 1, 1));
+                }
+                encode_norm(enc, POOLED, &self.head_ln, HEAD_X, p, self.pooled_w, 1e-5);
+                // Keep the classification head in FP32 (`allow_simd = false`) for exact final scores.
+                self.encode_linear(enc, HEAD_X, &self.head_dense, HEAD_H, p, 4, false);
+                self.encode_linear(enc, HEAD_H, &self.head_out, SCORES, p, 8, false);
+                self.rt.end_encoding(enc);
+                gpu_dt += self.rt.commit_and_wait(cb)?;
                 self.gpu_time_total += gpu_dt;
 
                 let scores = std::slice::from_raw_parts(self.rt.buffer_contents(self.acts[SCORES].ptr) as *const f32, p * self.terms).to_vec();
-                let mut focuses = Vec::new();
-                if let Some(m) = focus_model {
-                    let hb = std::slice::from_raw_parts(self.rt.buffer_contents(self.acts[HB].ptr) as *const f32, r * w);
-                    focuses.reserve(p);
-                    for i in 0..p {
-                        let a = b.res[i] as usize * w;
-                        let z = b.res[i + 1] as usize * w;
-                        focuses.push(crate::ops::focus(m, &hb[a..z]));
+                let focuses = match focus_model {
+                    Some(m) => {
+                        let hb = std::slice::from_raw_parts(self.rt.buffer_contents(self.acts[HB].ptr) as *const f32, r * w);
+                        crate::ops::focus_from_batch(m, hb, &b.res)
                     }
-                }
+                    None => Vec::new(),
+                };
                 Ok((scores, focuses))
             }
         }

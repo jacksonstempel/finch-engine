@@ -19,8 +19,9 @@
 //! The model and the device live on one worker thread (a CUDA context belongs to the thread that made it), which
 //! keeps them between requests and runs one job at a time; connection threads hand it jobs over a channel. With
 //! several NVIDIA cards the device has a thread of its own per card (gpus.rs), kept with it between requests.
-use crate::{go, protein_work, run_opts, seq, Device, Model};
-use std::any::Any;
+use crate::json::quote as json_str;
+use crate::pool::panic_text;
+use crate::{go, protein_work, run_opts, seq, Device, DeviceOpts, Model};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -81,9 +82,6 @@ pub struct Spec {
     pub threads: usize,
 }
 
-/// Set while the GUI runs: `fail` then unwinds with its message instead of ending the process.
-pub static ACTIVE: AtomicBool = AtomicBool::new(false);
-
 /// `finch gui [--port N] [--no-browser] [--model FILE|NAME] [--device D] [--gpus G] [--threads N]`
 pub fn main(argv: &[String]) {
     let double_click = argv.is_empty() && cfg!(windows);
@@ -108,20 +106,13 @@ struct Slots {
 /// by name ("650m", "3b"; the smallest if several match). `--model FILE` takes the position its name suggests (650M
 /// if it names neither, e.g. a test model); `--model NAME` picks the position.
 fn find_slots(want: Option<&str>) -> Result<Slots, String> {
-    let dirs = crate::download::model_dirs();
     let mut found: Vec<(u64, PathBuf)> = Vec::new();
-    for d in &dirs {
-        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            if name.starts_with("finch") && name.ends_with(".safetensors") {
-                match crate::weights::check(&e.path()) {
-                    Ok(()) => found.push((std::fs::metadata(e.path()).map_or(0, |m| m.len()), e.path())),
-                    Err(why) => eprintln!("finch: {why}"),
-                }
-            }
+    for (sz, p) in crate::weights::discover(None) {
+        match crate::weights::check(&p) {
+            Ok(()) => found.push((sz, p)),
+            Err(why) => eprintln!("finch: {why}"),
         }
     }
-    found.sort();
     let slot_of = |p: &Path| usize::from(p.file_name().map_or(false, |n| n.to_string_lossy().to_lowercase().contains("3b")));
     let mut files: [Option<PathBuf>; 2] = [None, None];
     for (_, p) in &found {
@@ -190,9 +181,6 @@ fn serve(argv: &[String]) -> Result<(), String> {
         d => return Err(format!("gui: --device {d}: the page offers auto, cpu and gpu")),
     };
     crate::cpu::Isa::select(&args.isa)?;
-    // options passed on to each device opened (the instruction set); cards and threads come with each request, by
-    // default as finch gui was started
-    let base = vec!["--isa".to_string(), args.isa.clone()];
     let defaults = Spec { device: String::new(), cards: args.gpus.clone(), threads: args.threads };
     let slots = find_slots(args.model.as_deref())?;
     let gpu = have_gpu();
@@ -224,8 +212,7 @@ fn serve(argv: &[String]) -> Result<(), String> {
         token: token()?,
     });
 
-    ACTIVE.store(true, Ordering::SeqCst);
-    let jobs = start_worker(slots.files.clone(), base);
+    let jobs = start_worker(slots.files.clone(), args.isa);
     if !missing {
         // load the model the page starts with while the browser opens
         let (tx, _rx) = sync_channel(1);
@@ -509,25 +496,6 @@ fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) -> std::io::Re
 
 fn err_json(msg: &str) -> String {
     format!("{{\"error\":{}}}", json_str(msg))
-}
-
-/// A JSON string: quotes, backslashes and control characters escaped.
-pub fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' || c == '\u{2028}' || c == '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// One ancestor entry in a term's lineage: `(go_id, name, prop_score, raw_score)`.
@@ -859,7 +827,7 @@ struct Loaded {
 
 struct Worker {
     files: [Option<PathBuf>; 2],
-    base: Vec<String>, // --isa for the devices
+    isa: String,
     loaded: Option<Loaded>,
     last: Option<Scores>,
 }
@@ -900,29 +868,26 @@ impl Drop for StopGuard {
     }
 }
 
-fn start_worker(files: [Option<PathBuf>; 2], base: Vec<String>) -> Sender<Job> {
+fn start_worker(files: [Option<PathBuf>; 2], isa: String) -> Sender<Job> {
     let (tx, rx) = channel::<Job>();
     std::thread::spawn(move || {
-        let mut w = Worker { files, base, loaded: None, last: None }; // made here: a model and a device stay on this thread
+        let mut w = Worker { files, isa, loaded: None, last: None }; // made here: a model and a device stay on this thread
         for job in rx {
             // a panic inside a job (a bug, a device failing in a way finch did not foresee) must not end the server
             let reply = match &job {
                 Job::Load { reply, .. } | Job::Predict { reply, .. } | Job::Tool { reply, .. } => reply.clone(),
             };
             if let Err(p) = catch_unwind(AssertUnwindSafe(|| w.job(job))) {
-                eprintln!("finch: {}", panic_text(&p));
+                let msg = panic_text(&*p);
+                eprintln!("finch: {msg}");
                 if let Some(l) = &mut w.loaded {
                     l.device = None; // open it again next time
                 }
-                let _ = reply.send(Msg::Fail(500, panic_text(&p)));
+                let _ = reply.send(Msg::Fail(500, msg));
             }
         }
     });
     tx
-}
-
-fn panic_text(p: &Box<dyn Any + Send>) -> String {
-    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "internal error".into())
 }
 
 /// A request body read as the command line reads a FASTA file: (id, header, cleaned sequence) per protein, empty
@@ -979,7 +944,7 @@ impl Worker {
         if l.device.as_ref().map_or(true, |(d, _, _)| d != spec) {
             l.device = None;
             let t = Instant::now();
-            let dev = open_device(spec, &self.base, &l.model)?;
+            let dev = open_device(spec, &self.isa, &l.model)?;
             let seconds = t.elapsed().as_secs_f64();
             eprintln!("{} on {} (device {seconds:.2} s)", l.model.name, dev.name);
             l.device = Some((spec.clone(), dev, seconds));
@@ -1038,10 +1003,8 @@ impl Worker {
         };
         let budget = dev.budget();
         let kept = self.last.as_ref().is_some_and(|c| c.key == key);
-        // batch: kept for backwards compatibility; work_total drives the exact work-based progress bar
-        let wave = budget * dev.gpus.as_ref().map_or(1, |g| g.pool.alive().max(1));
         let head = format!(
-            "{{\"total\":{},\"residues\":{residues},\"work_total\":{work_total:.6},\"batch\":{wave},\"kept\":{kept},\"model\":{},\"device\":{}}}",
+            "{{\"total\":{},\"residues\":{residues},\"work_total\":{work_total:.6},\"kept\":{kept},\"model\":{},\"device\":{}}}",
             seqs.len(), json_str(&m.name), json_str(&dev.name)
         );
         if reply.send(Msg::Line(head)).is_err() {
@@ -1078,7 +1041,7 @@ impl Worker {
                     resume_unwind(Box::new(Cancelled));
                 }
             };
-            run_opts(m, dev, &seqs, budget, None, want_focus, Some(&mut on_progress), &mut |p, s| {
+            run_opts(m, dev, &seqs, budget, want_focus, Some(&mut on_progress), &mut |p, s| {
                 if cancel.load(Ordering::SeqCst) {
                     resume_unwind(Box::new(Cancelled));
                 }
@@ -1104,7 +1067,7 @@ impl Worker {
             }
             Err(p) if p.is::<Cancelled>() => eprintln!("run stopped by the page after {seconds:.1} s"),
             Err(p) => {
-                let e = panic_text(&p);
+                let e = panic_text(&*p);
                 eprintln!("finch: {e}");
                 l.device = None;
                 let _ = reply.send(Msg::Fail(500, e));
@@ -1127,11 +1090,9 @@ impl Worker {
         let head = |title: &str, subtitle: &str| format!("{{\"tool\":{},\"title\":{},\"subtitle\":{}}}", json_str(tool), json_str(title), json_str(subtitle));
         let done = |ok: bool, start: Instant| format!("{{\"done\":true,\"ok\":{ok},\"seconds\":{:.3}}}", start.elapsed().as_secs_f64());
         if tool == "info" {
-            let mut argv = self.base.clone();
-            argv.extend(["--gpus", &spec.cards, "--threads", &spec.threads.to_string()].map(str::to_string));
-            let rows = match catch_unwind(AssertUnwindSafe(|| crate::info_rows(&crate::parse(&argv)))) {
+            let rows = match crate::info_rows(&spec.cards, spec.threads) {
                 Ok(rows) => rows,
-                Err(p) => return drop(reply.send(Msg::Fail(500, panic_text(&p)))),
+                Err(e) => return drop(reply.send(Msg::Fail(500, reword_gpus_err(e)))),
             };
             for line in [head("info", "this computer"), rows_json(&rows), done(true, start)] {
                 if reply.send(Msg::Line(line)).is_err() {
@@ -1154,15 +1115,14 @@ impl Worker {
             return;
         }
         let _stop = StopGuard::new(cancel.clone());
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let result = catch_unwind(AssertUnwindSafe(|| -> Result<(Vec<(String, String)>, bool), String> {
             if tool == "test" {
                 let (rows, limit) = crate::self_test(m, dev);
                 let ok = rows.iter().all(|r| r.ok);
-                // the device is in the subtitle: one row is "result", several cards "card N"
                 let label = |r: &crate::TestRow| if rows.len() == 1 { "result".to_string() } else {
                     r.name.rsplit_once("[card ").map_or(r.name.clone(), |(_, n)| format!("card {}", n.trim_end_matches(']')))
                 };
-                (rows.iter().map(|r| (label(r), crate::test_value(r, limit))).collect::<Vec<_>>(), ok)
+                Ok((rows.iter().map(|r| (label(r), crate::test_value(r, limit))).collect::<Vec<_>>(), ok))
             } else {
                 let budget = dev.budget();
                 let rows = crate::bench::bench(m, dev, budget, startup, &mut |p| {
@@ -1170,19 +1130,24 @@ impl Worker {
                     if cancel.load(Ordering::SeqCst) || reply.send(Msg::Line(line)).is_err() {
                         resume_unwind(Box::new(Cancelled));
                     }
-                });
-                (rows, true)
+                })?;
+                Ok((rows, true))
             }
         }));
         match result {
-            Ok((rows, ok)) => {
+            Ok(Ok((rows, ok))) => {
                 eprintln!("{title} on {}: {:.1} s", dev.name, start.elapsed().as_secs_f64());
                 let _ = reply.send(Msg::Line(rows_json(&rows)));
                 let _ = reply.send(Msg::Line(done(ok, start)));
             }
+            Ok(Err(e)) => {
+                eprintln!("finch: {e}");
+                l.device = None;
+                let _ = reply.send(Msg::Fail(500, e));
+            }
             Err(p) if p.is::<Cancelled>() => eprintln!("{title} stopped by the page after {:.1} s", start.elapsed().as_secs_f64()),
             Err(p) => {
-                let e = panic_text(&p);
+                let e = panic_text(&*p);
                 eprintln!("finch: {e}");
                 l.device = None;
                 let _ = reply.send(Msg::Fail(500, e));
@@ -1191,20 +1156,17 @@ impl Worker {
     }
 }
 
-/// The page's device choice, opened as the command line's --device opens it (auto, cpu; gpu = an NVIDIA card through
-/// CUDA, else a GPU through Vulkan: Device::open).
-fn open_device(spec: &Spec, base: &[String], m: &Arc<Model>) -> Result<Device, String> {
-    let mut argv = base.to_vec();
-    argv.extend(["--device", &spec.device, "--gpus", &spec.cards, "--threads", &spec.threads.to_string()].map(str::to_string));
-    let args = crate::parse(&argv);
-    // the page's switch is "cards", not --gpus: its message in those words
-    catch_unwind(AssertUnwindSafe(|| Device::open(&args, m))).map_err(|p| {
-        let e = panic_text(&p);
-        match e.strip_prefix("--gpus ").and_then(|r| r.split_once(": ")) {
-            Some((_, why)) => format!("cards: {}", why.replace("finch info lists", "finch info (advanced: run info) lists")),
-            None => e,
-        }
-    })
+fn reword_gpus_err(e: String) -> String {
+    match e.strip_prefix("--gpus ").and_then(|r| r.split_once(": ")) {
+        Some((_, why)) => format!("cards: {}", why.replace("finch info lists", "finch info (advanced: run info) lists")),
+        None => e,
+    }
+}
+
+/// The page's device choice, opened directly through `Device::try_open`.
+fn open_device(spec: &Spec, isa: &str, m: &Arc<Model>) -> Result<Device, String> {
+    let opts = DeviceOpts { device: spec.device.clone(), gpus: spec.cards.clone(), threads: spec.threads, isa: isa.to_string() };
+    Device::try_open(&opts, m).map_err(reword_gpus_err)
 }
 
 #[cfg(test)]
