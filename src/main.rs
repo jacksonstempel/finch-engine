@@ -576,68 +576,143 @@ fn cuda_batch(m: &Model, seqs: &[String], k: usize, budget: usize) -> (cuda::Bat
     (batch, wins)
 }
 
-/// The CUDA path of `run` on one card: batches of whole proteins, everything on the card. Returns how many proteins
-/// it did: all of them, unless the card failed (then the caller finishes on the CPU).
+/// Finishes a pending GPU batch and emits its proteins in order; on error, switches `dev` to CPU and returns `Err(at)`.
+fn finish_cuda_pending(dev: &mut Device, pending: Option<(usize, usize, cuda::Pending)>, terms: usize, k: &mut usize, emit: &mut dyn FnMut(usize, Scores)) -> Result<(), usize> {
+    let Some((pk, pn, p)) = pending else { return Ok(()) };
+    let timer = timer::Timer::start("cuda_pass");
+    let res = dev.cuda.as_mut().unwrap().finish(p);
+    drop(timer);
+    match res {
+        Ok(scores) => {
+            for i in 0..pn {
+                emit(pk + i, Scores { raw: scores[i * terms..(i + 1) * terms].to_vec(), logits: Vec::new(), pooled: Vec::new() });
+            }
+            *k = pk + pn;
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("{}: {e}; continuing on the CPU", dev.name);
+            (dev.cuda, dev.int16, dev.name) = (None, true, "CPU".to_string());
+            Err(pk)
+        }
+    }
+}
+
+/// The CUDA path of `run` on one card: batches of whole proteins, everything on the card. When not dumping tensors
+/// (and unless FINCH_CUDA_SYNC=1), overlaps CPU prep/emission + H2D upload of batch N+1 with GPU compute of batch N
+/// and D2H download of batch N-1. Returns how many proteins it did: all of them, unless the card failed (then the
+/// caller finishes on the CPU).
 fn run_cuda(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option<&Path>, emit: &mut dyn FnMut(usize, Scores)) -> usize {
     let (width, terms) = (m.width, m.terms.len());
     let fail_at = gpus::injected(1)[0];
     let mut budget = budget; // smaller if the card runs out of memory
     let mut k = 0;
     let mut count = 0;
+    if dump.is_some() || std::env::var_os("FINCH_CUDA_SYNC").is_some() {
+        while k < seqs.len() {
+            let (batch, wins) = cuda_batch(m, seqs, k, budget);
+            let n = batch.proteins();
+            let (mut pooled, mut logits) = (Vec::new(), Vec::new());
+            let mut tap = |name: &str, x: &[f32]| match name {
+                "pooled" => pooled = x.to_vec(),
+                "logits" => logits = x.to_vec(),
+                _ => for &(p, i, start, len) in &wins {
+                    let path = dump.unwrap().join(format!("s{p:02}.w{i}.{name}.npy"));
+                    npy::write(&path, &x[start * width..(start + len) * width], &[len, width]).unwrap();
+                },
+            };
+            let timer = timer::Timer::start("cuda_pass");
+            count += 1;
+            let scores = if fail_at == Some(count) {
+                Err(format!("failure injected at its batch {count} (FINCH_CUDA_FAIL)"))
+            } else {
+                dev.cuda.as_mut().unwrap().forward(&batch, if dump.is_some() { Some(&mut tap) } else { None })
+            };
+            drop(timer);
+            let scores = match scores {
+                Ok(s) => s,
+                Err(e) if e.contains("out of GPU memory") && n > 1 => {
+                    // the card has less memory free than when it was opened: smaller batches
+                    budget = (batch.ids.len() / 2).max(1);
+                    eprintln!("{}: {e}; going on with batches of {budget} tokens", dev.name);
+                    continue;
+                }
+                Err(e) if e.contains("out of GPU memory") && dump.is_none() => {
+                    // one protein too long for the card's memory (a batch of its own): it alone on the CPU (the CPU
+                    // kernels the device keeps), the rest on the card; unwind-safe so GUI cancel keeps `dev.cuda`
+                    eprintln!("{}: {e}; protein {} ({} residues) does not fit on the card: computing it on the CPU", dev.name, k + 1, seqs[k].chars().count());
+                    on_cpu(m, &mut dev.kernels, &seqs[k], &mut |s| emit(k, s));
+                    k += 1;
+                    continue;
+                }
+                Err(e) => {
+                    // a card that fails mid-run (driver reset, out of memory): finish on the CPU
+                    eprintln!("{}: {e}; continuing on the CPU", dev.name);
+                    (dev.cuda, dev.int16, dev.name) = (None, true, "CPU".to_string());
+                    return k;
+                }
+            };
+            if let Some(dir) = dump {
+                for &(p, i, start, len) in &wins {
+                    let t: Vec<i32> = batch.ids[start..start + len].iter().map(|&x| x as i32).collect();
+                    npy::write(&dir.join(format!("s{p:02}.w{i}.tokens.npy")), &t, &[len]).unwrap();
+                }
+            }
+            for i in 0..n {
+                let part = |x: &[f32]| if x.is_empty() { Vec::new() } else { x[i * x.len() / n..(i + 1) * x.len() / n].to_vec() };
+                emit(k + i, Scores { raw: scores[i * terms..(i + 1) * terms].to_vec(), logits: part(&logits), pooled: part(&pooled) });
+            }
+            k += n;
+        }
+        return k;
+    }
+
+    let mut next_k = 0;
+    let mut pending: Option<(usize, usize, cuda::Pending)> = None;
     while k < seqs.len() {
-        let (batch, wins) = cuda_batch(m, seqs, k, budget);
-        let n = batch.proteins();
-        let (mut pooled, mut logits) = (Vec::new(), Vec::new());
-        let mut tap = |name: &str, x: &[f32]| match name {
-            "pooled" => pooled = x.to_vec(),
-            "logits" => logits = x.to_vec(),
-            _ => for &(p, i, start, len) in &wins {
-                let path = dump.unwrap().join(format!("s{p:02}.w{i}.{name}.npy"));
-                npy::write(&path, &x[start * width..(start + len) * width], &[len, width]).unwrap();
-            },
-        };
-        let timer = timer::Timer::start("cuda_pass");
-        count += 1;
-        let scores = if fail_at == Some(count) {
-            Err(format!("failure injected at its batch {count} (FINCH_CUDA_FAIL)"))
-        } else {
-            dev.cuda.as_mut().unwrap().forward(&batch, if dump.is_some() { Some(&mut tap) } else { None })
-        };
-        drop(timer);
-        let scores = match scores {
-            Ok(s) => s,
-            Err(e) if e.contains("out of GPU memory") && n > 1 => {
-                // the card has less memory free than when it was opened: smaller batches
-                budget = (batch.ids.len() / 2).max(1);
-                eprintln!("{}: {e}; going on with batches of {budget} tokens", dev.name);
-                continue;
+        if next_k < seqs.len() {
+            let (batch, _) = cuda_batch(m, seqs, next_k, budget);
+            let n = batch.proteins();
+            let timer = timer::Timer::start("cuda_pass");
+            count += 1;
+            let submit = if fail_at == Some(count) {
+                Err(format!("failure injected at its batch {count} (FINCH_CUDA_FAIL)"))
+            } else {
+                dev.cuda.as_mut().unwrap().begin(&batch)
+            };
+            drop(timer);
+            match submit {
+                Ok(handle) => {
+                    let prev = pending.replace((next_k, n, handle));
+                    next_k += n;
+                    if let Err(at) = finish_cuda_pending(dev, prev, terms, &mut k, emit) {
+                        return at;
+                    }
+                }
+                Err(e) => {
+                    if let Err(at) = finish_cuda_pending(dev, pending.take(), terms, &mut k, emit) {
+                        return at;
+                    }
+                    if e.contains("out of GPU memory") && n > 1 {
+                        budget = (batch.ids.len() / 2).max(1);
+                        eprintln!("{}: {e}; going on with batches of {budget} tokens", dev.name);
+                        continue;
+                    }
+                    if e.contains("out of GPU memory") {
+                        eprintln!("{}: {e}; protein {} ({} residues) does not fit on the card: computing it on the CPU", dev.name, k + 1, seqs[k].chars().count());
+                        on_cpu(m, &mut dev.kernels, &seqs[k], &mut |s| emit(k, s));
+                        k += 1;
+                        next_k = k;
+                        continue;
+                    }
+                    eprintln!("{}: {e}; continuing on the CPU", dev.name);
+                    (dev.cuda, dev.int16, dev.name) = (None, true, "CPU".to_string());
+                    return k;
+                }
             }
-            Err(e) if e.contains("out of GPU memory") && dump.is_none() => {
-                // one protein too long for the card's memory (a batch of its own): it alone on the CPU (the CPU
-                // kernels the device keeps), the rest on the card; unwind-safe so GUI cancel keeps `dev.cuda`
-                eprintln!("{}: {e}; protein {} ({} residues) does not fit on the card: computing it on the CPU", dev.name, k + 1, seqs[k].chars().count());
-                on_cpu(m, &mut dev.kernels, &seqs[k], &mut |s| emit(k, s));
-                k += 1;
-                continue;
-            }
-            Err(e) => {
-                // a card that fails mid-run (driver reset, out of memory): finish on the CPU
-                eprintln!("{}: {e}; continuing on the CPU", dev.name);
-                (dev.cuda, dev.int16, dev.name) = (None, true, "CPU".to_string());
-                return k;
-            }
-        };
-        if let Some(dir) = dump {
-            for &(p, i, start, len) in &wins {
-                let t: Vec<i32> = batch.ids[start..start + len].iter().map(|&x| x as i32).collect();
-                npy::write(&dir.join(format!("s{p:02}.w{i}.tokens.npy")), &t, &[len]).unwrap();
-            }
+        } else if let Err(at) = finish_cuda_pending(dev, pending.take(), terms, &mut k, emit) {
+            return at;
         }
-        for i in 0..n {
-            let part = |x: &[f32]| if x.is_empty() { Vec::new() } else { x[i * x.len() / n..(i + 1) * x.len() / n].to_vec() };
-            emit(k + i, Scores { raw: scores[i * terms..(i + 1) * terms].to_vec(), logits: part(&logits), pooled: part(&pooled) });
-        }
-        k += n;
     }
     k
 }

@@ -451,10 +451,172 @@ const LOGITS: usize = 15;
 const SCORES: usize = 16;
 const TILES: usize = 17;
 
+/// Per-slot buffers (input metadata + downloaded scores): double-buffered across the two pipeline slots.
+const SLOT_BUFS: [usize; 8] = [IDS, POS, WIN, TOK_RES, TOK_W, RES, SCORES, TILES];
+/// Single-buffered compute activation buffers: only one batch executes on `compute_stream` at a time.
+const WORK_BUFS: std::ops::RangeInclusive<usize> = H..=LOGITS;
+
+struct Stream {
+    ptr: Ptr,
+    destroy: unsafe extern "system" fn(Ptr) -> CuResult,
+}
+
+impl Stream {
+    unsafe fn new(f: &Fns) -> Result<Self, String> {
+        let mut ptr = null_mut();
+        f.check((f.cuStreamCreate)(&mut ptr, STREAM_NON_BLOCKING), "cuStreamCreate")?;
+        Ok(Self { ptr, destroy: f.cuStreamDestroy_v2 })
+    }
+    unsafe fn sync(&self, f: &Fns, what: &str) -> Result<(), String> {
+        f.check((f.cuStreamSynchronize)(self.ptr), what)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: stream was created by cuStreamCreate and Gpu::drop synchronized it before dropping
+            unsafe { (self.destroy)(self.ptr) };
+            self.ptr = null_mut();
+        }
+    }
+}
+
+struct Event {
+    ptr: Ptr,
+    destroy: unsafe extern "system" fn(Ptr) -> CuResult,
+}
+
+impl Event {
+    unsafe fn new(f: &Fns) -> Result<Self, String> {
+        let mut ptr = null_mut();
+        f.check((f.cuEventCreate)(&mut ptr, EVENT_DISABLE_TIMING), "cuEventCreate")?;
+        Ok(Self { ptr, destroy: f.cuEventDestroy_v2 })
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: event was created by cuEventCreate and Gpu::drop synchronized streams before dropping
+            unsafe { (self.destroy)(self.ptr) };
+            self.ptr = null_mut();
+        }
+    }
+}
+
+/// Page-locked host memory for asynchronous H2D / D2H transfers.
+struct Pinned<T> {
+    ptr: *mut T,
+    cap: usize,
+    free: unsafe extern "system" fn(*mut c_void) -> CuResult,
+}
+
+impl<T: Copy> Pinned<T> {
+    fn empty(free: unsafe extern "system" fn(*mut c_void) -> CuResult) -> Self {
+        Self { ptr: null_mut(), cap: 0, free }
+    }
+    /// Ensures capacity of at least `need` elements; caller must synchronize streams before calling.
+    unsafe fn reserve(&mut self, f: &Fns, need: usize) -> Result<(), String> {
+        if need <= self.cap {
+            return Ok(());
+        }
+        let mut p: *mut c_void = null_mut();
+        let bytes = (need * std::mem::size_of::<T>()).max(1);
+        f.check((f.cuMemHostAlloc)(&mut p, bytes, MEMHOSTALLOC_PORTABLE), "cuMemHostAlloc")
+            .map_err(|e| format!("{e} ({} MB asked)", bytes >> 20))?;
+        if !self.ptr.is_null() {
+            std::ptr::copy_nonoverlapping(self.ptr, p as *mut T, self.cap);
+            let _ = (self.free)(self.ptr as *mut c_void);
+        }
+        self.ptr = p as *mut T;
+        self.cap = need;
+        Ok(())
+    }
+    unsafe fn copy_from(&mut self, src: &[T]) -> *const c_void {
+        if !src.is_empty() {
+            assert!(src.len() <= self.cap);
+            std::slice::from_raw_parts_mut(self.ptr, src.len()).copy_from_slice(src);
+        }
+        self.ptr as *const c_void
+    }
+    unsafe fn slice(&self, len: usize) -> &[T] {
+        if len == 0 {
+            &[]
+        } else {
+            assert!(len <= self.cap);
+            std::slice::from_raw_parts(self.ptr, len)
+        }
+    }
+}
+
+impl<T> Drop for Pinned<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: allocated by cuMemHostAlloc and streams are synchronized before dropping
+            unsafe { (self.free)(self.ptr as *mut c_void) };
+            self.ptr = null_mut();
+            self.cap = 0;
+        }
+    }
+}
+
+struct Slot {
+    dev: [DevPtr; 8],
+    h_ids: Pinned<u32>,
+    h_pos: Pinned<u16>,
+    h_win: Pinned<u32>,
+    h_tok_res: Pinned<u32>,
+    h_tok_w: Pinned<f32>,
+    h_res: Pinned<u32>,
+    h_scores: Pinned<f32>,
+    h_tiles: Pinned<u32>,
+    h2d_done: Event,
+    compute_done: Event,
+    d2h_done: Event,
+    in_flight: bool,
+}
+
+impl Slot {
+    unsafe fn new(f: &Fns) -> Result<Self, String> {
+        Ok(Self {
+            dev: [0; 8],
+            h_ids: Pinned::empty(f.cuMemFreeHost),
+            h_pos: Pinned::empty(f.cuMemFreeHost),
+            h_win: Pinned::empty(f.cuMemFreeHost),
+            h_tok_res: Pinned::empty(f.cuMemFreeHost),
+            h_tok_w: Pinned::empty(f.cuMemFreeHost),
+            h_res: Pinned::empty(f.cuMemFreeHost),
+            h_scores: Pinned::empty(f.cuMemFreeHost),
+            h_tiles: Pinned::empty(f.cuMemFreeHost),
+            h2d_done: Event::new(f)?,
+            compute_done: Event::new(f)?,
+            d2h_done: Event::new(f)?,
+            in_flight: false,
+        })
+    }
+    unsafe fn reserve_host(&mut self, f: &Fns, t: usize, p: usize, terms16: usize) -> Result<(), String> {
+        self.h_ids.reserve(f, t)?;
+        self.h_pos.reserve(f, t)?;
+        self.h_win.reserve(f, t + 1)?;
+        self.h_tok_res.reserve(f, t)?;
+        self.h_tok_w.reserve(f, t)?;
+        self.h_res.reserve(f, p + 1)?;
+        self.h_scores.reserve(f, p * terms16)?;
+        self.h_tiles.reserve(f, 2 * t)?;
+        Ok(())
+    }
+}
+
+/// An asynchronous GPU pass started by `Gpu::begin` and completed by `Gpu::finish`.
+pub struct Pending {
+    slot: usize,
+    proteins: usize,
+}
+
 pub struct Gpu {
     pub name: String,
     pub startup: String, // how long the driver and its context, the kernels, and the weights took
-    c: Ctx,
     kernels: [[(Kernel, Ptr); 3]; 8], // per entry point: the table's two kernels in the loaded set, the reference kernel
     sms: u32,             // the card's multiprocessors
     force: [bool; 8],     // FINCH_CUDA_REF: run the reference kernel
@@ -482,6 +644,13 @@ pub struct Gpu {
     timers: bool,
     times: [f64; 10],    // with timers: seconds per entry point, then uploads, downloads
     calls: [[u32; 3]; 8], // launches of each of `kernels`
+    // Double-buffered stream/slot resources: dropped BEFORE `c: Ctx`!
+    slots: [Slot; 2],
+    next_slot: usize,
+    h2d_stream: Stream,
+    compute_stream: Stream,
+    d2h_stream: Stream,
+    c: Ctx,
 }
 
 enum Pick<'a> {
@@ -581,10 +750,15 @@ impl Gpu {
                 eprintln!("{}: kernels {}, {} MB of {} MB free after the weights", card.name, SETS[set], free >> 20, total >> 20);
             }
             let startup = format!("driver and context {context:.2} s, kernels {kernels:.2} s, weights to the card {:.2} s", start.elapsed().as_secs_f64());
-            let mut g = Gpu { name: format!("{} (CUDA)", card.name), startup, c, kernels: funcs, sms: card.sms.max(1) as u32, force, width: w, ffn: m.ffn, heads: m.heads,
+            let h2d_stream = Stream::new(&c.f)?;
+            let compute_stream = Stream::new(&c.f)?;
+            let d2h_stream = Stream::new(&c.f)?;
+            let slots = [Slot::new(&c.f)?, Slot::new(&c.f)?];
+            let mut g = Gpu { name: format!("{} (CUDA)", card.name), startup, kernels: funcs, sms: card.sms.max(1) as u32, force, width: w, ffn: m.ffn, heads: m.heads,
                 pool_heads: m.pool_heads, vocab: m.embed.len() / w, terms, eps: m.eps, table: base + table, cos: base + cos, sin: base + sin,
                 key: base + key, layers, final_ln: final_ln.at(base), head_ln: head_ln.at(base), head_dense: head.0.at(at), head_out: head.1.at(at),
-                w16, bufs: [0; 18], tiles: 0, cap: (0, 0), free, timers, times: [0.0; 10], calls: [[0; 3]; 8] };
+                w16, bufs: [0; 18], tiles: 0, cap: (0, 0), free, timers, times: [0.0; 10], calls: [[0; 3]; 8],
+                slots, next_slot: 0, h2d_stream, compute_stream, d2h_stream, c };
             g.resident(total)?;
             g.reserve(g.batch_tokens(), 64)?;
             Ok(g)
@@ -599,7 +773,7 @@ impl Gpu {
         let bytes = |l: &Lin| (2 * (l.n_out as usize + SLACK) * l.n_in as usize).next_multiple_of(ALIGN);
         let lins: Vec<Lin> = self.layers.iter().flat_map(|l| [l.qkv, l.out, l.fc1, l.fc2]).chain([self.head_dense, self.head_out]).collect();
         let need: usize = lins.iter().map(bytes).sum();
-        let buffers: usize = self.sizes(BATCH_TOKENS, BATCH_PROTEINS).iter().sum();
+        let buffers: usize = self.total_buffer_bytes(BATCH_TOKENS, BATCH_PROTEINS);
         // batch_tokens() takes half of what is free afterwards: the margin is at least the buffers, so the batch stays whole
         let margin = (1usize << 30).max(total / 10).max(buffers);
         let wanted = std::env::var("FINCH_CUDA_RESIDENT").map_or(true, |v| v != "0");
@@ -624,7 +798,7 @@ impl Gpu {
             let n = (l.n_out * l.n_in) as usize;
             self.launch(WIDEN, n, 1, &[l.w, l.w16], &[n as u32], None)?;
         }
-        self.c.f.check((self.c.f.cuCtxSynchronize)(), "widen")?;
+        self.compute_stream.sync(&self.c.f, "widen")?;
         if self.w16 != 0 {
             let _ = (self.c.f.cuMemFree_v2)(self.w16);
             self.w16 = 0;
@@ -644,45 +818,88 @@ impl Gpu {
          rows(p, e), rows(p, e), rows(p, self.head_dense.n_out as usize), rows(p, terms), 4 * p * terms, 8 * t]
     }
 
+    /// Total device buffer bytes allocated for capacity `(t, p)` (single-buffered work buffers + 2 double-buffered slots).
+    fn total_buffer_bytes(&self, t: usize, p: usize) -> usize {
+        let sz = self.sizes(t, p);
+        let work: usize = WORK_BUFS.map(|i| sz[i]).sum();
+        let slot: usize = SLOT_BUFS.iter().map(|&i| sz[i]).sum();
+        work + 2 * slot
+    }
+
     /// Tokens per batch: BATCH_TOKENS, or what half of the card's free memory holds (a window at least).
     pub fn batch_tokens(&self) -> usize {
-        let per_token = self.sizes(1024, 0).iter().sum::<usize>() / 1024;
+        let per_token = self.total_buffer_bytes(1024, 0) / 1024;
         (self.free / 2 / per_token).clamp(1024, BATCH_TOKENS)
     }
 
-    /// Makes the buffers hold `t` tokens and `p` proteins.
-    unsafe fn reserve(&mut self, t: usize, p: usize) -> Result<(), String> {
-        if t > self.cap.0 || p > self.cap.1 {
-            let old_cap = self.cap;
-            self.cap = (0, 0);
-            for b in &mut self.bufs {
-                let ptr = std::mem::replace(b, 0);
-                if ptr != 0 {
-                    self.c.f.check((self.c.f.cuMemFree_v2)(ptr), "cuMemFree")?;
+    /// Synchronizes all streams so no GPU work touches host or device buffers.
+    unsafe fn sync_all(&mut self) -> Result<(), String> {
+        let r1 = self.h2d_stream.sync(&self.c.f, "cuStreamSynchronize");
+        let r2 = self.compute_stream.sync(&self.c.f, "cuStreamSynchronize");
+        let r3 = self.d2h_stream.sync(&self.c.f, "cuStreamSynchronize");
+        self.slots[0].in_flight = false;
+        self.slots[1].in_flight = false;
+        r1?;
+        r2?;
+        r3
+    }
+
+    unsafe fn free_device_bufs(&mut self, check: bool) -> Result<(), String> {
+        for ptr in self.bufs[WORK_BUFS].iter_mut().chain(self.slots.iter_mut().flat_map(|s| s.dev.iter_mut())) {
+            let p = std::mem::replace(ptr, 0);
+            if p != 0 {
+                let r = (self.c.f.cuMemFree_v2)(p);
+                if check {
+                    self.c.f.check(r, "cuMemFree")?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Makes the buffers hold `t` tokens and `p` proteins. Synchronizes all streams before freeing device memory.
+    unsafe fn reserve(&mut self, t: usize, p: usize) -> Result<(), String> {
+        if t > self.cap.0 || p > self.cap.1 {
+            self.sync_all()?;
+            let old_cap = self.cap;
+            self.cap = (0, 0);
+            self.free_device_bufs(true)?;
             let cap = (t.max(old_cap.0), p.max(old_cap.1));
-            for (i, bytes) in self.sizes(cap.0, cap.1).into_iter().enumerate() {
-                match self.c.alloc(bytes) {
-                    Ok(ptr) => self.bufs[i] = ptr,
-                    Err(e) => {
-                        for b in &mut self.bufs[..i] {
-                            let ptr = std::mem::replace(b, 0);
-                            if ptr != 0 {
-                                let _ = (self.c.f.cuMemFree_v2)(ptr);
-                            }
-                        }
-                        return Err(e);
+            let sz = self.sizes(cap.0, cap.1);
+            let res: Result<(), String> = (|| {
+                for i in WORK_BUFS {
+                    self.bufs[i] = self.c.alloc(sz[i])?;
+                }
+                for slot in &mut self.slots {
+                    for (k, &idx) in SLOT_BUFS.iter().enumerate() {
+                        slot.dev[k] = self.c.alloc(sz[idx])?;
                     }
                 }
+                let terms16 = self.head_out.n_out as usize;
+                for slot in &mut self.slots {
+                    slot.reserve_host(&self.c.f, cap.0, cap.1, terms16)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                let _ = self.free_device_bufs(false);
+                return Err(e);
             }
             self.cap = cap;
         }
         Ok(())
     }
 
-    /// Queues entry point `e` over the extents (x, y) with these arguments: the pointers, then the sizes, then
-    /// layernorm's eps, as in DESIGN.md. With timers it waits for the kernel and books its time.
+    fn slot_ptrs(&self, slot: usize) -> [DevPtr; 18] {
+        let mut ptrs = self.bufs;
+        for (k, &idx) in SLOT_BUFS.iter().enumerate() {
+            ptrs[idx] = self.slots[slot].dev[k];
+        }
+        ptrs
+    }
+
+    /// Queues entry point `e` over the extents (x, y) on `compute_stream` with these arguments: the pointers, then
+    /// the sizes, then layernorm's eps, as in DESIGN.md. With timers it waits for the kernel and books its time.
     unsafe fn launch(&mut self, e: usize, x: usize, y: usize, pointers: &[DevPtr], sizes: &[u32], eps: Option<f32>) -> Result<(), String> {
         let which = if self.force[e] { 2 } else { (0..2).find(|&i| (self.kernels[e][i].0.usable)(sizes)).unwrap_or(2) };
         let (k, func) = self.kernels[e][which];
@@ -710,10 +927,10 @@ impl Gpu {
                 args.push(map as *mut TMap as *mut c_void); // passed by value: the driver copies the 128 bytes
             }
         }
-        let r = (self.c.f.cuLaunchKernel)(func, grid.0, grid.1, 1, k.block.0, k.block.1, 1, k.shared, null_mut(), args.as_mut_ptr(), null_mut());
+        let r = (self.c.f.cuLaunchKernel)(func, grid.0, grid.1, 1, k.block.0, k.block.1, 1, k.shared, self.compute_stream.ptr, args.as_mut_ptr(), null_mut());
         self.c.f.check(r, ENTRIES[e])?;
         if self.timers {
-            self.c.f.check((self.c.f.cuCtxSynchronize)(), ENTRIES[e])?;
+            self.compute_stream.sync(&self.c.f, ENTRIES[e])?;
             self.times[e] += start.elapsed().as_secs_f64();
         }
         Ok(())
@@ -737,10 +954,21 @@ impl Gpu {
         self.launch(LINEAR, rows, l.n_out as usize, &[self.bufs[from], w16, l.scale, l.bias, r, self.bufs[to]], &[rows as u32, l.n_in, l.n_out, act], None)
     }
 
-    /// The scores (proteins x terms, before the ontology) of a batch. `tap` is given only when the intermediate
-    /// tensors are wanted (--dump): it sees "emb", every "layerNN", "final_ln" (tokens x width), "pooled" and "logits"
-    /// (one row per protein), as FP32.
-    pub fn forward(&mut self, b: &Batch, mut tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<Vec<f32>, String> {
+    unsafe fn upload_async(&self, dst: DevPtr, src: *const c_void, bytes: usize) -> Result<(), String> {
+        if bytes > 0 {
+            self.c.f.check((self.c.f.cuMemcpyHtoDAsync_v2)(dst, src, bytes, self.h2d_stream.ptr), "cuMemcpyHtoDAsync")?;
+        }
+        Ok(())
+    }
+
+    unsafe fn download_async(&self, dst: *mut c_void, src: DevPtr, bytes: usize) -> Result<(), String> {
+        if bytes > 0 {
+            self.c.f.check((self.c.f.cuMemcpyDtoHAsync_v2)(dst, src, bytes, self.d2h_stream.ptr), "cuMemcpyDtoHAsync")?;
+        }
+        Ok(())
+    }
+
+    fn validate(&self, b: &Batch) -> Result<(usize, usize, usize, usize, Vec<u32>, Vec<u32>), String> {
         if b.res.len() < 2 || b.res[0] != 0 || b.win.is_empty() || b.win[0] != 0 {
             return Err("a batch the CUDA kernels cannot take (empty batch, windows or proteins)".into());
         }
@@ -754,8 +982,6 @@ impl Gpu {
         if std::env::var("FINCH_CUDA_OOM_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| t > n) {
             return Err(format!("forward: out of GPU memory ({t} tokens; FINCH_CUDA_OOM_TOKENS)"));
         }
-        let (w, terms16) = (self.width, self.head_out.n_out as usize);
-        let e = (1 + self.pool_heads) * w;
         let mut win = b.win.clone();
         win.push(t as u32);
         // what the kernels rely on: tokens in the vocabulary, windows of 1024 tokens at most, every residue row
@@ -770,57 +996,166 @@ impl Gpu {
             || b.tok_res.iter().any(|&row| row as usize >= r) || cover.iter().any(|&n| n == 0 || n > 8) || b.res.windows(2).any(|x| x[1] <= x[0]) {
             return Err("a batch the CUDA kernels cannot take (tokens, windows or blend rows out of range)".into());
         }
+        let tiles = attention_tiles(&win);
+        if tiles.len() > 2 * t {
+            return Err("a batch the CUDA kernels cannot take (attention tiles exceed capacity)".into());
+        }
+        Ok((t, s, p, r, win, tiles))
+    }
+
+    /// Launches all kernels of one forward pass on `compute_stream`, using slot `slot`'s metadata and `SCORES` buffer.
+    unsafe fn run_pass(&mut self, slot: usize, t: usize, s: usize, p: usize, r: usize, mut tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<(), String> {
+        let (w, terms16) = (self.width, self.head_out.n_out as usize);
+        let e = (1 + self.pool_heads) * w;
+        // a tapped tensor: `rows` rows of the first `keep` of `cols` FP16 columns
+        let mut tap_buf = |g: &mut Gpu, name: &str, buffer: usize, rows: usize, cols: usize, keep: usize| -> Result<(), String> {
+            if let Some(tap) = tap.as_mut() {
+                g.compute_stream.sync(&g.c.f, "tap")?;
+                let half: Vec<u16> = g.c.download(g.bufs[buffer], rows * cols)?;
+                let x: Vec<f32> = half.chunks_exact(cols).flat_map(|row| row[..keep].iter().map(|&h| f16_value(h))).collect();
+                tap(name, &x);
+            }
+            Ok(())
+        };
+        let bufs = self.slot_ptrs(slot);
+        self.launch(EMBED, t, w, &[bufs[IDS], self.table, bufs[H]], &[t as u32, w as u32], None)?;
+        tap_buf(self, "emb", H, t, w, w)?;
+        for i in 0..self.layers.len() {
+            let Layer { ln1, qkv, out, ln2, fc1, fc2 } = self.layers[i];
+            self.layernorm(H, &ln1, X, t, w, self.eps)?;
+            self.linear(X, &qkv, 0, None, QKV, t)?;
+            self.launch(ATTENTION, t, self.heads, &[bufs[QKV], bufs[POS], bufs[WIN], self.cos, self.sin, bufs[CTX], bufs[TILES]], &[t as u32, s as u32, w as u32, self.heads as u32], None)?;
+            self.linear(CTX, &out, 0, Some(H), H, t)?;
+            self.layernorm(H, &ln2, X, t, w, self.eps)?;
+            self.linear(X, &fc1, 1, None, FF, t)?;
+            self.linear(FF, &fc2, 0, Some(H), H, t)?;
+            tap_buf(self, &format!("layer{i:02}"), H, t, w, w)?;
+        }
+        let (final_ln, head_ln, dense, out) = (self.final_ln, self.head_ln, self.head_dense, self.head_out);
+        self.layernorm(H, &final_ln, X, t, w, self.eps)?;
+        tap_buf(self, "final_ln", X, t, w, w)?;
+        self.launch(BLEND, r, w, &[bufs[X], bufs[TOK_RES], bufs[TOK_W], bufs[HB]], &[t as u32, r as u32, w as u32], None)?;
+        self.launch(POOL, p, e, &[bufs[HB], bufs[RES], self.key, bufs[POOLED]], &[p as u32, w as u32, self.pool_heads as u32], None)?;
+        tap_buf(self, "pooled", POOLED, p, e, e)?;
+        self.layernorm(POOLED, &head_ln, NORMED, p, e, 1e-5)?;
+        self.linear(NORMED, &dense, 2, None, HIDDEN, p)?;
+        self.linear(HIDDEN, &out, 0, None, LOGITS, p)?;
+        tap_buf(self, "logits", LOGITS, p, terms16, self.terms)?;
+        self.launch(SIGMOID, p * terms16, 1, &[bufs[LOGITS], bufs[SCORES]], &[(p * terms16) as u32], None)?;
+        Ok(())
+    }
+
+    /// Stages batch metadata into slot `slot`'s pinned host buffers and queues async H2D uploads on `h2d_stream`.
+    unsafe fn stage_and_upload(&mut self, slot: usize, b: &Batch, win: &[u32], tiles: &[u32]) -> Result<(), String> {
+        let s_ref = &mut self.slots[slot];
+        let copies = [
+            (s_ref.dev[0], s_ref.h_ids.copy_from(&b.ids), std::mem::size_of_val(&b.ids[..])),
+            (s_ref.dev[1], s_ref.h_pos.copy_from(&b.pos), std::mem::size_of_val(&b.pos[..])),
+            (s_ref.dev[2], s_ref.h_win.copy_from(win), std::mem::size_of_val(win)),
+            (s_ref.dev[3], s_ref.h_tok_res.copy_from(&b.tok_res), std::mem::size_of_val(&b.tok_res[..])),
+            (s_ref.dev[4], s_ref.h_tok_w.copy_from(&b.tok_w), std::mem::size_of_val(&b.tok_w[..])),
+            (s_ref.dev[5], s_ref.h_res.copy_from(&b.res), std::mem::size_of_val(&b.res[..])),
+            (s_ref.dev[7], s_ref.h_tiles.copy_from(tiles), std::mem::size_of_val(tiles)),
+        ];
+        for (dst, src, bytes) in copies {
+            self.upload_async(dst, src, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Validates `b`, reserves device/pinned buffers, and asynchronously queues H2D upload -> compute pass -> D2H
+    /// download on the next double-buffer slot without waiting on the CPU. Collect with `finish`.
+    pub fn begin(&mut self, b: &Batch) -> Result<Pending, String> {
+        let (t, s, p, r, win, tiles) = self.validate(b)?;
+        let terms16 = self.head_out.n_out as usize;
+        let slot = self.next_slot;
+        // SAFETY: context is made current on this thread; we synchronize slot `slot` (or all streams if resizing)
+        // before modifying its host or device buffers, and all streams are non-blocking and event-ordered.
+        unsafe {
+            self.c.make_current()?;
+            if self.slots[slot].in_flight {
+                let d2h_done = self.slots[slot].d2h_done.ptr;
+                self.slots[slot].in_flight = false;
+                self.c.f.check((self.c.f.cuEventSynchronize)(d2h_done), "cuEventSynchronize")?;
+            }
+            self.reserve(t, p)?;
+            let t_up = self.timers.then(Instant::now);
+            let res: Result<(), String> = (|| {
+                self.stage_and_upload(slot, b, &win, &tiles)?;
+                let (h2d_done, compute_done, d2h_done) = (self.slots[slot].h2d_done.ptr, self.slots[slot].compute_done.ptr, self.slots[slot].d2h_done.ptr);
+                let (d_scores, p_scores) = (self.slots[slot].dev[6], self.slots[slot].h_scores.ptr as *mut c_void);
+                self.c.f.check((self.c.f.cuEventRecord)(h2d_done, self.h2d_stream.ptr), "cuEventRecord")?;
+                if let Some(start) = t_up {
+                    self.h2d_stream.sync(&self.c.f, "upload")?;
+                    self.times[8] += start.elapsed().as_secs_f64();
+                }
+
+                self.c.f.check((self.c.f.cuStreamWaitEvent)(self.compute_stream.ptr, h2d_done, 0), "cuStreamWaitEvent")?;
+                self.tiles = tiles.len() / 2;
+                self.run_pass(slot, t, s, p, r, None)?;
+                self.c.f.check((self.c.f.cuEventRecord)(compute_done, self.compute_stream.ptr), "cuEventRecord")?;
+
+                self.c.f.check((self.c.f.cuStreamWaitEvent)(self.d2h_stream.ptr, compute_done, 0), "cuStreamWaitEvent")?;
+                self.download_async(p_scores, d_scores, p * terms16 * std::mem::size_of::<f32>())?;
+                self.c.f.check((self.c.f.cuEventRecord)(d2h_done, self.d2h_stream.ptr), "cuEventRecord")?;
+                Ok(())
+            })();
+            if let Err(e) = res {
+                let _ = self.sync_all();
+                return Err(e);
+            }
+            self.slots[slot].in_flight = true;
+            self.next_slot = 1 - slot;
+            Ok(Pending { slot, proteins: p })
+        }
+    }
+
+    /// Waits for an in-flight batch started by `begin` and returns its raw scores (proteins x terms).
+    pub fn finish(&mut self, pending: Pending) -> Result<Vec<f32>, String> {
+        let Pending { slot, proteins: p } = pending;
+        let terms16 = self.head_out.n_out as usize;
+        // SAFETY: `d2h_done` signals completion of the D2H copy into `slots[slot].h_scores`.
+        unsafe {
+            self.c.make_current()?;
+            let start = self.timers.then(Instant::now);
+            if self.slots[slot].in_flight {
+                let d2h_done = self.slots[slot].d2h_done.ptr;
+                self.slots[slot].in_flight = false;
+                self.c.f.check((self.c.f.cuEventSynchronize)(d2h_done), "cuEventSynchronize")?;
+            }
+            let scores = self.slots[slot].h_scores.slice(p * terms16);
+            let out: Vec<f32> = scores.chunks_exact(terms16).flat_map(|row| row[..self.terms].iter().copied()).collect();
+            if let Some(t) = start {
+                self.times[9] += t.elapsed().as_secs_f64();
+            }
+            Ok(out)
+        }
+    }
+
+    /// The scores (proteins x terms, before the ontology) of a batch. `tap` is given only when the intermediate
+    /// tensors are wanted (--dump): it sees "emb", every "layerNN", "final_ln" (tokens x width), "pooled" and "logits"
+    /// (one row per protein), as FP32.
+    pub fn forward(&mut self, b: &Batch, tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<Vec<f32>, String> {
+        if tap.is_none() {
+            let pending = self.begin(b)?;
+            return self.finish(pending);
+        }
+        let (t, s, p, r, win, tiles) = self.validate(b)?;
+        let terms16 = self.head_out.n_out as usize;
         // SAFETY: as in open; every buffer holds what the kernels are told to read and write (reserve)
         unsafe {
             self.c.make_current()?;
+            self.sync_all()?;
             self.reserve(t, p)?;
             let start = Instant::now();
-            self.c.upload(self.bufs[IDS], &b.ids)?;
-            self.c.upload(self.bufs[POS], &b.pos)?;
-            self.c.upload(self.bufs[WIN], &win)?;
-            self.c.upload(self.bufs[TOK_RES], &b.tok_res)?;
-            self.c.upload(self.bufs[TOK_W], &b.tok_w)?;
-            self.c.upload(self.bufs[RES], &b.res)?;
-            let tiles = attention_tiles(&win);
-            self.c.upload(self.bufs[TILES], &tiles)?;
-            self.tiles = tiles.len() / 2;
+            self.stage_and_upload(0, b, &win, &tiles)?;
+            self.h2d_stream.sync(&self.c.f, "upload")?;
             self.times[8] += start.elapsed().as_secs_f64();
-            // a tapped tensor: `rows` rows of the first `keep` of `cols` FP16 columns
-            let mut tap = |g: &mut Gpu, name: &str, buffer: usize, rows: usize, cols: usize, keep: usize| -> Result<(), String> {
-                if let Some(tap) = tap.as_mut() {
-                    let half: Vec<u16> = g.c.download(g.bufs[buffer], rows * cols)?;
-                    let x: Vec<f32> = half.chunks_exact(cols).flat_map(|row| row[..keep].iter().map(|&h| f16_value(h))).collect();
-                    tap(name, &x);
-                }
-                Ok(())
-            };
-            let bufs = self.bufs;
-            self.launch(EMBED, t, w, &[bufs[IDS], self.table, bufs[H]], &[t as u32, w as u32], None)?;
-            tap(self, "emb", H, t, w, w)?;
-            for i in 0..self.layers.len() {
-                let Layer { ln1, qkv, out, ln2, fc1, fc2 } = self.layers[i];
-                self.layernorm(H, &ln1, X, t, w, self.eps)?;
-                self.linear(X, &qkv, 0, None, QKV, t)?;
-                self.launch(ATTENTION, t, self.heads, &[bufs[QKV], bufs[POS], bufs[WIN], self.cos, self.sin, bufs[CTX], bufs[TILES]], &[t as u32, s as u32, w as u32, self.heads as u32], None)?;
-                self.linear(CTX, &out, 0, Some(H), H, t)?;
-                self.layernorm(H, &ln2, X, t, w, self.eps)?;
-                self.linear(X, &fc1, 1, None, FF, t)?;
-                self.linear(FF, &fc2, 0, Some(H), H, t)?;
-                tap(self, &format!("layer{i:02}"), H, t, w, w)?;
-            }
-            let (final_ln, head_ln, dense, out) = (self.final_ln, self.head_ln, self.head_dense, self.head_out);
-            self.layernorm(H, &final_ln, X, t, w, self.eps)?;
-            tap(self, "final_ln", X, t, w, w)?;
-            self.launch(BLEND, r, w, &[bufs[X], bufs[TOK_RES], bufs[TOK_W], bufs[HB]], &[t as u32, r as u32, w as u32], None)?;
-            self.launch(POOL, p, e, &[bufs[HB], bufs[RES], self.key, bufs[POOLED]], &[p as u32, w as u32, self.pool_heads as u32], None)?;
-            tap(self, "pooled", POOLED, p, e, e)?;
-            self.layernorm(POOLED, &head_ln, NORMED, p, e, 1e-5)?;
-            self.linear(NORMED, &dense, 2, None, HIDDEN, p)?;
-            self.linear(HIDDEN, &out, 0, None, LOGITS, p)?;
-            tap(self, "logits", LOGITS, p, terms16, self.terms)?;
-            self.launch(SIGMOID, p * terms16, 1, &[bufs[LOGITS], bufs[SCORES]], &[(p * terms16) as u32], None)?;
+            self.tiles = tiles.len() / 2;
+            self.run_pass(0, t, s, p, r, tap)?;
+            self.compute_stream.sync(&self.c.f, "forward")?;
             let start = Instant::now();
-            let scores: Vec<f32> = self.c.download(bufs[SCORES], p * terms16)?;
+            let scores: Vec<f32> = self.c.download(self.slots[0].dev[6], p * terms16)?;
             self.times[9] += start.elapsed().as_secs_f64();
             Ok(scores.chunks_exact(terms16).flat_map(|row| row[..self.terms].iter().copied()).collect())
         }
@@ -869,9 +1204,15 @@ unsafe fn load(c: &Ctx, set: usize, cc: (i32, i32)) -> Result<[[(Kernel, Ptr); 3
 }
 
 impl Drop for Gpu {
+    /// Synchronizes streams before field destructors free pinned host buffers, events, streams, and context.
     /// With FINCH_TIMERS: wall time per entry point (each kernel waited for), uploads and the scores' download.
     /// With FINCH_DEBUG: which kernels ran.
     fn drop(&mut self) {
+        // SAFETY: synchronize all streams while context is still alive before fields drop
+        unsafe {
+            let _ = self.c.make_current();
+            let _ = self.sync_all();
+        }
         if std::env::var_os("FINCH_DEBUG").is_some() {
             let list: Vec<String> = (0..8).map(|e| format!("{}: {}", ENTRIES[e], (0..3).filter(|&i| self.calls[e][i] > 0)
                 .map(|i| format!("{} x {}", FILES[self.kernels[e][i].0.file].0, self.calls[e][i])).collect::<Vec<_>>().join(", "))).collect();
