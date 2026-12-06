@@ -5,6 +5,8 @@
 //!
 //! Exit code 1 if a device gives wrong results or there is no device.
 #![allow(dead_code)]
+#[path = "../download.rs"]
+mod download;
 #[path = "../json.rs"]
 mod json;
 #[path = "../mapped.rs"]
@@ -17,6 +19,11 @@ mod ops;
 mod vk;
 #[path = "../weights.rs"]
 mod weights;
+
+fn fail(msg: &str) -> ! {
+    eprintln!("vkcheck: {msg}");
+    std::process::exit(1);
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
