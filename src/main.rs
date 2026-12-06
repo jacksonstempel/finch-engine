@@ -171,8 +171,15 @@ fn gaf_row(id: &str, go_id: &str, date: &str) -> String {
     .join("\t")
 }
 
-/// The table being written (FILE.partial until the run is over), removed when finch stops on an error.
-static PARTIAL: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+struct PartialState {
+    partial: PathBuf,
+    ckpt: Option<PathBuf>,
+}
+
+/// The table being written (FILE.partial until the run is over) and its checkpoint sidecar (when resumable).
+/// Removed when finch stops on an error before any protein is checkpointed; preserved once progress exists.
+static PARTIAL: std::sync::Mutex<Option<PartialState>> = std::sync::Mutex::new(None);
+static PARTIAL_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A message for people: "No such file or directory (os error 2)" without the system's error number.
 pub fn plain(msg: &str) -> String {
@@ -185,8 +192,13 @@ pub fn plain(msg: &str) -> String {
 fn fail(msg: &str) -> ! {
     let msg = plain(msg);
     eprintln!("finch: {msg}");
-    if let Some(p) = PARTIAL.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let _ = std::fs::remove_file(p);
+    if let Some(state) = PARTIAL.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if state.ckpt.is_none() || PARTIAL_DONE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            let _ = std::fs::remove_file(&state.partial);
+            if let Some(ckpt) = &state.ckpt {
+                let _ = std::fs::remove_file(ckpt);
+            }
+        }
     }
     if gui::ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
         std::panic::resume_unwind(Box::new(msg.to_string())) // the GUI's server reports it and goes on
@@ -1167,6 +1179,254 @@ fn read_input(inputs: &[String]) -> (Vec<String>, Vec<String>) {
     (ids, seqs)
 }
 
+struct CountingWriter<W> {
+    inner: W,
+    pos: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+const CKPT_PREFIX: &str = "finch-ckpt-1 ";
+
+fn partial_path(file: &Path) -> PathBuf {
+    let mut s = file.as_os_str().to_os_string();
+    s.push(".partial");
+    PathBuf::from(s)
+}
+
+fn ckpt_path(partial: &Path) -> PathBuf {
+    let mut s = partial.as_os_str().to_os_string();
+    s.push(".ckpt");
+    PathBuf::from(s)
+}
+
+/// Deterministic 128-bit FNV-1a fingerprint of a prediction run (inputs, model, format, report settings).
+fn run_fingerprint(ids: &[String], seqs: &[String], model_path: &Path, format: Format, report: &go::Report) -> String {
+    struct Fnv128(u128);
+    impl Fnv128 {
+        fn new() -> Self {
+            Self(0x6c62272e07bb0142_62b821756295c58d)
+        }
+        fn bytes(&mut self, b: &[u8]) {
+            for &x in b {
+                self.0 ^= x as u128;
+                self.0 = self.0.wrapping_mul(0x0000000001000000_000000000000013b);
+            }
+        }
+        fn u64(&mut self, v: u64) {
+            self.bytes(&v.to_le_bytes());
+        }
+        fn str(&mut self, s: &str) {
+            self.u64(s.len() as u64);
+            self.bytes(s.as_bytes());
+        }
+    }
+    let mut h = Fnv128::new();
+    h.str("finch-run-1");
+    h.u64(seqs.len() as u64);
+    for (id, seq) in ids.iter().zip(seqs) {
+        h.str(id);
+        h.str(seq);
+    }
+    let model_name = model_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    h.str(&model_name);
+    h.u64(std::fs::metadata(model_path).map_or(0, |m| m.len()));
+    h.u64(match format {
+        Format::Tsv => 1,
+        Format::Csv => 2,
+        Format::Json => 3,
+        Format::Jsonl => 4,
+        Format::Gaf => 5,
+    });
+    h.u64(report.top as u64);
+    let min_bits = if report.min_score == 0.0 { 0.0f32.to_bits() } else { report.min_score.to_bits() };
+    h.u64(min_bits as u64);
+    h.u64(u64::from(report.no_parents));
+    format!("{:032x}", h.0)
+}
+
+/// Byte offset immediately after the last `\n` in `path` (0 if there is no newline).
+fn last_newline_end(path: &Path, file_len: u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut pos = file_len;
+    let mut buf = vec![0u8; 64 * 1024];
+    while pos > 0 {
+        let step = pos.min(buf.len() as u64) as usize;
+        pos -= step as u64;
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        f.read_exact(&mut buf[..step]).ok()?;
+        if let Some(rel) = buf[..step].iter().rposition(|&b| b == b'\n') {
+            return Some(pos + rel as u64 + 1);
+        }
+    }
+    Some(0)
+}
+
+#[derive(Debug, PartialEq)]
+struct ResumeInfo {
+    done_count: usize,
+    partial_len: u64,
+    ckpt_valid_len: usize,
+    ckpt_needs_newline: bool,
+}
+
+/// Inspects an existing `FILE.partial` + `FILE.partial.ckpt` pair; returns `Some` iff the checkpoint matches
+/// `fingerprint` and records at least one completed contiguous protein (`0..done_count`).
+fn inspect_resume(partial: &Path, ckpt: &Path, fingerprint: &str, total: usize) -> Option<ResumeInfo> {
+    if !partial.is_file() || !ckpt.is_file() {
+        return None;
+    }
+    let partial_file_len = std::fs::metadata(partial).ok()?.len();
+    let ckpt_bytes = std::fs::read(ckpt).ok()?;
+    let ckpt_text = std::str::from_utf8(&ckpt_bytes).ok()?;
+    let (first_line, rest_offset) = match ckpt_text.find('\n') {
+        Some(i) => (&ckpt_text[..i], i + 1),
+        None => return None,
+    };
+    if first_line.trim_end_matches('\r') != format!("{CKPT_PREFIX}{fingerprint}") {
+        return None;
+    }
+    let mut done_count = 0usize;
+    let mut exact_offset: Option<u64> = None;
+    let mut ckpt_valid_len = rest_offset;
+    let mut ckpt_needs_newline = false;
+    let mut pos = rest_offset;
+    while pos < ckpt_text.len() {
+        let (line, next_pos, terminated) = match ckpt_text[pos..].find('\n') {
+            Some(rel) => (&ckpt_text[pos..pos + rel], pos + rel + 1, true),
+            None => (&ckpt_text[pos..], ckpt_text.len(), false),
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if terminated {
+                ckpt_valid_len = next_pos;
+                ckpt_needs_newline = false;
+            }
+            pos = next_pos;
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Ok(idx) = parts.next().unwrap_or("").parse::<usize>() else { break };
+        if idx != done_count || done_count >= total {
+            break;
+        }
+        match (parts.next(), parts.next()) {
+            (Some(off_str), None) => {
+                if !terminated {
+                    break;
+                }
+                let Ok(off) = off_str.parse::<u64>() else { break };
+                if off > partial_file_len {
+                    break;
+                }
+                exact_offset = Some(off);
+            }
+            (None, None) => {
+                exact_offset = None;
+            }
+            _ => break,
+        }
+        done_count += 1;
+        ckpt_valid_len = next_pos;
+        ckpt_needs_newline = !terminated;
+        pos = next_pos;
+    }
+    if done_count == 0 {
+        return None;
+    }
+    let partial_len = match exact_offset {
+        Some(off) => off,
+        None => last_newline_end(partial, partial_file_len)?,
+    };
+    if partial_len == 0 {
+        return None;
+    }
+    Some(ResumeInfo { done_count, partial_len, ckpt_valid_len, ckpt_needs_newline })
+}
+
+struct CheckpointWriter {
+    writer: std::io::BufWriter<std::fs::File>,
+}
+
+impl CheckpointWriter {
+    fn record(&mut self, index: usize, partial_pos: u64) {
+        written(writeln!(self.writer, "{index} {partial_pos}"));
+        written(self.writer.flush());
+        PARTIAL_DONE.store(index + 1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn write_table_row(out: &mut dyn Write, csv: bool, fields: &[&str]) {
+    let quote = |f: &str| if csv && f.contains([',', '"', '\n', '\r']) { format!("\"{}\"", f.replace('"', "\"\"")) } else { f.to_string() };
+    written(writeln!(out, "{}", fields.iter().map(|f| quote(f)).collect::<Vec<_>>().join(if csv { "," } else { "\t" })));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_protein(
+    m: &Model,
+    ontology: &go::Ontology,
+    report: &go::Report,
+    format: Format,
+    to_file: bool,
+    date: &str,
+    dump: Option<&Path>,
+    all_scores: Option<&mut Vec<f32>>,
+    out: &mut CountingWriter<Box<dyn Write>>,
+    p: usize,
+    id: &str,
+    len: usize,
+    s: Scores,
+) {
+    let csv = format == Format::Csv;
+    let json = matches!(format, Format::Json | Format::Jsonl);
+    let gaf = format == Format::Gaf;
+    let raw = s.raw;
+    let prop = ontology.propagate(&raw);
+    if let Some(d) = dump {
+        for (name, x) in [("pooled", &s.pooled), ("logits", &s.logits), ("raw", &raw), ("prop", &prop)] {
+            npy::write(&d.join(format!("s{p:02}.{name}.npy")), x, &[x.len()]).unwrap();
+        }
+    }
+    if let Some(all) = all_scores {
+        all.extend_from_slice(&prop);
+    }
+    if !to_file {
+        written(writeln!(out, ">{id}  {len} aa"));
+    }
+    let chosen = report.select(ontology, &prop, &raw);
+    if json {
+        // every protein, in the input's order, with its terms (perhaps none)
+        let jnum = |x: f32| if x.is_finite() { format!("{x:.4}") } else { "null".into() };
+        let terms: Vec<String> = chosen.iter().map(|&j| format!("{{\"go_id\":{},\"go_name\":{},\"score\":{},\"raw_score\":{}}}",
+            gui::json_str(&m.terms[j]), gui::json_str(&m.names[j]), jnum(prop[j]), jnum(raw[j]))).collect();
+        let sep = if format == Format::Json { if p == 0 { "\n" } else { ",\n" } } else { "" };
+        written(write!(out, "{sep}{{\"protein_id\":{},\"length\":{len},\"terms\":[{}]}}", gui::json_str(id), terms.join(",")));
+        if format == Format::Jsonl {
+            written(writeln!(out));
+        }
+    }
+    for j in chosen.into_iter().filter(|_| !json) {
+        if gaf {
+            written(writeln!(out, "{}", gaf_row(id, &m.terms[j], date)));
+        } else if to_file {
+            write_table_row(out, csv, &[id, &m.terms[j], &m.names[j], &format!("{:.4}", prop[j]), &format!("{:.4}", raw[j])]);
+        } else {
+            written(writeln!(out, "{:.3}  {}  {}", prop[j], m.terms[j], m.names[j]));
+        }
+    }
+    written(out.flush());
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(String::as_str) == Some("gui") || (argv.is_empty() && cfg!(windows)) {
@@ -1211,63 +1471,132 @@ fn main() {
     if builtin && !args.more.is_empty() {
         fail(&format!("unexpected argument {}", args.more[0]));
     }
-    let (ids, seqs) = if builtin { (Vec::new(), Vec::new()) } else { read_input(&[&[command.clone()][..], &args.more].concat()) };
+    let streaming_stdin = !builtin && command == "-" && args.more.is_empty();
+    let inputs: Vec<String> = if builtin || streaming_stdin { Vec::new() } else { [&[command.clone()][..], &args.more].concat() };
+    let (ids, seqs) = if builtin || streaming_stdin { (Vec::new(), Vec::new()) } else { read_input(&inputs) };
     // the table: FILE.partial while the run goes on, FILE when it is over (a run that was stopped leaves no FILE)
     let format = args.format.or_else(|| args.out.as_ref().and_then(|p| p.extension()).and_then(|e| Format::parse(&e.to_string_lossy())))
         .unwrap_or(Format::Tsv);
     let csv = format == Format::Csv;
     let json = matches!(format, Format::Json | Format::Jsonl);
     let gaf = format == Format::Gaf;
+    let to_file = args.out.is_some() || args.format.is_some(); // a table (--format alone: to the standard output)
+    let report = go::Report {
+        top: args.top.unwrap_or(if to_file { usize::MAX } else { 20 }),
+        min_score: args.min_score.unwrap_or(if args.no_parents { 0.5 } else if to_file { 0.01 } else { 0.0 }),
+        no_parents: args.no_parents,
+    };
     // a device or pipe (/dev/null, /dev/stdout, a named pipe) is written as it is, with no .partial
     let special = |p: &Path| std::fs::metadata(p).is_ok_and(|m| !m.is_file() && !m.is_dir());
     let file = args.out.clone().filter(|p| p.as_os_str() != "-" && !builtin);
-    let mut out: Box<dyn Write> = match &file {
-        Some(p) if p.is_dir() => fail(&format!("{} is a folder; give a file name", p.display())),
-        Some(p) if special(p) => Box::new(std::io::BufWriter::new(
-            std::fs::OpenOptions::new().write(true).open(p).unwrap_or_else(|e| fail(&format!("{}: {e}", p.display()))))),
-        Some(p) => {
-            let mut partial = p.clone().into_os_string();
-            partial.push(".partial");
-            let f = std::fs::File::create(&partial).unwrap_or_else(|e| fail(&format!("{}: {e}", p.display())));
-            *PARTIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(partial));
-            Box::new(std::io::BufWriter::new(f))
+    if let Some(p) = &file {
+        if p.is_dir() {
+            fail(&format!("{} is a folder; give a file name", p.display()));
         }
-        None => Box::new(std::io::stdout().lock()),
+    }
+    let can_resume = !builtin && !streaming_stdin && !seqs.is_empty() && !inputs.iter().any(|x| x == "-")
+        && file.as_deref().is_some_and(|p| !special(p)) && format != Format::Json
+        && args.dump.is_none() && args.scores.is_none();
+    let model_path = can_resume.then(|| find_model(args.model.as_deref()));
+
+    let mut resumed_done = 0usize;
+    let mut ckpt: Option<CheckpointWriter> = None;
+    let mut out: CountingWriter<Box<dyn Write>> = match &file {
+        Some(p) if special(p) => CountingWriter {
+            inner: Box::new(std::io::BufWriter::new(
+                std::fs::OpenOptions::new().write(true).open(p).unwrap_or_else(|e| fail(&format!("{}: {e}", p.display()))))),
+            pos: 0,
+        },
+        Some(p) if can_resume => {
+            let partial = partial_path(p);
+            let ckpt_p = ckpt_path(&partial);
+            let fp = run_fingerprint(&ids, &seqs, model_path.as_ref().unwrap(), format, &report);
+            if let Some(info) = inspect_resume(&partial, &ckpt_p, &fp, seqs.len()) {
+                let pf = std::fs::OpenOptions::new().write(true).open(&partial)
+                    .unwrap_or_else(|e| fail(&format!("{}: {e}", partial.display())));
+                pf.set_len(info.partial_len).unwrap_or_else(|e| fail(&format!("{}: {e}", partial.display())));
+                drop(pf);
+                let pf = std::fs::OpenOptions::new().append(true).open(&partial)
+                    .unwrap_or_else(|e| fail(&format!("{}: {e}", partial.display())));
+                let cf = std::fs::OpenOptions::new().write(true).open(&ckpt_p)
+                    .unwrap_or_else(|e| fail(&format!("{}: {e}", ckpt_p.display())));
+                cf.set_len(info.ckpt_valid_len as u64).unwrap_or_else(|e| fail(&format!("{}: {e}", ckpt_p.display())));
+                drop(cf);
+                let mut cf = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(&ckpt_p)
+                    .unwrap_or_else(|e| fail(&format!("{}: {e}", ckpt_p.display()))));
+                if info.ckpt_needs_newline {
+                    written(cf.write_all(b"\n"));
+                    written(cf.flush());
+                }
+                PARTIAL_DONE.store(info.done_count, std::sync::atomic::Ordering::SeqCst);
+                *PARTIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(PartialState { partial: partial.clone(), ckpt: Some(ckpt_p) });
+                eprintln!("resuming from protein {} of {} (delete {} to start fresh)", info.done_count, seqs.len(), partial.display());
+                resumed_done = info.done_count;
+                ckpt = Some(CheckpointWriter { writer: cf });
+                CountingWriter { inner: Box::new(std::io::BufWriter::new(pf)), pos: info.partial_len }
+            } else {
+                let pf = std::fs::File::create(&partial).unwrap_or_else(|e| fail(&format!("{}: {e}", p.display())));
+                let mut cf = std::io::BufWriter::new(std::fs::File::create(&ckpt_p).unwrap_or_else(|e| fail(&format!("{}: {e}", p.display()))));
+                written(writeln!(cf, "{CKPT_PREFIX}{fp}"));
+                written(cf.flush());
+                PARTIAL_DONE.store(0, std::sync::atomic::Ordering::SeqCst);
+                *PARTIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(PartialState { partial, ckpt: Some(ckpt_p) });
+                ckpt = Some(CheckpointWriter { writer: cf });
+                CountingWriter { inner: Box::new(std::io::BufWriter::new(pf)), pos: 0 }
+            }
+        }
+        Some(p) => {
+            let partial = partial_path(p);
+            let f = std::fs::File::create(&partial).unwrap_or_else(|e| fail(&format!("{}: {e}", p.display())));
+            PARTIAL_DONE.store(0, std::sync::atomic::Ordering::SeqCst);
+            *PARTIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(PartialState { partial, ckpt: None });
+            CountingWriter { inner: Box::new(std::io::BufWriter::new(f)), pos: 0 }
+        }
+        None => CountingWriter { inner: Box::new(std::io::stdout().lock()), pos: 0 },
     };
-    let row = |out: &mut Box<dyn Write>, fields: &[&str]| {
-        let quote = |f: &str| if csv && f.contains([',', '"', '\n', '\r']) { format!("\"{}\"", f.replace('"', "\"\"")) } else { f.to_string() };
-        written(writeln!(out, "{}", fields.iter().map(|f| quote(f)).collect::<Vec<_>>().join(if csv { "," } else { "\t" })));
-    };
-    let finish = |out: Box<dyn Write>| {
+    let finish = |out: CountingWriter<Box<dyn Write>>, ckpt: Option<CheckpointWriter>| {
         drop(out);
-        let partial = PARTIAL.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let (Some(p), Some(partial)) = (&file, partial) {
-            if let Err(e) = std::fs::rename(&partial, p) {
-                fail(&format!("{}: {e} (completed output left in {})", p.display(), partial.display()));
+        drop(ckpt);
+        let state = PARTIAL.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let (Some(p), Some(state)) = (&file, state) {
+            if let Err(e) = std::fs::rename(&state.partial, p) {
+                fail(&format!("{}: {e} (completed output left in {})", p.display(), state.partial.display()));
+            }
+            if let Some(ckpt_p) = state.ckpt {
+                let _ = std::fs::remove_file(ckpt_p);
             }
         }
     };
-    let to_file = args.out.is_some() || args.format.is_some(); // a table (--format alone: to the standard output)
-    if to_file && !builtin && !json {
-        if gaf {
-            written(write_gaf_header(&mut out));
-        } else {
-            row(&mut out, &["protein_id", "go_id", "go_name", "score", "raw_score"]);
+    if resumed_done == 0 {
+        if to_file && !builtin && !json {
+            if gaf {
+                written(write_gaf_header(&mut out));
+            } else {
+                write_table_row(&mut out, csv, &["protein_id", "go_id", "go_name", "score", "raw_score"]);
+            }
+            if ckpt.is_some() {
+                written(out.flush());
+            }
+        }
+        if format == Format::Json && !builtin {
+            written(write!(out, "["));
         }
     }
-    if format == Format::Json && !builtin {
-        written(write!(out, "["));
-    }
-    if !builtin && seqs.is_empty() {
+    if !builtin && !streaming_stdin && seqs.is_empty() {
         eprintln!("no sequences");
         if format == Format::Json {
             written(writeln!(out, "]"));
         }
         written(out.flush());
-        finish(out);
+        finish(out, ckpt);
         exit(0);
     }
-    let path = find_model(args.model.as_deref());
+    if !builtin && !streaming_stdin && resumed_done == seqs.len() {
+        written(out.flush());
+        finish(out, ckpt);
+        exit(0);
+    }
+    let path = model_path.unwrap_or_else(|| find_model(args.model.as_deref()));
     let t0 = Instant::now();
     let m = Arc::new(Model::load(&path).unwrap_or_else(|e| fail(&e)));
     let t1 = Instant::now();
@@ -1317,75 +1646,133 @@ fn main() {
     }
 
     let ontology = go::Ontology::new(&m).unwrap_or_else(|e| fail(&e));
-    let report = go::Report {
-        top: args.top.unwrap_or(if to_file { usize::MAX } else { 20 }),
-        min_score: args.min_score.unwrap_or(if args.no_parents { 0.5 } else if to_file { 0.01 } else { 0.0 }),
-        no_parents: args.no_parents,
-    };
-    let (total, residues): (usize, usize) = (seqs.len(), seqs.iter().map(|s| s.chars().count()).sum());
-    let start = Instant::now();
-    let (mut done, mut done_residues, mut shown) = (0usize, 0usize, Instant::now());
     let date = gaf.then(gaf_date).unwrap_or_default();
     let mut all: Vec<f32> = Vec::new();
-    run(&m, &mut dev, &seqs, budget, args.dump.as_deref(), &mut |p, s| {
-        let raw = s.raw;
-        let prop = ontology.propagate(&raw);
-        if let Some(d) = &args.dump {
-            for (name, x) in [("pooled", &s.pooled), ("logits", &s.logits), ("raw", &raw), ("prop", &prop)] {
-                npy::write(&d.join(format!("s{p:02}.{name}.npy")), x, &[x.len()]).unwrap();
+    let start = Instant::now();
+
+    if streaming_stdin {
+        let mut raw_stdin = std::io::stdin().lock();
+        let mut head = [0u8; 2];
+        let mut head_len = 0usize;
+        while head_len < 2 {
+            let n = std::io::Read::read(&mut raw_stdin, &mut head[head_len..head_len + 1])
+                .unwrap_or_else(|e| fail(&format!("-: {e}")));
+            if n == 0 {
+                break;
+            }
+            head_len += n;
+            if head_len == 1 && head[0] != 0x1f {
+                break;
             }
         }
-        if args.scores.is_some() {
-            all.extend_from_slice(&prop);
+        let boxed_reader: Box<dyn std::io::BufRead> = if head_len == 2 && gzip::is_gzip(&head) {
+            let mut compressed = head.to_vec();
+            std::io::Read::read_to_end(&mut raw_stdin, &mut compressed)
+                .unwrap_or_else(|e| fail(&format!("-: {e}")));
+            let plain = gzip::gunzip(&compressed, None).unwrap_or_else(|e| fail(&format!("-: {e}")));
+            Box::new(std::io::Cursor::new(plain))
+        } else {
+            let chained = std::io::Read::chain(std::io::Cursor::new(head[..head_len].to_vec()), raw_stdin);
+            Box::new(std::io::BufReader::new(chained))
+        };
+        let mut reader = seq::StreamReader::new(boxed_reader);
+        let (mut emitted, mut done_residues, mut shown) = (0usize, 0usize, Instant::now());
+        loop {
+            let batch = reader.next_batch(m.window, budget).unwrap_or_else(|e| fail(&format!("-: {e}")));
+            let Some(records) = batch else { break };
+            let batch_ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+            let batch_seqs: Vec<String> = records.into_iter().map(|r| r.seq).collect();
+            let base = emitted;
+            run(&m, &mut dev, &batch_seqs, budget, args.dump.as_deref(), &mut |local_p, s| {
+                let p = base + local_p;
+                let len = batch_seqs[local_p].chars().count();
+                emit_protein(&m, &ontology, &report, format, to_file, &date, args.dump.as_deref(),
+                             args.scores.is_some().then_some(&mut all), &mut out, p, &batch_ids[local_p], len, s);
+                emitted += 1;
+                done_residues += len;
+                if shown.elapsed().as_secs_f64() > 2.0 {
+                    let el = start.elapsed().as_secs_f64();
+                    eprintln!("{emitted} proteins, {done_residues} residues, {el:.0} s");
+                    shown = Instant::now();
+                }
+            });
         }
-        let len = seqs[p].chars().count();
-        if !to_file {
-            written(writeln!(out, ">{}  {} aa", ids[p], len));
+        let fmt_names = |v: &[String], count: usize| format!("{}{}", v[..v.len().min(3)].join(", "), if count > 3 { ", ..." } else { "" });
+        if emitted == 0 {
+            if reader.stats.nucleotide_count > 0 {
+                fail("-: DNA or RNA: finch takes protein sequences");
+            }
+            if reader.stats.empty_count > 0 {
+                let n = reader.stats.empty_count;
+                let names = fmt_names(&reader.stats.empty_sample, n);
+                fail(&format!("-: no protein sequences ({} without amino-acid letters: {names})", if n == 1 { "the one".to_string() } else { format!("all {n}") }));
+            }
+            eprintln!("no sequences");
+            if format == Format::Json {
+                written(writeln!(out, "]"));
+            }
+            written(out.flush());
+            finish(out, ckpt);
+            exit(0);
         }
-        let chosen = report.select(&ontology, &prop, &raw);
-        if json {
-            // every protein, in the input's order, with its terms (perhaps none)
-            let jnum = |x: f32| if x.is_finite() { format!("{x:.4}") } else { "null".into() };
-            let terms: Vec<String> = chosen.iter().map(|&j| format!("{{\"go_id\":{},\"go_name\":{},\"score\":{},\"raw_score\":{}}}",
-                gui::json_str(&m.terms[j]), gui::json_str(&m.names[j]), jnum(prop[j]), jnum(raw[j]))).collect();
-            let sep = if format == Format::Json { if p == 0 { "\n" } else { ",\n" } } else { "" };
-            written(write!(out, "{sep}{{\"protein_id\":{},\"length\":{len},\"terms\":[{}]}}", gui::json_str(&ids[p]), terms.join(",")));
-            if format == Format::Jsonl {
-                written(writeln!(out));
+        for (n, sample, kind) in [
+            (reader.stats.empty_count, &reader.stats.empty_sample, "empty"),
+            (reader.stats.nucleotide_count, &reader.stats.nucleotide_sample, "DNA/RNA"),
+        ] {
+            if n > 0 {
+                eprintln!("skipping {n} {kind} sequence{} ({})", if n == 1 { "" } else { "s" }, fmt_names(sample, n));
             }
         }
-        for j in chosen.into_iter().filter(|_| !json) {
-            if gaf {
-                written(writeln!(out, "{}", gaf_row(&ids[p], &m.terms[j], &date)));
-            } else if to_file {
-                row(&mut out, &[&ids[p], &m.terms[j], &m.names[j], &format!("{:.4}", prop[j]), &format!("{:.4}", raw[j])]);
-            } else {
-                written(writeln!(out, "{:.3}  {}  {}", prop[j], m.terms[j], m.names[j]));
+        if let (n @ 1.., Some(first)) = (reader.stats.odd_count, reader.stats.odd_first.as_deref()) {
+            eprintln!("note: {n} sequence{} contain{} characters other than letters (the first: {first}), read as unknown residues",
+                      if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" });
+        }
+        let s = start.elapsed().as_secs_f64();
+        if let Some(path) = &args.scores {
+            npy::write(path, &all, &[emitted, m.terms.len()]).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        }
+        if emitted > 1 {
+            eprintln!("{emitted} proteins, {done_residues} residues in {s:.2} s on {}: {:.1} proteins/s, {:.0} residues/s ({startup})",
+                      dev.name, emitted as f64 / s, done_residues as f64 / s);
+        }
+    } else {
+        let (total, residues): (usize, usize) = (seqs.len(), seqs.iter().map(|s| s.chars().count()).sum());
+        let resumed_residues: usize = seqs[..resumed_done].iter().map(|s| s.chars().count()).sum();
+        let (mut done, mut done_residues, mut shown) = (resumed_done, resumed_residues, Instant::now());
+        run(&m, &mut dev, &seqs[resumed_done..], budget, args.dump.as_deref(), &mut |local_p, s| {
+            let p = resumed_done + local_p;
+            let len = seqs[p].chars().count();
+            emit_protein(&m, &ontology, &report, format, to_file, &date, args.dump.as_deref(),
+                         args.scores.is_some().then_some(&mut all), &mut out, p, &ids[p], len, s);
+            if let Some(c) = &mut ckpt {
+                c.record(p, out.pos);
             }
+            done += 1;
+            done_residues += len;
+            if total > 1 && (shown.elapsed().as_secs_f64() > 2.0 || done == total) {
+                let el = start.elapsed().as_secs_f64();
+                let new_residues = done_residues - resumed_residues;
+                eprintln!("{done} of {total} proteins, {:.0} s, about {:.0} s left", el, el * (residues - done_residues) as f64 / new_residues.max(1) as f64);
+                shown = Instant::now();
+            }
+        });
+        let s = start.elapsed().as_secs_f64();
+        if let Some(path) = &args.scores {
+            npy::write(path, &all, &[total, m.terms.len()]).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         }
-        written(out.flush());
-        done += 1;
-        done_residues += len;
-        if total > 1 && (shown.elapsed().as_secs_f64() > 2.0 || done == total) {
-            let el = start.elapsed().as_secs_f64();
-            eprintln!("{done} of {total} proteins, {:.0} s, about {:.0} s left", el, el * (residues - done_residues) as f64 / done_residues.max(1) as f64);
-            shown = Instant::now();
+        if total > 1 {
+            let ran_proteins = total - resumed_done;
+            let ran_residues = residues - resumed_residues;
+            eprintln!("{ran_proteins} proteins, {ran_residues} residues in {s:.2} s on {}: {:.1} proteins/s, {:.0} residues/s ({startup})",
+                      dev.name, ran_proteins as f64 / s, ran_residues as f64 / s);
         }
-    });
-    let s = start.elapsed().as_secs_f64();
-    if let Some(path) = &args.scores {
-        npy::write(path, &all, &[total, m.terms.len()]).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-    }
-    if total > 1 {
-        eprintln!("{total} proteins, {residues} residues in {s:.2} s on {}: {:.1} proteins/s, {:.0} residues/s ({startup})",
-                  dev.name, total as f64 / s, residues as f64 / s);
     }
     timer::report();
     if format == Format::Json {
         written(writeln!(out, "\n]"));
     }
     written(out.flush());
-    finish(out);
+    finish(out, ckpt);
     // the card's memory and context, the worker threads and the mapped weights go with the process; their teardown
     // would only cost time (a GPU device prints its timers and kernel counts when closed: then it is closed)
     if std::env::var_os("FINCH_TIMERS").is_none() && std::env::var_os("FINCH_DEBUG").is_none() {
@@ -1488,5 +1875,63 @@ mod tests {
         assert!(m.get("width").and_then(json::Json::num).unwrap_or(0.0) > 0.0);
         assert!(m.get("layers").and_then(json::Json::num).unwrap_or(0.0) > 0.0);
         assert!(m.get("terms").and_then(json::Json::num).unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn fingerprint_changes_on_any_run_setting() {
+        let model = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"));
+        let ids = vec!["p0".to_string(), "p1".to_string()];
+        let seqs = vec!["MKTAY".to_string(), "MVLSP".to_string()];
+        let rep = go::Report { top: usize::MAX, min_score: 0.01, no_parents: false };
+        let base = run_fingerprint(&ids, &seqs, model, Format::Tsv, &rep);
+        assert_eq!(base.len(), 32);
+        assert_eq!(base, run_fingerprint(&ids, &seqs, model, Format::Tsv, &rep));
+        // changing any input or option changes the fingerprint
+        assert_ne!(base, run_fingerprint(&ids, &["MKTAY".into(), "MVLSQ".into()], model, Format::Tsv, &rep));
+        assert_ne!(base, run_fingerprint(&["p0".into(), "p2".into()], &seqs, model, Format::Tsv, &rep));
+        assert_ne!(base, run_fingerprint(&ids, &seqs, Path::new("other.safetensors"), Format::Tsv, &rep));
+        assert_ne!(base, run_fingerprint(&ids, &seqs, model, Format::Csv, &rep));
+        assert_ne!(base, run_fingerprint(&ids, &seqs, model, Format::Tsv, &go::Report { top: 10, ..rep }));
+        assert_ne!(base, run_fingerprint(&ids, &seqs, model, Format::Tsv, &go::Report { min_score: 0.5, ..rep }));
+        assert_ne!(base, run_fingerprint(&ids, &seqs, model, Format::Tsv, &go::Report { no_parents: true, ..rep }));
+    }
+
+    #[test]
+    fn inspect_resume_handles_offsets_torn_lines_and_mismatches() {
+        let dir = std::env::temp_dir().join(format!("finch-ckpt-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let partial = dir.join("out.tsv.partial");
+        let ckpt = ckpt_path(&partial);
+        let fp = "0123456789abcdef0123456789abcdef";
+
+        // 1. Exact offset mode truncates uncommitted extra rows and torn ckpt lines
+        let header_and_p0 = "protein_id\tgo_id\tgo_name\tscore\traw_score\np0\tGO:1\tx\t0.5\t0.5\n";
+        let uncommitted = "p1\tGO:2\ty\t0.4\t0.4\np1\tGO:3";
+        std::fs::write(&partial, format!("{header_and_p0}{uncommitted}")).unwrap();
+        let valid_ckpt = format!("{CKPT_PREFIX}{fp}\n0 {}\n", header_and_p0.len());
+        std::fs::write(&ckpt, format!("{valid_ckpt}1 999")).unwrap(); // torn trailing ckpt line (no \n)
+        let info = inspect_resume(&partial, &ckpt, fp, 4).unwrap();
+        assert_eq!(info.done_count, 1);
+        assert_eq!(info.partial_len, header_and_p0.len() as u64);
+        assert_eq!(info.ckpt_valid_len, valid_ckpt.len());
+        assert!(!info.ckpt_needs_newline);
+
+        // 2. Bare <protein_index> mode truncates torn trailing line after last \n
+        std::fs::write(&partial, format!("{header_and_p0}torn_line_no_nl")).unwrap();
+        std::fs::write(&ckpt, format!("{CKPT_PREFIX}{fp}\n0\n")).unwrap();
+        let info = inspect_resume(&partial, &ckpt, fp, 4).unwrap();
+        assert_eq!(info.done_count, 1);
+        assert_eq!(info.partial_len, header_and_p0.len() as u64);
+
+        // 3. Mismatched fingerprint returns None
+        assert!(inspect_resume(&partial, &ckpt, "ffffffffffffffffffffffffffffffff", 4).is_none());
+
+        // 4. Non-contiguous index stops at highest contiguous count
+        std::fs::write(&ckpt, format!("{CKPT_PREFIX}{fp}\n0\n2\n")).unwrap();
+        let info = inspect_resume(&partial, &ckpt, fp, 4).unwrap();
+        assert_eq!(info.done_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

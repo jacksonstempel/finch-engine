@@ -98,43 +98,26 @@ pub struct Skipped {
     pub nucleotide: Vec<String>, // DNA or RNA
 }
 
+/// Whether a cleaned sequence contains at least one standard amino-acid letter.
+pub fn has_amino_acid(seq: &str) -> bool {
+    seq.chars().any(|c| "ACDEFGHIKLMNPQRSTVWY".contains(c))
+}
+
 /// A DNA or RNA sequence: at least 20 letters, 90% of them A, C, G, T, U or N, with at least three of the four bases
 /// at 5% or more each (so that a low-complexity protein, poly-N or poly-A, is not taken for one).
-fn nucleotide(seq: &str) -> bool {
+pub fn is_nucleotide(seq: &str) -> bool {
     let n = seq.chars().count();
     let count = |set: &str| seq.chars().filter(|c| set.contains(*c)).count();
     let bases = ["A", "C", "G", "TU"].iter().filter(|b| count(b) * 20 >= n).count();
     n >= 20 && count("ACGTUN") * 10 >= n * 9 && bases >= 3
 }
 
-/// The proteins to predict from the records of a FASTA text: sequences cleaned (`clean`); empty ones (no amino-acid
-/// letter) and DNA/RNA left out; repeated ids made unique (the second "a" becomes "a_2"). An error if one is longer
-/// than MAX_RESIDUES, or if every sequence is DNA/RNA; no proteins at all is not an error (an empty input).
-pub fn proteins(records: Vec<Record>) -> Result<(Vec<Record>, Skipped), String> {
-    let total = records.len();
-    let mut skipped = Skipped::default();
-    let mut out = Vec::new();
-    for r in records {
-        let seq = clean(&r.seq);
-        if !seq.chars().any(|c| "ACDEFGHIKLMNPQRSTVWY".contains(c)) {
-            skipped.empty.push(r.id);
-        } else if nucleotide(&seq) {
-            skipped.nucleotide.push(r.id);
-        } else {
-            out.push(Record { seq, ..r });
-        }
-    }
-    if out.is_empty() && !skipped.nucleotide.is_empty() {
-        return Err("DNA or RNA: finch takes protein sequences".to_string());
-    }
-    if let Some(r) = out.iter().find(|r| r.seq.chars().count() > MAX_RESIDUES) {
-        let why = if r.id == "query" && total == 1 { " (a text without '>' headers is read as one sequence)" } else { "" };
-        return Err(format!("{} has {} residues; finch takes proteins of at most {MAX_RESIDUES}{why}", r.id, r.seq.chars().count()));
-    }
+/// Make repeated record ids unique (the second "a" becomes "a_2"), without taking an id already present.
+fn dedup_ids(records: &mut [Record]) {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let taken: std::collections::HashSet<String> = out.iter().map(|r| r.id.clone()).collect();
+    let taken: std::collections::HashSet<String> = records.iter().map(|r| r.id.clone()).collect();
     let mut next_k: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for r in &mut out {
+    for r in records {
         if !seen.insert(r.id.clone()) {
             let k = next_k.entry(r.id.clone()).or_insert(2);
             let id = loop {
@@ -148,7 +131,269 @@ pub fn proteins(records: Vec<Record>) -> Result<(Vec<Record>, Skipped), String> 
             r.id = id;
         }
     }
+}
+
+/// The proteins to predict from the records of a FASTA text: sequences cleaned (`clean`); empty ones (no amino-acid
+/// letter) and DNA/RNA left out; repeated ids made unique (the second "a" becomes "a_2"). An error if one is longer
+/// than MAX_RESIDUES, or if every sequence is DNA/RNA; no proteins at all is not an error (an empty input).
+pub fn proteins(records: Vec<Record>) -> Result<(Vec<Record>, Skipped), String> {
+    let total = records.len();
+    let mut skipped = Skipped::default();
+    let mut out = Vec::new();
+    for r in records {
+        let seq = clean(&r.seq);
+        if !has_amino_acid(&seq) {
+            skipped.empty.push(r.id);
+        } else if is_nucleotide(&seq) {
+            skipped.nucleotide.push(r.id);
+        } else {
+            out.push(Record { seq, ..r });
+        }
+    }
+    if out.is_empty() && !skipped.nucleotide.is_empty() {
+        return Err("DNA or RNA: finch takes protein sequences".to_string());
+    }
+    if let Some(r) = out.iter().find(|r| r.seq.chars().count() > MAX_RESIDUES) {
+        let why = if r.id == "query" && total == 1 { " (a text without '>' headers is read as one sequence)" } else { "" };
+        return Err(format!("{} has {} residues; finch takes proteins of at most {MAX_RESIDUES}{why}", r.id, r.seq.chars().count()));
+    }
+    dedup_ids(&mut out);
     Ok((out, skipped))
+}
+
+/// Summary of records skipped or flagged while streaming FASTA lazily from a reader (`StreamReader`).
+#[derive(Debug, Default)]
+pub struct StreamStats {
+    pub empty_count: usize,
+    pub empty_sample: Vec<String>,
+    pub nucleotide_count: usize,
+    pub nucleotide_sample: Vec<String>,
+    pub odd_count: usize,
+    pub odd_first: Option<String>,
+}
+
+enum StreamMode {
+    Start,
+    Fasta,
+    NonFasta(String),
+}
+
+/// Lazy streaming FASTA reader for `finch -`: yields batches of cleaned, validated proteins in constant RAM.
+///
+/// A batch flushes when:
+/// - a blank line arrives while at least one complete sequence is buffered (interactive request boundary),
+/// - accumulated window tokens reach `budget` (constant-RAM streaming of arbitrarily large Unix pipes), or
+/// - EOF is reached (also handles bare sequences without '>' headers and UniProt/GenBank flat entries).
+pub struct StreamReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+    pending: std::collections::VecDeque<String>,
+    first_chunk: bool,
+    mode: StreamMode,
+    current: Option<Record>,
+    record_count: usize,
+    ready: Vec<Record>,
+    ready_tokens: usize,
+    eof: bool,
+    pub stats: StreamStats,
+}
+
+impl<R: std::io::BufRead> StreamReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: Vec::with_capacity(4096),
+            pending: std::collections::VecDeque::new(),
+            first_chunk: true,
+            mode: StreamMode::Start,
+            current: None,
+            record_count: 0,
+            ready: Vec::new(),
+            ready_tokens: 0,
+            eof: false,
+            stats: StreamStats::default(),
+        }
+    }
+
+    fn make_record(&mut self, header: &str) -> Record {
+        let id = header.split_whitespace().next().map(str::to_string).unwrap_or_else(|| format!("seq{}", self.record_count));
+        self.record_count += 1;
+        Record { id, header: header.to_string(), seq: String::new() }
+    }
+
+    fn push_cleaned(&mut self, r: Record, window: usize) -> Result<(), String> {
+        let seq = clean(&r.seq);
+        if !has_amino_acid(&seq) {
+            self.stats.empty_count += 1;
+            if self.stats.empty_sample.len() < 4 {
+                self.stats.empty_sample.push(r.id);
+            }
+        } else if is_nucleotide(&seq) {
+            self.stats.nucleotide_count += 1;
+            if self.stats.nucleotide_sample.len() < 4 {
+                self.stats.nucleotide_sample.push(r.id);
+            }
+        } else {
+            let len = seq.chars().count();
+            if len > MAX_RESIDUES {
+                return Err(format!("{} has {len} residues; finch takes proteins of at most {MAX_RESIDUES}", r.id));
+            }
+            if seq.chars().any(|c| !c.is_alphabetic()) {
+                self.stats.odd_count += 1;
+                if self.stats.odd_first.is_none() {
+                    self.stats.odd_first = Some(r.id.clone());
+                }
+            }
+            let tokens: usize = windows(len, window).iter().map(|&(_, s)| s + 2).sum();
+            self.ready_tokens += tokens;
+            self.ready.push(Record { seq, ..r });
+        }
+        Ok(())
+    }
+
+    fn take_ready(&mut self) -> Vec<Record> {
+        let mut out = std::mem::take(&mut self.ready);
+        self.ready_tokens = 0;
+        dedup_ids(&mut out);
+        out
+    }
+
+    /// Reads the next raw line (handling UTF-8 BOM, Latin-1 fallback, CRLF, and lone CR). Returns `Ok(None)` at EOF.
+    fn next_line(&mut self) -> Result<Option<String>, String> {
+        if let Some(line) = self.pending.pop_front() {
+            return Ok(Some(line));
+        }
+        if self.eof {
+            return Ok(None);
+        }
+        self.buf.clear();
+        let n = self.reader.read_until(b'\n', &mut self.buf).map_err(|e| format!("standard input: {e}"))?;
+        if n == 0 {
+            self.eof = true;
+            return Ok(None);
+        }
+        let mut slice: &[u8] = &self.buf;
+        if self.first_chunk {
+            self.first_chunk = false;
+            if slice.starts_with(&[0x1f, 0x8b]) {
+                return Err("a gzip-compressed file: unzip it first".to_string());
+            }
+            if let Some(rest) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                slice = rest;
+            }
+        }
+        if slice.contains(&0) {
+            return Err("not a text file; give a plain FASTA file".to_string());
+        }
+        if slice.ends_with(b"\n") {
+            slice = &slice[..slice.len() - 1];
+        }
+        if slice.ends_with(b"\r") {
+            slice = &slice[..slice.len() - 1];
+        }
+        let line = match std::str::from_utf8(slice) {
+            Ok(s) => s.to_string(),
+            Err(_) => slice.iter().map(|&b| b as char).collect(),
+        };
+        if line.contains('\r') {
+            let mut parts = line.split('\r');
+            let first = parts.next().unwrap_or("").to_string();
+            for p in parts {
+                self.pending.push_back(p.to_string());
+            }
+            return Ok(Some(first));
+        }
+        Ok(Some(line))
+    }
+
+    /// Returns the next batch of cleaned, validated proteins, or `Ok(None)` when the stream reaches EOF.
+    pub fn next_batch(&mut self, window: usize, budget: usize) -> Result<Option<Vec<Record>>, String> {
+        let budget = budget.max(1);
+        loop {
+            let Some(raw_line) = self.next_line()? else {
+                // EOF
+                match std::mem::replace(&mut self.mode, StreamMode::Start) {
+                    StreamMode::Start => return Ok(None),
+                    StreamMode::NonFasta(text) => {
+                        let recs = read_records(&text)?;
+                        let (out, skipped) = proteins(recs)?;
+                        self.stats.empty_count += skipped.empty.len();
+                        for id in skipped.empty {
+                            if self.stats.empty_sample.len() < 4 {
+                                self.stats.empty_sample.push(id);
+                            }
+                        }
+                        self.stats.nucleotide_count += skipped.nucleotide.len();
+                        for id in skipped.nucleotide {
+                            if self.stats.nucleotide_sample.len() < 4 {
+                                self.stats.nucleotide_sample.push(id);
+                            }
+                        }
+                        for r in &out {
+                            if r.seq.chars().any(|c| !c.is_alphabetic()) {
+                                self.stats.odd_count += 1;
+                                if self.stats.odd_first.is_none() {
+                                    self.stats.odd_first = Some(r.id.clone());
+                                }
+                            }
+                        }
+                        return Ok((!out.is_empty()).then_some(out));
+                    }
+                    StreamMode::Fasta => {
+                        if let Some(r) = self.current.take() {
+                            self.push_cleaned(r, window)?;
+                        }
+                        return Ok((!self.ready.is_empty()).then(|| self.take_ready()));
+                    }
+                }
+            };
+            match &mut self.mode {
+                StreamMode::Start => {
+                    let trimmed = raw_line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(header) = trimmed.strip_prefix('>') {
+                        self.mode = StreamMode::Fasta;
+                        self.current = Some(self.make_record(header));
+                    } else {
+                        let mut text = raw_line;
+                        text.push('\n');
+                        self.mode = StreamMode::NonFasta(text);
+                    }
+                }
+                StreamMode::NonFasta(text) => {
+                    text.push_str(&raw_line);
+                    text.push('\n');
+                }
+                StreamMode::Fasta => {
+                    let trimmed = raw_line.trim();
+                    if trimmed.is_empty() {
+                        if self.current.as_ref().is_some_and(|r| !r.seq.is_empty()) {
+                            if let Some(r) = self.current.take() {
+                                self.push_cleaned(r, window)?;
+                            }
+                        }
+                        if !self.ready.is_empty() {
+                            return Ok(Some(self.take_ready()));
+                        }
+                    } else if let Some(header) = trimmed.strip_prefix('>') {
+                        if let Some(r) = self.current.take() {
+                            self.push_cleaned(r, window)?;
+                        }
+                        self.current = Some(self.make_record(header));
+                        if self.ready_tokens >= budget && !self.ready.is_empty() {
+                            return Ok(Some(self.take_ready()));
+                        }
+                    } else if let Some(r) = self.current.as_mut() {
+                        r.seq.push_str(trimmed);
+                    } else {
+                        return Err("sequence data before the first '>' header".to_string());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// How many of these (cleaned) sequences contain characters that are not letters (digits, gaps, punctuation, a
@@ -483,5 +728,54 @@ mod tests {
         let weights = join_weights(&w);
         assert_eq!(weights.len(), w.len());
         assert!(t.elapsed().as_secs_f64() < 20.0, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn stream_reader_flushes_on_blank_lines_budget_and_eof() {
+        use std::io::Cursor;
+        // (a) blank lines flush interactive batches immediately
+        let input = ">p0\nMKTAY\n>p1\nMVLSP\n\n>p2\nGG\n\n\n>p3\nACDEF\n";
+        let mut sr = StreamReader::new(Cursor::new(input.as_bytes()));
+        let b1 = sr.next_batch(1022, 4096).unwrap().unwrap();
+        let b2 = sr.next_batch(1022, 4096).unwrap().unwrap();
+        let b3 = sr.next_batch(1022, 4096).unwrap().unwrap();
+        assert!(sr.next_batch(1022, 4096).unwrap().is_none());
+        assert_eq!(b1.iter().map(|r| (r.id.as_str(), r.seq.as_str())).collect::<Vec<_>>(), [("p0", "MKTAY"), ("p1", "MVLSP")]);
+        assert_eq!(b2.iter().map(|r| (r.id.as_str(), r.seq.as_str())).collect::<Vec<_>>(), [("p2", "GG")]);
+        assert_eq!(b3.iter().map(|r| (r.id.as_str(), r.seq.as_str())).collect::<Vec<_>>(), [("p3", "ACDEF")]);
+
+        // (b) budget flushes batches without blank lines (constant RAM)
+        let input = ">a\nMKTAYIAKQR\n>b\nMVLSPADKTN\n>c\nGG\n";
+        let mut sr = StreamReader::new(Cursor::new(input.as_bytes()));
+        let b1 = sr.next_batch(1022, 10).unwrap().unwrap(); // "a" has 12 tokens >= 10
+        let b2 = sr.next_batch(1022, 10).unwrap().unwrap(); // "b" has 12 tokens >= 10
+        let b3 = sr.next_batch(1022, 10).unwrap().unwrap(); // "c" flushed at EOF
+        assert!(sr.next_batch(1022, 10).unwrap().is_none());
+        assert_eq!(b1.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(b2.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(b3.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["c"]);
+
+        // (c) bare sequence without '>' headers works identically at EOF
+        let mut sr = StreamReader::new(Cursor::new(b"mk ta*\n"));
+        let b = sr.next_batch(1022, 4096).unwrap().unwrap();
+        assert_eq!((b[0].id.as_str(), b[0].seq.as_str()), ("query", "MKTA"));
+        assert!(sr.next_batch(1022, 4096).unwrap().is_none());
+
+        // skips empty and nucleotide records, keeps valid ones
+        let dna = "ATGGCGATTGCGACCGGTAAA";
+        let mixed = format!(">empty\n---\n>dna\n{dna}\n>ok\nMKTAY\n");
+        let mut sr = StreamReader::new(Cursor::new(mixed.as_bytes()));
+        let b = sr.next_batch(1022, 4096).unwrap().unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].id, "ok");
+        assert_eq!(sr.stats.empty_count, 1);
+        assert_eq!(sr.stats.nucleotide_count, 1);
+
+        // UTF-8 BOM, CRLF, and gzip/NUL errors
+        let mut sr = StreamReader::new(Cursor::new(b"\xEF\xBB\xBF>a\r\nMK\r\n"));
+        let b = sr.next_batch(1022, 4096).unwrap().unwrap();
+        assert_eq!((b[0].id.as_str(), b[0].seq.as_str()), ("a", "MK"));
+        assert!(StreamReader::new(Cursor::new(b"\x1f\x8b\x08\0")).next_batch(1022, 4096).unwrap_err().contains("gzip"));
+        assert!(StreamReader::new(Cursor::new(b">a\nMK\0TA\n")).next_batch(1022, 4096).unwrap_err().contains("not a text file"));
     }
 }
