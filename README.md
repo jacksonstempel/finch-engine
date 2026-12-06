@@ -1,63 +1,54 @@
 # finch
 
-GO molecular-function predictions for protein sequences. One program, CPU or GPU, nothing else to install.
+GO molecular-function predictions for protein sequences. One program, CPU or GPU, no dependencies.
 
 ## Install
 
-```
+```bash
 pip install finch-engine
-finch download            # the 650M weights (0.7 GB), once; "finch download 3b" for the larger model
+finch download
 ```
 
-Linux, macOS (Apple Silicon and Intel) and Windows, 64-bit. Weights go to `~/.local/share/finch` (Linux),
-`~/Library/Application Support/finch` (macOS) or `%LOCALAPPDATA%\finch` (Windows); set `FINCH_HOME` to put them
-elsewhere.
+Without Python, grab the standalone binary and weights from [Hugging Face](https://huggingface.co/ut-ornl-cmb/finch-engine).
 
-Without Python: download `finch` (Linux) or `finch.exe` (Windows) and `finch-650m.safetensors` from
-[Hugging Face](https://huggingface.co/ut-ornl-cmb/finch-engine) into one folder. On Windows, double-click
-`finch.exe` to open the graphical interface.
+## Run
 
-## Use
-
-```
-finch MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ      # one sequence: prints its top terms
-finch proteins.fasta -o results.tsv          # a table (.csv, .json and .jsonl work too)
-finch gui                                    # a page in your browser
+```bash
+finch MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ    # one sequence
+finch proteins.fasta -o results.tsv        # FASTA (or .fasta.gz) to table
+finch gui                                  # local browser interface
 ```
 
-From Python:
+## Python
 
 ```python
 import finch_engine
 
-for r in finch_engine.predict(["MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ", "MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF"]):
+results = finch_engine.predict(["MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ", "MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF"])
+for r in results:
     print(r["id"], [(t["go_id"], t["score"]) for t in r["terms"][:3]])
 ```
 
-`predict` takes a sequence, a list, a dict `{id: sequence}` or a FASTA path, and returns one result per protein in
-order. Give it many proteins at once: each call starts finch.
+`predict` takes a sequence, list, `{id: sequence}` dict, or FASTA path. For repeated calls without reloading the model:
+
+```python
+with finch_engine.Session() as finch:
+    results = finch.predict({"p1": "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"})
+```
 
 ## Options
 
-| option | meaning |
+| option | what it does |
 |---|---|
-| `-o FILE` | write a table instead of printing; the format follows the name (`.tsv`, `.csv`, `.json`, `.jsonl`) |
-| `--format F` | `tsv`, `csv`, `json` or `jsonl`, to the standard output without `-o` |
-| `--top N`, `--min-score X` | terms per protein, lowest score kept |
-| `--no-parents` | only the most specific terms |
-| `--model 650m\|3b\|FILE` | which weights: 650M (default, fast) or 3B (more accurate, about 4x slower) |
-| `--device auto\|gpu\|cpu` | auto: Metal on macOS, else an NVIDIA GPU, else another GPU, else the CPU |
-| `--gpus`, `--threads` | which NVIDIA cards, how many CPU threads |
+| `-o FILE` / `--format F` | `tsv`, `csv`, `json`, `jsonl`, or `gaf` |
+| `--top N`, `--min-score X` | max terms per protein, score cutoff |
+| `--no-parents` | most specific terms only |
+| `--model 650m\|3b\|FILE` | `650m` (default) or `3b` (`finch download 3b`) |
+| `--device auto\|gpu\|cpu` | Metal, CUDA, Vulkan, or CPU |
+| `--gpus`, `--threads` | NVIDIA cards, CPU threads |
 
-`finch test` checks this computer against reference scores, `finch bench` measures its speed, and `finch info` shows
-what finch sees. `finch --help` lists everything.
+See `finch --help` or [GUIDE.md](https://github.com/jacksonstempel/finch-engine/blob/main/GUIDE.md) for streaming, resumable jobs, the GUI, and hardware details.
 
-Scores run from 0 to 1 and are propagated up the ontology, so a term scores at least as much as its more specific
-terms. Speed: about 650 proteins/s with the 650M model on an NVIDIA H100, a few per second on a laptop CPU.
+Scores are 0–1 and propagated up the GO hierarchy. **These are deployment models trained on all available annotations, including benchmark test proteins. Do not use them to report benchmark results.**
 
-**These are deployment models trained on all available annotations, including benchmark test proteins. Do not use
-them to report benchmark results.**
-
-## License
-
-MIT (see `LICENSE`). The weights are distributed separately on Hugging Face.
+MIT license ([LICENSE](LICENSE)). Weights on [Hugging Face](https://huggingface.co/ut-ornl-cmb/finch-engine).
