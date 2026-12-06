@@ -167,7 +167,11 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
         "cuda" => format!("CUDA tensor cores (16-bit), {cards} card{}", if cards == 1 { "" } else { "s" }),
         "metal" if metal_simd => "Metal simdgroup_matrix (16-bit input, 32-bit accumulate)".to_string(),
         "metal" => "Metal (32-bit floating point)".to_string(),
-        "vulkan" => "Vulkan (32-bit floating point)".to_string(),
+        "vulkan" => match dev.gpu.as_ref().map(|g| g.tier()) {
+            Some(crate::vk::Tier::CoopMat) => "Vulkan cooperative matrix (16-bit input, 32-bit accumulate)".to_string(),
+            Some(crate::vk::Tier::F16) => "Vulkan tiled (16-bit input, 32-bit accumulate)".to_string(),
+            _ => "Vulkan (32-bit floating point)".to_string(),
+        },
         "cpu-int16" => "16-bit integer multiplies".to_string(),
         _ => "reference arithmetic".to_string(),
     };

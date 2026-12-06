@@ -70,8 +70,13 @@ fn error(a: &[f32], b: &[f32]) -> f32 {
 /// whole passes: against ops::encode, cut into the smallest dispatches, and window by window (the results must not
 /// depend on how the work is cut). Returns (what, error relative to the reference's largest value) per check.
 pub fn compare(pick: Option<&str>, width: usize, heads: usize, ffn: usize, lens: &[usize], seed: u64) -> Result<Vec<(&'static str, f32)>, String> {
+    compare_tier(pick, width, heads, ffn, lens, seed).map(|(_, out)| out)
+}
+
+fn compare_tier(pick: Option<&str>, width: usize, heads: usize, ffn: usize, lens: &[usize], seed: u64) -> Result<(Tier, Vec<(&'static str, f32)>), String> {
     let m = random_model(width, heads, ffn, 2, seed);
     let mut g = Gpu::open_with(&m, pick, false)?;
+    let tier = g.tier();
     let mut r = Rng(seed ^ 0x5555);
     let mut spans = Vec::new();
     for &len in lens {
@@ -141,7 +146,7 @@ pub fn compare(pick: Option<&str>, width: usize, heads: usize, ffn: usize, lens:
         single.extend(g.encode(&m, &ids[s.start..s.start + s.len], &[Span { start: 0, len: s.len }], None)?);
     }
     out.push(("window by window", error(&single, &whole) * 1e9));
-    Ok(out)
+    Ok((tier, out))
 }
 
 /// The shapes `check` runs: (width, heads, MLP width, window lengths). Rows 1, 3 and 17; widths that are not
@@ -154,17 +159,24 @@ pub const SHAPES: [(usize, usize, usize, &[usize]); 5] = [
     (64, 4, 68, &[3, 1024, 17]),
 ];
 const LIMIT: f32 = 1e-5; // for one operation (the whole encoder, where errors add up: ten times that)
+const LIMIT_F16: f32 = 2e-3; // for FP16-quantized linear operations (10x for encoder)
 
 /// Runs every shape on one device; prints a line per shape. False if any error is above the limit.
 pub fn check(pick: &str) -> bool {
     let mut good = true;
     for (i, &(width, heads, ffn, lens)) in SHAPES.iter().enumerate() {
-        match compare(Some(pick), width, heads, ffn, lens, 1 + i as u64) {
-            Ok(errors) => {
-                let worst = errors.iter().fold(0f32, |m, e| m.max(if e.0 == "encoder" { 0.1 * e.1 } else { e.1 }));
+        match compare_tier(Some(pick), width, heads, ffn, lens, 1 + i as u64) {
+            Ok((tier, errors)) => {
+                let fp16_lim = if tier != Tier::Fp32 { LIMIT_F16 } else { LIMIT };
+                let ok_op = |&(name, e): &(&'static str, f32)| -> bool {
+                    if name == "encoder" { 0.1 * e <= fp16_lim }
+                    else if name.starts_with("linear") { e <= fp16_lim }
+                    else { e <= LIMIT }
+                };
+                let pass = errors.iter().all(ok_op);
                 let list: Vec<String> = errors.iter().map(|(name, e)| format!("{name} {e:.0e}")).collect();
-                println!("  width {width}, heads {heads}, mlp {ffn}, windows {lens:?}: {}  [{}]", if worst <= LIMIT { "ok" } else { "FAIL" }, list.join(", "));
-                good &= worst <= LIMIT;
+                println!("  [{}] width {width}, heads {heads}, mlp {ffn}, windows {lens:?}: {}  [{}]", tier.label(), if pass { "ok" } else { "FAIL" }, list.join(", "));
+                good &= pass;
             }
             Err(e) => {
                 println!("  width {width}, heads {heads}, mlp {ffn}, windows {lens:?}: FAIL: {e}");

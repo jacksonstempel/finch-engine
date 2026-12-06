@@ -148,6 +148,49 @@ pub struct FenceCreateInfo { pub sType: u32, pub pNext: *const c_void, pub flags
 pub struct MemoryBarrier { pub sType: u32, pub pNext: *const c_void, pub srcAccessMask: u32, pub dstAccessMask: u32 }
 #[repr(C)]
 pub struct BufferCopy { pub srcOffset: u64, pub dstOffset: u64, pub size: u64 }
+#[repr(C)]
+pub struct PhysicalDeviceFeatures2 { pub sType: u32, pub pNext: *mut c_void, pub features: [u32; 55] }
+#[repr(C)]
+pub struct PhysicalDeviceProperties2 { pub sType: u32, pub pNext: *mut c_void, pub properties: Properties }
+#[repr(C)]
+pub struct PhysicalDevice16BitStorageFeatures { pub sType: u32, pub pNext: *mut c_void,
+    pub storageBuffer16BitAccess: u32, pub uniformAndStorageBuffer16BitAccess: u32,
+    pub storagePushConstant16: u32, pub storageInputOutput16: u32 }
+#[repr(C)]
+pub struct PhysicalDeviceShaderFloat16Int8Features { pub sType: u32, pub pNext: *mut c_void,
+    pub shaderFloat16: u32, pub shaderInt8: u32 }
+#[repr(C)]
+pub struct PhysicalDeviceVulkanMemoryModelFeatures { pub sType: u32, pub pNext: *mut c_void,
+    pub vulkanMemoryModel: u32, pub vulkanMemoryModelDeviceScope: u32,
+    pub vulkanMemoryModelAvailabilityVisibilityChains: u32 }
+#[repr(C)]
+pub struct PhysicalDeviceCooperativeMatrixFeaturesKHR { pub sType: u32, pub pNext: *mut c_void,
+    pub cooperativeMatrix: u32, pub cooperativeMatrixRobustBufferAccess: u32 }
+#[repr(C)]
+pub struct PhysicalDeviceCooperativeMatrixPropertiesKHR { pub sType: u32, pub pNext: *mut c_void,
+    pub cooperativeMatrixSupportedStages: u32 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CooperativeMatrixPropertiesKHR { pub sType: u32, pub pNext: *mut c_void,
+    pub MSize: u32, pub NSize: u32, pub KSize: u32, pub AType: u32, pub BType: u32,
+    pub CType: u32, pub ResultType: u32, pub saturatingAccumulation: u32, pub scope: u32 }
+#[repr(C)]
+pub struct PhysicalDeviceSubgroupProperties { pub sType: u32, pub pNext: *mut c_void,
+    pub subgroupSize: u32, pub supportedStages: u32, pub supportedOperations: u32,
+    pub quadOperationsInAllStages: u32 }
+
+pub const STYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
+pub const STYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1000059001;
+pub const STYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1000082000;
+pub const STYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: u32 = 1000083000;
+pub const STYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1000094000;
+pub const STYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES: u32 = 1000211000;
+pub const STYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: u32 = 1000506000;
+pub const STYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR: u32 = 1000506001;
+pub const STYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: u32 = 1000506002;
+pub const COMPONENT_TYPE_FLOAT16_KHR: u32 = 0;
+pub const COMPONENT_TYPE_FLOAT32_KHR: u32 = 1;
+pub const SCOPE_SUBGROUP_KHR: u32 = 3;
 
 /// VkPhysicalDeviceProperties (824 bytes, 8-aligned), read through the offsets below.
 #[repr(C)]
@@ -184,16 +227,24 @@ type CreateInstance = unsafe extern "system" fn(*const InstanceCreateInfo, *cons
 
 macro_rules! vk_fns {
     ($($name:ident : fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
-        pub struct Fns { $(pub $name: unsafe extern "system" fn($($arg),*) $(-> $ret)?,)* }
+        pub struct Fns {
+            $(pub $name: unsafe extern "system" fn($($arg),*) $(-> $ret)?,)*
+            pub vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR:
+                Option<unsafe extern "system" fn(Ptr, *mut u32, *mut CooperativeMatrixPropertiesKHR) -> VkResult>,
+        }
         impl Fns {
             unsafe fn load(gipa: GetInstanceProcAddr, instance: Ptr) -> Result<Fns, String> {
-                Ok(Fns { $($name: {
-                    let p = gipa(instance, concat!(stringify!($name), "\0").as_ptr() as _);
-                    if p.is_null() {
-                        return Err(concat!("the Vulkan library lacks ", stringify!($name)).to_string());
-                    }
-                    std::mem::transmute::<*mut c_void, unsafe extern "system" fn($($arg),*) $(-> $ret)?>(p)
-                },)* })
+                let coop_props = gipa(instance, b"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR\0".as_ptr() as _);
+                Ok(Fns {
+                    $($name: {
+                        let p = gipa(instance, concat!(stringify!($name), "\0").as_ptr() as _);
+                        if p.is_null() {
+                            return Err(concat!("the Vulkan library lacks ", stringify!($name)).to_string());
+                        }
+                        std::mem::transmute::<*mut c_void, unsafe extern "system" fn($($arg),*) $(-> $ret)?>(p)
+                    },)*
+                    vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR: (!coop_props.is_null()).then(|| std::mem::transmute(coop_props)),
+                })
             }
         }
     };
@@ -203,10 +254,11 @@ vk_fns! {
     vkDestroyInstance: fn(Ptr, *const c_void);
     vkEnumeratePhysicalDevices: fn(Ptr, *mut u32, *mut Ptr) -> VkResult;
     vkGetPhysicalDeviceProperties: fn(Ptr, *mut Properties);
+    vkGetPhysicalDeviceProperties2: fn(Ptr, *mut PhysicalDeviceProperties2);
     vkGetPhysicalDeviceQueueFamilyProperties: fn(Ptr, *mut u32, *mut QueueFamilyProperties);
     vkGetPhysicalDeviceMemoryProperties: fn(Ptr, *mut MemoryProperties);
     vkEnumerateDeviceExtensionProperties: fn(Ptr, *const c_char, *mut u32, *mut u8) -> VkResult;
-    vkGetPhysicalDeviceFeatures2: fn(Ptr, *mut c_void);
+    vkGetPhysicalDeviceFeatures2: fn(Ptr, *mut PhysicalDeviceFeatures2);
     vkCreateDevice: fn(Ptr, *const DeviceCreateInfo, *const c_void, *mut Ptr) -> VkResult;
     vkDestroyDevice: fn(Ptr, *const c_void);
     vkDeviceWaitIdle: fn(Ptr) -> VkResult;
@@ -280,8 +332,17 @@ pub fn instance() -> Result<(Fns, Ptr), String> {
             return Err("the Vulkan library lacks vkCreateInstance".into());
         }
         let create: CreateInstance = std::mem::transmute(create);
+        let enum_ver = gipa(std::ptr::null_mut(), b"vkEnumerateInstanceVersion\0".as_ptr() as _);
+        let mut api = (1 << 22) | (1 << 12);
+        if !enum_ver.is_null() {
+            let f: unsafe extern "system" fn(*mut u32) -> VkResult = std::mem::transmute(enum_ver);
+            let mut supported = 0u32;
+            if f(&mut supported) == 0 && supported >= api {
+                api = supported.min((1 << 22) | (3 << 12));
+            }
+        }
         let app = ApplicationInfo { sType: 0, pNext: std::ptr::null(), pApplicationName: b"finch\0".as_ptr() as _,
-            applicationVersion: 1, pEngineName: std::ptr::null(), engineVersion: 0, apiVersion: (1 << 22) | (1 << 12) };
+            applicationVersion: 1, pEngineName: std::ptr::null(), engineVersion: 0, apiVersion: api };
         let info = InstanceCreateInfo { sType: 1, pNext: std::ptr::null(), flags: 0, pApplicationInfo: &app,
             enabledLayerCount: 0, ppEnabledLayerNames: std::ptr::null(), enabledExtensionCount: 0,
             ppEnabledExtensionNames: std::ptr::null() };
@@ -297,5 +358,25 @@ pub fn instance() -> Result<(Fns, Ptr), String> {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn vulkan_struct_sizes_match_c_abi() {
+        assert_eq!(size_of::<Properties>(), 824);
+        assert_eq!(size_of::<PhysicalDeviceFeatures2>(), 240);
+        assert_eq!(size_of::<PhysicalDeviceProperties2>(), 840);
+        assert_eq!(size_of::<PhysicalDevice16BitStorageFeatures>(), 32);
+        assert_eq!(size_of::<PhysicalDeviceShaderFloat16Int8Features>(), 24);
+        assert_eq!(size_of::<PhysicalDeviceVulkanMemoryModelFeatures>(), 32);
+        assert_eq!(size_of::<PhysicalDeviceCooperativeMatrixFeaturesKHR>(), 24);
+        assert_eq!(size_of::<PhysicalDeviceCooperativeMatrixPropertiesKHR>(), 24);
+        assert_eq!(size_of::<CooperativeMatrixPropertiesKHR>(), 56);
+        assert_eq!(size_of::<PhysicalDeviceSubgroupProperties>(), 32);
     }
 }

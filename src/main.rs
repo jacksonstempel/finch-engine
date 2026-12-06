@@ -846,9 +846,9 @@ fn sigmoid(logits: &[f32]) -> Vec<f32> {
 }
 
 /// What a device may show in the self-test: (the largest difference from the reference scores, the average error of
-/// the logits). FP32 paths (Vulkan, the reference arithmetic): 2e-3 at most.
+/// the logits). FP32 paths (Vulkan FP32, the reference arithmetic): 2e-3 at most.
 fn tolerance(dev: &Device) -> (f32, f32) {
-    if dev.on_cards() || dev.metal.as_ref().is_some_and(|g| g.uses_simdgroup()) {
+    if dev.on_cards() || dev.metal.as_ref().is_some_and(|g| g.uses_simdgroup()) || dev.gpu.as_ref().is_some_and(|g| g.uses_fp16()) {
         TOLERANCE_CUDA
     } else if dev.int16 {
         TOLERANCE_INT16
