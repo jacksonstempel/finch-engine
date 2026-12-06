@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_void, CStr};
 
 pub type CuResult = i32;
-pub type Ptr = *mut c_void; // CUcontext, CUmodule, CUfunction
+pub type Ptr = *mut c_void; // CUcontext, CUmodule, CUfunction, CUstream, CUevent
 pub type DevPtr = u64; // CUdeviceptr
 
 /// CUtensorMap: 128 opaque bytes that describe a matrix on the card to the H100's bulk copies.
@@ -80,7 +80,6 @@ cu_fns! {
     cuCtxCreate_v2: fn(*mut Ptr, u32, i32) -> CuResult;
     cuCtxSetCurrent: fn(Ptr) -> CuResult;
     cuCtxDestroy_v2: fn(Ptr) -> CuResult;
-    cuCtxSynchronize: fn() -> CuResult;
     cuMemGetInfo_v2: fn(*mut usize, *mut usize) -> CuResult;
     cuModuleLoadDataEx: fn(*mut Ptr, *const c_void, u32, *mut i32, *mut *mut c_void) -> CuResult;
     cuModuleUnload: fn(Ptr) -> CuResult;
@@ -90,9 +89,21 @@ cu_fns! {
     cuTensorMapEncodeTiled: fn(*mut TMap, i32, u32, *mut c_void, *const u64, *const u64, *const u32, *const u32, i32, i32, i32, i32) -> CuResult;
     cuMemAlloc_v2: fn(*mut DevPtr, usize) -> CuResult;
     cuMemFree_v2: fn(DevPtr) -> CuResult;
+    cuMemHostAlloc: fn(*mut *mut c_void, usize, u32) -> CuResult;
+    cuMemFreeHost: fn(*mut c_void) -> CuResult;
     cuMemsetD8_v2: fn(DevPtr, u8, usize) -> CuResult;
     cuMemcpyHtoD_v2: fn(DevPtr, *const c_void, usize) -> CuResult;
     cuMemcpyDtoH_v2: fn(*mut c_void, DevPtr, usize) -> CuResult;
+    cuMemcpyHtoDAsync_v2: fn(DevPtr, *const c_void, usize, Ptr) -> CuResult;
+    cuMemcpyDtoHAsync_v2: fn(*mut c_void, DevPtr, usize, Ptr) -> CuResult;
+    cuStreamCreate: fn(*mut Ptr, u32) -> CuResult;
+    cuStreamDestroy_v2: fn(Ptr) -> CuResult;
+    cuStreamSynchronize: fn(Ptr) -> CuResult;
+    cuStreamWaitEvent: fn(Ptr, Ptr, u32) -> CuResult;
+    cuEventCreate: fn(*mut Ptr, u32) -> CuResult;
+    cuEventDestroy_v2: fn(Ptr) -> CuResult;
+    cuEventRecord: fn(Ptr, Ptr) -> CuResult;
+    cuEventSynchronize: fn(Ptr) -> CuResult;
     cuLaunchKernel: fn(Ptr, u32, u32, u32, u32, u32, u32, u32, Ptr, *mut *mut c_void, *mut *mut c_void) -> CuResult;
     cuGetErrorString: fn(CuResult, *mut *const c_char) -> CuResult;
 }
@@ -105,6 +116,9 @@ pub const TENSOR_MAP_DATA_TYPE_FLOAT16: i32 = 6;
 pub const TENSOR_MAP_SWIZZLE_128B: i32 = 3;
 pub const CTX_SCHED_SPIN: u32 = 1; // wait for the card by spinning: exact times
 pub const CTX_SCHED_BLOCKING_SYNC: u32 = 4; // wait for the card asleep: no processor core burnt
+pub const STREAM_NON_BLOCKING: u32 = 1; // CU_STREAM_NON_BLOCKING
+pub const EVENT_DISABLE_TIMING: u32 = 2; // CU_EVENT_DISABLE_TIMING
+pub const MEMHOSTALLOC_PORTABLE: u32 = 1; // CU_MEMHOSTALLOC_PORTABLE
 const JIT_ERROR_LOG_BUFFER: i32 = 5;
 const JIT_ERROR_LOG_BUFFER_SIZE_BYTES: i32 = 6;
 
