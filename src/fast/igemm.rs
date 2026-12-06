@@ -164,15 +164,257 @@ pub unsafe fn imicro_neon(a: &[[u32; PAIRS]; 8], b: &[u32], c: &mut [f32], strid
     }
 }
 
+/// Computes 4 rows (`r0..r0+4`) of the `DotProd` split-byte `i16 x i8 -> i32` micro-kernel.
+///
+/// Each `i16` activation `a` splits exactly as `a = 256 * a_hi + a_lo_s + 128`, where
+/// `a_hi = (a >> 8) as i8` and `a_lo_s = ((a & 0xFF) ^ 0x80) as i8 = (a & 0xFF) - 128`, so both
+/// are exact `i8` values across all `[-32768, 32767]`. `b` holds `pairs.div_ceil(2)` groups of 8
+/// outputs x 4 consecutive `i8` weights.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+unsafe fn dot_4rows<const DO_WSUM: bool>(
+    a: &[[u32; PAIRS]; 8], r0: usize, b: &[u32], c: &mut [f32], stride: usize, pairs: usize,
+    mut w_sum: [std::arch::aarch64::int32x4_t; 2],
+) -> [std::arch::aarch64::int32x4_t; 2] {
+    use std::arch::aarch64::*;
+    let mut acc_hi = [[vdupq_n_s32(0); 2]; 4];
+    let mut acc_lo = [[vdupq_n_s32(0); 2]; 4];
+    let ones = vdupq_n_s8(1);
+    let mask_80 = vdupq_n_u8(0x80);
+    let bp = b.as_ptr() as *const i8;
+    let full = pairs / 2;
+
+    macro_rules! step {
+        ($q:expr, $raw01:expr, $raw23:expr) => {{
+            let b03 = vld1q_s8(bp.add($q * 32));
+            let b47 = vld1q_s8(bp.add($q * 32 + 16));
+            if DO_WSUM {
+                w_sum[0] = vdotq_s32(w_sum[0], b03, ones);
+                w_sum[1] = vdotq_s32(w_sum[1], b47, ones);
+            }
+            let a_hi = vuzp2q_s8(vreinterpretq_s8_u8($raw01), vreinterpretq_s8_u8($raw23));
+            let a_lo = vreinterpretq_s8_u8(veorq_u8(vuzp1q_u8($raw01, $raw23), mask_80));
+            macro_rules! row_dot {
+                ($row:literal, $lane:literal) => {
+                    acc_hi[$row][0] = vdotq_laneq_s32::<$lane>(acc_hi[$row][0], b03, a_hi);
+                    acc_hi[$row][1] = vdotq_laneq_s32::<$lane>(acc_hi[$row][1], b47, a_hi);
+                    acc_lo[$row][0] = vdotq_laneq_s32::<$lane>(acc_lo[$row][0], b03, a_lo);
+                    acc_lo[$row][1] = vdotq_laneq_s32::<$lane>(acc_lo[$row][1], b47, a_lo);
+                };
+            }
+            row_dot!(0, 0);
+            row_dot!(1, 1);
+            row_dot!(2, 2);
+            row_dot!(3, 3);
+        }};
+    }
+
+    for q in 0..full {
+        let p = q * 2;
+        let raw01 = vcombine_u8(
+            vld1_u8(a.get_unchecked(r0).as_ptr().add(p) as *const u8),
+            vld1_u8(a.get_unchecked(r0 + 1).as_ptr().add(p) as *const u8),
+        );
+        let raw23 = vcombine_u8(
+            vld1_u8(a.get_unchecked(r0 + 2).as_ptr().add(p) as *const u8),
+            vld1_u8(a.get_unchecked(r0 + 3).as_ptr().add(p) as *const u8),
+        );
+        step!(q, raw01, raw23);
+    }
+    if pairs % 2 == 1 {
+        let q = full;
+        let p = q * 2;
+        macro_rules! load1 {
+            ($row:expr) => {
+                vreinterpret_u8_u32(vld1_lane_u32::<0>(a.get_unchecked($row).as_ptr().add(p), vdup_n_u32(0)))
+            };
+        }
+        let raw01 = vcombine_u8(load1!(r0), load1!(r0 + 1));
+        let raw23 = vcombine_u8(load1!(r0 + 2), load1!(r0 + 3));
+        step!(q, raw01, raw23);
+    }
+
+    let w_bias0 = vshlq_n_s32::<7>(w_sum[0]);
+    let w_bias1 = vshlq_n_s32::<7>(w_sum[1]);
+    let cp = c.as_mut_ptr();
+    for i in 0..4 {
+        let t0 = vaddq_s32(vaddq_s32(vshlq_n_s32::<8>(acc_hi[i][0]), acc_lo[i][0]), w_bias0);
+        let t1 = vaddq_s32(vaddq_s32(vshlq_n_s32::<8>(acc_hi[i][1]), acc_lo[i][1]), w_bias1);
+        let at0 = cp.add((r0 + i) * stride);
+        let at1 = at0.add(4);
+        vst1q_f32(at0, vaddq_f32(vld1q_f32(at0), vcvtq_f32_s32(t0)));
+        vst1q_f32(at1, vaddq_f32(vld1q_f32(at1), vcvtq_f32_s32(t1)));
+    }
+    w_sum
+}
+
+/// ARM64 DotProd (`sdot`) integer micro-kernel: MR = 8 rows x nr = 8 outputs, bit-for-bit identical to
+/// `imicro_scalar` across all `i16` x `i8` inputs. Processes 4 rows per pass to hold all `hi`/`lo`
+/// accumulators and `w_sum` in registers with zero spills.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+#[inline(never)]
+pub unsafe fn imicro_neon_dot(a: &[[u32; PAIRS]; 8], b: &[u32], c: &mut [f32], stride: usize, pairs: usize) {
+    use std::arch::aarch64::*;
+    const MR: usize = 8;
+    const V: usize = 4;
+    let quads = pairs.div_ceil(2);
+    let need_b = quads.checked_mul(2 * V).expect("imicro b size overflow");
+    let need_c = (MR - 1).checked_mul(stride).and_then(|x| x.checked_add(2 * V)).expect("stride overflow");
+    assert!(pairs <= PAIRS && b.len() >= need_b && c.len() >= need_c);
+    let w_sum = dot_4rows::<true>(a, 0, b, c, stride, pairs, [vdupq_n_s32(0); 2]);
+    dot_4rows::<false>(a, 4, b, c, stride, pairs, w_sum);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,i8mm")]
+#[inline]
+unsafe fn smmla_s32(
+    mut acc: std::arch::aarch64::int32x4_t, a: std::arch::aarch64::int8x16_t, b: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    // stdarch_neon_i8mm intrinsics are still unstable in rustc; inline asm is exact and zero-overhead.
+    std::arch::asm!(
+        "smmla {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+        acc = inout(vreg) acc,
+        a = in(vreg) a,
+        b = in(vreg) b,
+        options(pure, nomem, nostack),
+    );
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,i8mm")]
+#[inline]
+unsafe fn usmmla_s32(
+    mut acc: std::arch::aarch64::int32x4_t, a: std::arch::aarch64::uint8x16_t, b: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    std::arch::asm!(
+        "usmmla {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+        acc = inout(vreg) acc,
+        a = in(vreg) a,
+        b = in(vreg) b,
+        options(pure, nomem, nostack),
+    );
+    acc
+}
+
+/// Computes 4 rows (`r0..r0+4`) of the `I8MM` split-byte `i16 x i8 -> i32` micro-kernel.
+///
+/// Each `i16` activation `a` splits as `a = 256 * (a >> 8) + (a & 0xFF)` where `a_hi` is signed `i8`
+/// (`smmla`) and `a_lo` is unsigned `u8` (`usmmla`). `b` holds `pairs.div_ceil(4)` groups of 4 col-pairs
+/// (2 outputs x 8 consecutive `i8` weights per vector).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,i8mm")]
+#[inline]
+unsafe fn i8mm_4rows(a: &[[u32; PAIRS]; 8], r0: usize, b: &[u32], c: &mut [f32], stride: usize, pairs: usize) {
+    use std::arch::aarch64::*;
+    let mut acc_hi = [[vdupq_n_s32(0); 4]; 2];
+    let mut acc_lo = [[vdupq_n_s32(0); 4]; 2];
+    let bp = b.as_ptr() as *const i8;
+    let full = pairs / 4;
+    let rem = pairs % 4;
+
+    macro_rules! step {
+        ($q:expr, $r0:expr, $r1:expr, $r2:expr, $r3:expr) => {{
+            let b01 = vld1q_s8(bp.add($q * 64));
+            let b23 = vld1q_s8(bp.add($q * 64 + 16));
+            let b45 = vld1q_s8(bp.add($q * 64 + 32));
+            let b67 = vld1q_s8(bp.add($q * 64 + 48));
+            macro_rules! pair_acc {
+                ($rp:literal, $ra:expr, $rb:expr) => {
+                    let a_lo = vuzp1q_u8(vreinterpretq_u8_s8($ra), vreinterpretq_u8_s8($rb));
+                    let a_hi = vuzp2q_s8($ra, $rb);
+                    acc_hi[$rp][0] = smmla_s32(acc_hi[$rp][0], a_hi, b01);
+                    acc_hi[$rp][1] = smmla_s32(acc_hi[$rp][1], a_hi, b23);
+                    acc_hi[$rp][2] = smmla_s32(acc_hi[$rp][2], a_hi, b45);
+                    acc_hi[$rp][3] = smmla_s32(acc_hi[$rp][3], a_hi, b67);
+                    acc_lo[$rp][0] = usmmla_s32(acc_lo[$rp][0], a_lo, b01);
+                    acc_lo[$rp][1] = usmmla_s32(acc_lo[$rp][1], a_lo, b23);
+                    acc_lo[$rp][2] = usmmla_s32(acc_lo[$rp][2], a_lo, b45);
+                    acc_lo[$rp][3] = usmmla_s32(acc_lo[$rp][3], a_lo, b67);
+                };
+            }
+            pair_acc!(0, $r0, $r1);
+            pair_acc!(1, $r2, $r3);
+        }};
+    }
+
+    for q in 0..full {
+        let p = q * 4;
+        let x0 = vld1q_s8(a.get_unchecked(r0).as_ptr().add(p) as *const i8);
+        let x1 = vld1q_s8(a.get_unchecked(r0 + 1).as_ptr().add(p) as *const i8);
+        let x2 = vld1q_s8(a.get_unchecked(r0 + 2).as_ptr().add(p) as *const i8);
+        let x3 = vld1q_s8(a.get_unchecked(r0 + 3).as_ptr().add(p) as *const i8);
+        step!(q, x0, x1, x2, x3);
+    }
+    if rem > 0 {
+        let q = full;
+        let p = q * 4;
+        macro_rules! load_rem {
+            ($row:expr) => {{
+                let mut tmp = [0u32; 4];
+                let src = a.get_unchecked($row).as_ptr().add(p);
+                for t in 0..rem {
+                    tmp[t] = *src.add(t);
+                }
+                vld1q_s8(tmp.as_ptr() as *const i8)
+            }};
+        }
+        let x0 = load_rem!(r0);
+        let x1 = load_rem!(r0 + 1);
+        let x2 = load_rem!(r0 + 2);
+        let x3 = load_rem!(r0 + 3);
+        step!(q, x0, x1, x2, x3);
+    }
+
+    let cp = c.as_mut_ptr();
+    for rp in 0..2 {
+        let t0 = vaddq_s32(vshlq_n_s32::<8>(acc_hi[rp][0]), acc_lo[rp][0]);
+        let t1 = vaddq_s32(vshlq_n_s32::<8>(acc_hi[rp][1]), acc_lo[rp][1]);
+        let t2 = vaddq_s32(vshlq_n_s32::<8>(acc_hi[rp][2]), acc_lo[rp][2]);
+        let t3 = vaddq_s32(vshlq_n_s32::<8>(acc_hi[rp][3]), acc_lo[rp][3]);
+        let r_even_0 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t1)));
+        let r_even_1 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(t2), vreinterpretq_s64_s32(t3)));
+        let r_odd_0 = vreinterpretq_s32_s64(vzip2q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t1)));
+        let r_odd_1 = vreinterpretq_s32_s64(vzip2q_s64(vreinterpretq_s64_s32(t2), vreinterpretq_s64_s32(t3)));
+        let at_e0 = cp.add((r0 + rp * 2) * stride);
+        let at_e1 = at_e0.add(4);
+        let at_o0 = cp.add((r0 + rp * 2 + 1) * stride);
+        let at_o1 = at_o0.add(4);
+        vst1q_f32(at_e0, vaddq_f32(vld1q_f32(at_e0), vcvtq_f32_s32(r_even_0)));
+        vst1q_f32(at_e1, vaddq_f32(vld1q_f32(at_e1), vcvtq_f32_s32(r_even_1)));
+        vst1q_f32(at_o0, vaddq_f32(vld1q_f32(at_o0), vcvtq_f32_s32(r_odd_0)));
+        vst1q_f32(at_o1, vaddq_f32(vld1q_f32(at_o1), vcvtq_f32_s32(r_odd_1)));
+    }
+}
+
+/// ARM64 I8MM (`smmla`/`usmmla`) integer micro-kernel: MR = 8 rows x nr = 8 outputs, bit-for-bit
+/// identical to `imicro_scalar` across all `i16` x `i8` inputs.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,i8mm")]
+#[inline(never)]
+pub unsafe fn imicro_neon_i8mm(a: &[[u32; PAIRS]; 8], b: &[u32], c: &mut [f32], stride: usize, pairs: usize) {
+    const MR: usize = 8;
+    const V: usize = 4;
+    let octs = pairs.div_ceil(4);
+    let need_b = octs.checked_mul(4 * V).expect("imicro b size overflow");
+    let need_c = (MR - 1).checked_mul(stride).and_then(|x| x.checked_add(2 * V)).expect("stride overflow");
+    assert!(pairs <= PAIRS && b.len() >= need_b && c.len() >= need_c);
+    i8mm_4rows(a, 0, b, c, stride, pairs);
+    i8mm_4rows(a, 4, b, c, stride, pairs);
+}
+
 /// c[r][j] += sum_{p < pairs} A[r][p] . B[p][j] (pairs of terms) for r < rows and j < slices * nr.
-/// `a`: rows of pairs, `a_stride` pairs apart. `panel`: `slices` blocks of nr lanes, each `pairs` rows of nr.
+/// `a`: rows of pairs, `a_stride` pairs apart. `panel`: `slices` blocks of `slice_words` u32s.
 /// `c` has `rows` rounded up to a multiple of MR rows of slices * nr values (the extra rows are scratch).
 /// # Safety
 /// The caller must ensure the current CPU supports the target features required by `micro`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn imul_panel<const MR: usize>(
-    micro: IMicro<MR>, nr: usize, a: &[u32], a_stride: usize, rows: usize, pairs: usize, panel: &[u32], slices: usize, c: &mut [f32],
+    micro: IMicro<MR>, nr: usize, a: &[u32], a_stride: usize, rows: usize, pairs: usize, panel: &[u32], slice_words: usize, slices: usize, c: &mut [f32],
 ) {
     let width = slices * nr;
     let mut rows_of_a = [[0u32; PAIRS]; MR];
@@ -183,7 +425,7 @@ pub unsafe fn imul_panel<const MR: usize>(
                 false => row[..pairs].fill(0),
             }
         }
-        for (s, b) in panel[..slices * pairs * nr].chunks_exact(pairs * nr).enumerate() {
+        for (s, b) in panel[..slices * slice_words].chunks_exact(slice_words).enumerate() {
             // SAFETY: the caller runs on a CPU that has the kernel's instruction set.
             unsafe { micro(&rows_of_a, b, &mut c[r0 * width + s * nr..], width, pairs) };
         }

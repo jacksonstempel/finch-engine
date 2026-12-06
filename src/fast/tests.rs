@@ -344,3 +344,123 @@ fn attention_rejects_overlapping_spans() {
     let mut out = vec![0.0f32; 10 * 64];
     k.attention(&qkv, &m, &[Span { start: 0, len: 6 }, Span { start: 4, len: 6 }], &mut out);
 }
+
+/// Verifies `imicro_neon`, `imicro_neon_dot`, and `imicro_neon_i8mm` directly over all 65,536 `i16` values
+/// (including `-32768`, which `quantize_item` clamps out) and every `kc` tail mod 8 (`1..=16` and `255..=256`).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn arm64_imicro_all_i16_and_tails() {
+    let mut r = Random(99);
+    // Test every kc tail modulo 8 plus KC extremes (255, 256) and all 65,536 i16 values across 256-term chunks.
+    let mut cases: Vec<(usize, Vec<i16>, Vec<i8>)> = Vec::new();
+    for kc in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 255, 256] {
+        let mut a = vec![0i16; 8 * kc];
+        for (idx, v) in a.iter_mut().enumerate() {
+            *v = match idx % 7 {
+                0 => i16::MIN,
+                1 => i16::MAX,
+                2 => -1,
+                3 => 0,
+                4 => 1,
+                5 => -256,
+                _ => (r.unit() * 32768.0).clamp(-32768.0, 32767.0) as i16,
+            };
+        }
+        let mut w = vec![0i8; 8 * kc];
+        for o in 0..8 {
+            for k in 0..kc {
+                w[o * kc + k] = match o {
+                    0 => -128,
+                    1 => 127,
+                    2 => if k % 2 == 0 { -128 } else { 127 },
+                    3 => 0,
+                    _ => (r.unit() * 127.0).round() as i8,
+                };
+            }
+        }
+        cases.push((kc, a, w));
+    }
+    // Exhaustive sweep of all 65,536 i16 values in 32 blocks of 256 terms x 8 rows = 65,536 values.
+    for block in 0..32 {
+        let kc = 256;
+        let mut a = vec![0i16; 8 * kc];
+        for row in 0..8 {
+            for k in 0..kc {
+                a[row * kc + k] = ((block * 8 + row) * kc + k) as u16 as i16;
+            }
+        }
+        let mut w = vec![0i8; 8 * kc];
+        for o in 0..8 {
+            for k in 0..kc {
+                w[o * kc + k] = match o {
+                    0 => -128,
+                    1 => 127,
+                    2 => -1,
+                    3 => 1,
+                    _ => (r.unit() * 127.0).round() as i8,
+                };
+            }
+        }
+        cases.push((kc, a, w));
+    }
+
+    let check_isa = |isa: Isa| {
+        if !isa.available() {
+            return;
+        }
+        for (kc, a_vals, w_vals) in &cases {
+            let kc = *kc;
+            let pairs = kc.div_ceil(2);
+            let mut a_buf = [[0u32; igemm::PAIRS]; 8];
+            for row in 0..8 {
+                for p in 0..pairs {
+                    let k0 = a_vals[row * kc + 2 * p] as u16 as u32;
+                    let k1 = if 2 * p + 1 < kc { a_vals[row * kc + 2 * p + 1] as u16 as u32 } else { 0 };
+                    a_buf[row][p] = k0 | (k1 << 16);
+                }
+            }
+            let lin = Linear {
+                n_out: 8,
+                n_in: kc,
+                w: w_vals.clone().into(),
+                scale: vec![1.0; 8],
+                bias: vec![0.0; 8],
+            };
+            let mut got = vec![1.25f32; 8 * 8];
+            let mut want = got.clone();
+            for row in 0..8 {
+                for o in 0..8 {
+                    let s: i64 = (0..kc).map(|k| a_vals[row * kc + k] as i64 * w_vals[o * kc + k] as i64).sum();
+                    want[row * 8 + o] += s as f32;
+                }
+            }
+            // SAFETY: checked `isa.available()` above; `b` is packed for `isa`.
+            unsafe {
+                match isa {
+                    Isa::Neon => {
+                        let mut b = vec![0u32; pairs * 8];
+                        widen(&lin, 0, 8, 0, kc, 8, &mut b);
+                        igemm::imicro_neon(&a_buf, &b, &mut got, 8, pairs);
+                    }
+                    Isa::NeonDot => {
+                        let mut b = vec![0u32; kc.div_ceil(4) * 8];
+                        pack_i8::<4>(&lin, 0, 8, 0, kc, 8, &mut b);
+                        igemm::imicro_neon_dot(&a_buf, &b, &mut got, 8, pairs);
+                    }
+                    Isa::NeonI8mm => {
+                        let mut b = vec![0u32; kc.div_ceil(8) * 16];
+                        pack_i8::<8>(&lin, 0, 8, 0, kc, 8, &mut b);
+                        igemm::imicro_neon_i8mm(&a_buf, &b, &mut got, 8, pairs);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            for idx in 0..64 {
+                assert_eq!(got[idx].to_bits(), want[idx].to_bits(), "{isa:?} kc={kc} idx={idx}: {} != {}", got[idx], want[idx]);
+            }
+        }
+    };
+    check_isa(Isa::Neon);
+    check_isa(Isa::NeonDot);
+    check_isa(Isa::NeonI8mm);
+}

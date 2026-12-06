@@ -50,6 +50,8 @@ pub fn kernels(threads: usize, isa: Isa) -> (String, Box<dyn Kernels>) {
         Isa::Avx512 => "AVX-512",
         Isa::Avx2Vnni => "AVX2+VNNI",
         Isa::Avx2 => "AVX2",
+        Isa::NeonI8mm => "NEON+I8MM",
+        Isa::NeonDot => "NEON+DOT",
         Isa::Neon => "NEON",
         Isa::Scalar => "baseline",
     };
@@ -213,6 +215,45 @@ fn widen(lin: &Linear, j0: usize, n: usize, p0: usize, kc: usize, nr: usize, pan
     }
 }
 
+/// Packs int8 weights [j0 .. j0 + n) x [p0 .. p0 + kc) for ARM64 `sdot` (G = 4, 1 u32/col) or
+/// `smmla`/`usmmla` (G = 8, 2 u32/col): each block of `nr` outputs holds `kc.div_ceil(G)` groups of
+/// `G` consecutive `k`-terms per output, zero-padded past `kc` and past `n`.
+#[inline(always)]
+fn pack_i8<const G: usize>(lin: &Linear, j0: usize, n: usize, p0: usize, kc: usize, nr: usize, panel: &mut [u32]) {
+    let words = G / 4;
+    let groups = kc.div_ceil(G);
+    for (s, block) in panel.chunks_exact_mut(groups * nr * words).enumerate() {
+        let cols = nr.min(n.saturating_sub(s * nr));
+        for c in 0..cols {
+            let base = (j0 + s * nr + c) * lin.n_in + p0;
+            let w = &lin.w[base..base + kc];
+            for (q, chunk) in w.chunks_exact(G).enumerate() {
+                for u in 0..words {
+                    let b = &chunk[4 * u..4 * u + 4];
+                    block[(q * nr + c) * words + u] = u32::from_le_bytes([b[0] as u8, b[1] as u8, b[2] as u8, b[3] as u8]);
+                }
+            }
+            let rem = kc % G;
+            if rem > 0 {
+                let mut tail = [0u8; G];
+                for (k, &v) in w[kc - rem..].iter().enumerate() {
+                    tail[k] = v as u8;
+                }
+                let q = kc / G;
+                for u in 0..words {
+                    let b = &tail[4 * u..4 * u + 4];
+                    block[(q * nr + c) * words + u] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+        }
+        if cols < nr {
+            for q in 0..groups {
+                block[(q * nr + cols) * words..(q * nr + nr) * words].fill(0);
+            }
+        }
+    }
+}
+
 /// bytes[p][c] = the weight of output j0 + c for term p0 + p, for c < columns and p < kc; zero for columns .. nr.
 #[inline(always)]
 fn transpose_block(lin: &Linear, j0: usize, columns: usize, p0: usize, kc: usize, nr: usize, bytes: &mut [[u8; 32]; KC]) {
@@ -342,7 +383,9 @@ struct ILinearJob<'a> {
 }
 
 #[inline(always)]
-fn ilinear_item<const V: usize, const MR: usize, const FMA: bool>(micro: IMicro<MR>, job: &ILinearJob, item: usize, scratch: &mut Vec<f32>) {
+fn ilinear_item<const V: usize, const MR: usize, const FMA: bool, const PACK: usize>(
+    micro: IMicro<MR>, job: &ILinearJob, item: usize, scratch: &mut Vec<f32>,
+) {
     let (lin, nr, stride) = (job.lin, 2 * V, job.lin.n_in.div_ceil(2));
     let share = |all: usize, i: usize, of: usize| (i * all / of, (i + 1) * all / of);
     let (r0, r1) = share(job.rows.div_ceil(MR), item / job.grid.1, job.grid.0);
@@ -350,17 +393,27 @@ fn ilinear_item<const V: usize, const MR: usize, const FMA: bool>(micro: IMicro<
     let (t0, rows) = (r0 * MR, (r1 * MR).min(job.rows) - r0 * MR);
     let (j0, slices) = (s0 * nr, s1 - s0);
     let (n, width) = ((slices * nr).min(lin.n_out - j0), slices * nr);
-    let [panel, sums] = carve(scratch, [slices * igemm::PAIRS * nr, (r1 - r0) * MR * width]);
+    let panel_words = if PACK == 2 { igemm::PAIRS * nr } else { KC / 4 * nr };
+    let [panel, sums] = carve(scratch, [slices * panel_words, (r1 - r0) * MR * width]);
     // SAFETY: u32 and f32 have the same size and alignment, and every bit pattern is valid for both.
     let panel = unsafe { std::slice::from_raw_parts_mut(panel.as_mut_ptr() as *mut u32, panel.len()) };
     sums.fill(0.0);
     for p0 in (0..lin.n_in).step_by(KC) {
         let kc = KC.min(lin.n_in - p0);
         let pairs = kc.div_ceil(2);
-        let panel = &mut panel[..slices * pairs * nr];
-        widen(lin, j0, n, p0, kc, nr, panel);
+        let slice_words = match PACK {
+            4 => kc.div_ceil(4) * nr,
+            8 => kc.div_ceil(8) * 2 * nr,
+            _ => pairs * nr,
+        };
+        let panel = &mut panel[..slices * slice_words];
+        match PACK {
+            4 => pack_i8::<4>(lin, j0, n, p0, kc, nr, panel),
+            8 => pack_i8::<8>(lin, j0, n, p0, kc, nr, panel),
+            _ => widen(lin, j0, n, p0, kc, nr, panel),
+        }
         // SAFETY: called from an `#[target_feature]` function after `isa.available()` was checked.
-        unsafe { imul_panel(micro, nr, &job.xq[t0 * stride + p0 / 2..], stride, rows, pairs, panel, slices, sums) };
+        unsafe { imul_panel(micro, nr, &job.xq[t0 * stride + p0 / 2..], stride, rows, pairs, panel, slice_words, slices, sums) };
     }
     let (scale, bias) = (&lin.scale[j0..j0 + n], &lin.bias[j0..j0 + n]);
     for t in 0..rows {
@@ -486,7 +539,7 @@ fn attention_item<const V: usize, const MR: usize, const FMA: bool>(micro: Micro
 // ---- one copy of the items per instruction set ----
 
 macro_rules! instantiate {
-    ($isa:ident: $micro:ident, $imicro:ident, V = $v:literal, MR = $mr:literal, FMA = $fma:literal $(, $features:literal)?) => {
+    ($isa:ident: $micro:ident, $imicro:ident, V = $v:literal, MR = $mr:literal, FMA = $fma:literal, PACK = $pack:literal $(, $features:literal)?) => {
         mod $isa {
             use super::*;
             pub const V: usize = $v;
@@ -496,7 +549,7 @@ macro_rules! instantiate {
             }
             $(#[target_feature(enable = $features)])?
             pub unsafe fn ilinear(job: &ILinearJob, item: usize, scratch: &mut Vec<f32>) {
-                ilinear_item::<$v, $mr, $fma>(igemm::$imicro, job, item, scratch)
+                ilinear_item::<$v, $mr, $fma, $pack>(igemm::$imicro, job, item, scratch)
             }
             $(#[target_feature(enable = $features)])?
             pub unsafe fn quantize(job: &QuantJob, item: usize, _scratch: &mut Vec<f32>) {
@@ -538,17 +591,21 @@ macro_rules! instantiate {
 
 // V: f32 per vector register; MR: rows per micro-kernel (fast/gemm.rs has the same numbers)
 // (the VNNI sets differ only in the integer micro-kernel)
-instantiate!(scalar: micro_scalar, imicro_scalar, V = 4, MR = 6, FMA = false); // the build's baseline (x86-64: SSE2)
+instantiate!(scalar: micro_scalar, imicro_scalar, V = 4, MR = 6, FMA = false, PACK = 2); // the build's baseline (x86-64: SSE2)
 #[cfg(target_arch = "aarch64")]
-instantiate!(neon: micro_neon, imicro_neon, V = 4, MR = 8, FMA = true, "neon");
+instantiate!(neon: micro_neon, imicro_neon, V = 4, MR = 8, FMA = true, PACK = 2, "neon");
+#[cfg(target_arch = "aarch64")]
+instantiate!(neondot: micro_neon, imicro_neon_dot, V = 4, MR = 8, FMA = true, PACK = 4, "neon,dotprod");
+#[cfg(target_arch = "aarch64")]
+instantiate!(neoni8mm: micro_neon, imicro_neon_i8mm, V = 4, MR = 8, FMA = true, PACK = 8, "neon,i8mm");
 #[cfg(target_arch = "x86_64")]
-instantiate!(avx2: micro_avx2, imicro_avx2, V = 8, MR = 6, FMA = true, "avx2,fma");
+instantiate!(avx2: micro_avx2, imicro_avx2, V = 8, MR = 6, FMA = true, PACK = 2, "avx2,fma");
 #[cfg(target_arch = "x86_64")]
-instantiate!(avx2vnni: micro_avx2, imicro_avx2vnni, V = 8, MR = 6, FMA = true, "avx2,fma,avxvnni");
+instantiate!(avx2vnni: micro_avx2, imicro_avx2vnni, V = 8, MR = 6, FMA = true, PACK = 2, "avx2,fma,avxvnni");
 #[cfg(target_arch = "x86_64")]
-instantiate!(avx512: micro_avx512, imicro_avx512, V = 16, MR = 12, FMA = true, "avx512f,avx512bw,avx512vl");
+instantiate!(avx512: micro_avx512, imicro_avx512, V = 16, MR = 12, FMA = true, PACK = 2, "avx512f,avx512bw,avx512vl");
 #[cfg(target_arch = "x86_64")]
-instantiate!(avx512vnni: micro_avx512, imicro_avx512vnni, V = 16, MR = 12, FMA = true, "avx512f,avx512bw,avx512vl,avx512vnni");
+instantiate!(avx512vnni: micro_avx512, imicro_avx512vnni, V = 16, MR = 12, FMA = true, PACK = 2, "avx512f,avx512bw,avx512vl,avx512vnni");
 
 macro_rules! on_isa {
     ($isa:expr, $($item:tt)*) => {
@@ -561,6 +618,10 @@ macro_rules! on_isa {
             Isa::Avx2Vnni => avx2vnni::$($item)*,
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => avx2::$($item)*,
+            #[cfg(target_arch = "aarch64")]
+            Isa::NeonI8mm => neoni8mm::$($item)*,
+            #[cfg(target_arch = "aarch64")]
+            Isa::NeonDot => neondot::$($item)*,
             #[cfg(target_arch = "aarch64")]
             Isa::Neon => neon::$($item)*,
             _ => scalar::$($item)*,

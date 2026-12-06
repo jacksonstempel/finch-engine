@@ -4,7 +4,9 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Isa {
     Scalar,
-    Neon,       // ARM64 NEON + FMA (Apple Silicon M1..M4 and 64-bit ARM)
+    Neon,       // ARM64 NEON + FMA (Apple Silicon M1 and 64-bit ARMv8)
+    NeonDot,    // and ARMv8.2 DotProd (sdot: Apple Silicon M1, AWS Graviton2, Snapdragon)
+    NeonI8mm,   // and ARMv8.6 I8MM (smmla/usmmla: Apple Silicon M2..M4, AWS Graviton3/4, Neoverse V1/V2/N2)
     Avx2,       // AVX2 + FMA + F16C
     Avx2Vnni,   // and AVX-VNNI (VEX vpdpwssd: Intel Alder Lake and later client processors)
     Avx512,     // AVX-512 F/BW/VL
@@ -12,12 +14,17 @@ pub enum Isa {
 }
 
 impl Isa {
-    pub const ALL: [Isa; 6] = [Isa::Scalar, Isa::Neon, Isa::Avx2, Isa::Avx2Vnni, Isa::Avx512, Isa::Avx512Vnni];
+    pub const ALL: [Isa; 8] = [
+        Isa::Scalar, Isa::Neon, Isa::NeonDot, Isa::NeonI8mm,
+        Isa::Avx2, Isa::Avx2Vnni, Isa::Avx512, Isa::Avx512Vnni,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Isa::Scalar => "scalar",
             Isa::Neon => "neon",
+            Isa::NeonDot => "neon-dot",
+            Isa::NeonI8mm => "neon-i8mm",
             Isa::Avx2 => "avx2",
             Isa::Avx2Vnni => "avx2vnni",
             Isa::Avx512 => "avx512",
@@ -33,7 +40,7 @@ impl Isa {
             && is_x86_feature_detected!("avx512vl");
         match self {
             Isa::Scalar => true,
-            Isa::Neon => false,
+            Isa::Neon | Isa::NeonDot | Isa::NeonI8mm => false,
             Isa::Avx2 => avx2,
             Isa::Avx2Vnni => avx2 && is_x86_feature_detected!("avxvnni"),
             Isa::Avx512 => avx512,
@@ -43,9 +50,12 @@ impl Isa {
 
     #[cfg(target_arch = "aarch64")]
     pub fn available(self) -> bool {
+        let neon = std::arch::is_aarch64_feature_detected!("neon");
         match self {
             Isa::Scalar => true,
-            Isa::Neon => std::arch::is_aarch64_feature_detected!("neon"),
+            Isa::Neon => neon,
+            Isa::NeonDot => neon && std::arch::is_aarch64_feature_detected!("dotprod"),
+            Isa::NeonI8mm => neon && std::arch::is_aarch64_feature_detected!("i8mm"),
             _ => false,
         }
     }
