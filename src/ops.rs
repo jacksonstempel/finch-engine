@@ -125,7 +125,7 @@ thread_local! {
     pub static ON_LAYER: std::cell::RefCell<Option<Box<dyn FnMut(usize, usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
-fn check_stop() {
+pub(crate) fn check_stop() {
     let stop = STOP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
     if stop {
         std::panic::resume_unwind(Box::new(Stopped));

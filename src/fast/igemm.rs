@@ -94,6 +94,74 @@ imicro!(imicro_avx512vnni, "avx512f,avx512bw,avx512vl,avx512vnni", MR = 12, V = 
         _mm512_loadu_si512, _mm512_set1_epi32, |acc, x, b| _mm512_dpwssd_epi32(acc, x, b), _mm512_cvtepi32_ps,
         _mm512_loadu_ps, _mm512_add_ps, _mm512_storeu_ps);
 
+/// ARM64 NEON integer micro-kernel: MR = 8 rows x 2 registers of 4 i32 lanes (nr = 8 outputs), keeping all 16
+/// accumulators in v0..v15 across the whole block. Uses baseline ARMv8 NEON (`uzp1`/`uzp2` + indexed `smlal` via
+/// `vmlal_laneq_s16` with zero `dup` instructions), saturating Apple Silicon's 4-wide NEON pipes and matching
+/// `imicro_scalar` bit-for-bit.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline(never)]
+pub unsafe fn imicro_neon(a: &[[u32; PAIRS]; 8], b: &[u32], c: &mut [f32], stride: usize, pairs: usize) {
+    use std::arch::aarch64::*;
+    const MR: usize = 8;
+    const V: usize = 4;
+    let need_c = (MR - 1).checked_mul(stride).and_then(|x| x.checked_add(2 * V)).expect("stride overflow");
+    assert!(pairs <= PAIRS && b.len() >= pairs * 2 * V && c.len() >= need_c);
+    let mut acc = [[vdupq_n_s32(0); 2]; MR];
+    let bp = b.as_ptr() as *const i16;
+
+    macro_rules! mac_row {
+        ($row:literal, $xa:ident, $le:literal, $lo:literal, $we0:ident, $we1:ident, $wo0:ident, $wo1:ident) => {
+            acc[$row][0] = vmlal_laneq_s16::<$le>(acc[$row][0], $we0, $xa);
+            acc[$row][0] = vmlal_laneq_s16::<$lo>(acc[$row][0], $wo0, $xa);
+            acc[$row][1] = vmlal_laneq_s16::<$le>(acc[$row][1], $we1, $xa);
+            acc[$row][1] = vmlal_laneq_s16::<$lo>(acc[$row][1], $wo1, $xa);
+        };
+    }
+
+    for p in 0..pairs {
+        // 8 lanes of packed (even_i16, odd_i16) = 16 i16s; de-interleave into 8 even weights and 8 odd weights.
+        let b01 = vld1q_s16(bp.add(p * 4 * V));
+        let b23 = vld1q_s16(bp.add(p * 4 * V + 2 * V));
+        let w_even = vuzp1q_s16(b01, b23);
+        let w_odd = vuzp2q_s16(b01, b23);
+        let (we0, we1) = (vget_low_s16(w_even), vget_high_s16(w_even));
+        let (wo0, wo1) = (vget_low_s16(w_odd), vget_high_s16(w_odd));
+
+        // Pack 4 rows (8 i16s) per vector register so all 32 MACs use lane-indexed smlal with zero vdup instructions.
+        let a03: [u32; 4] = [
+            *a.get_unchecked(0).get_unchecked(p),
+            *a.get_unchecked(1).get_unchecked(p),
+            *a.get_unchecked(2).get_unchecked(p),
+            *a.get_unchecked(3).get_unchecked(p),
+        ];
+        let a47: [u32; 4] = [
+            *a.get_unchecked(4).get_unchecked(p),
+            *a.get_unchecked(5).get_unchecked(p),
+            *a.get_unchecked(6).get_unchecked(p),
+            *a.get_unchecked(7).get_unchecked(p),
+        ];
+        let xa0 = vld1q_s16(a03.as_ptr() as *const i16);
+        let xa1 = vld1q_s16(a47.as_ptr() as *const i16);
+
+        mac_row!(0, xa0, 0, 1, we0, we1, wo0, wo1);
+        mac_row!(1, xa0, 2, 3, we0, we1, wo0, wo1);
+        mac_row!(2, xa0, 4, 5, we0, we1, wo0, wo1);
+        mac_row!(3, xa0, 6, 7, we0, we1, wo0, wo1);
+        mac_row!(4, xa1, 0, 1, we0, we1, wo0, wo1);
+        mac_row!(5, xa1, 2, 3, we0, we1, wo0, wo1);
+        mac_row!(6, xa1, 4, 5, we0, we1, wo0, wo1);
+        mac_row!(7, xa1, 6, 7, we0, we1, wo0, wo1);
+    }
+    let cp = c.as_mut_ptr();
+    for i in 0..MR {
+        for h in 0..2 {
+            let at = cp.add(i * stride + h * V);
+            vst1q_f32(at, vaddq_f32(vld1q_f32(at), vcvtq_f32_s32(acc[i][h])));
+        }
+    }
+}
+
 /// c[r][j] += sum_{p < pairs} A[r][p] . B[p][j] (pairs of terms) for r < rows and j < slices * nr.
 /// `a`: rows of pairs, `a_stride` pairs apart. `panel`: `slices` blocks of nr lanes, each `pairs` rows of nr.
 /// `c` has `rows` rounded up to a multiple of MR rows of slices * nr values (the extra rows are scratch).

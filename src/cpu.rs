@@ -4,6 +4,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Isa {
     Scalar,
+    Neon,       // ARM64 NEON + FMA (Apple Silicon M1..M4 and 64-bit ARM)
     Avx2,       // AVX2 + FMA + F16C
     Avx2Vnni,   // and AVX-VNNI (VEX vpdpwssd: Intel Alder Lake and later client processors)
     Avx512,     // AVX-512 F/BW/VL
@@ -11,11 +12,12 @@ pub enum Isa {
 }
 
 impl Isa {
-    pub const ALL: [Isa; 5] = [Isa::Scalar, Isa::Avx2, Isa::Avx2Vnni, Isa::Avx512, Isa::Avx512Vnni];
+    pub const ALL: [Isa; 6] = [Isa::Scalar, Isa::Neon, Isa::Avx2, Isa::Avx2Vnni, Isa::Avx512, Isa::Avx512Vnni];
 
     pub fn name(self) -> &'static str {
         match self {
             Isa::Scalar => "scalar",
+            Isa::Neon => "neon",
             Isa::Avx2 => "avx2",
             Isa::Avx2Vnni => "avx2vnni",
             Isa::Avx512 => "avx512",
@@ -31,6 +33,7 @@ impl Isa {
             && is_x86_feature_detected!("avx512vl");
         match self {
             Isa::Scalar => true,
+            Isa::Neon => false,
             Isa::Avx2 => avx2,
             Isa::Avx2Vnni => avx2 && is_x86_feature_detected!("avxvnni"),
             Isa::Avx512 => avx512,
@@ -38,7 +41,16 @@ impl Isa {
         }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    pub fn available(self) -> bool {
+        match self {
+            Isa::Scalar => true,
+            Isa::Neon => std::arch::is_aarch64_feature_detected!("neon"),
+            _ => false,
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub fn available(self) -> bool {
         self == Isa::Scalar
     }
@@ -66,6 +78,11 @@ pub fn describe() -> String {
         macro_rules! f { ($($x:tt),*) => { $( if is_x86_feature_detected!($x) { have.push($x); } )* } }
         f!("sse4.2", "avx", "avx2", "fma", "f16c", "avx512f", "avx512bw", "avx512vl", "avx512vnni", "avx512bf16",
            "avx512fp16", "avxvnni");
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        macro_rules! f { ($($x:tt),*) => { $( if std::arch::is_aarch64_feature_detected!($x) { have.push($x); } )* } }
+        f!("neon", "fp16", "dotprod", "i8mm", "bf16", "sve");
     }
     have.join(" ")
 }
