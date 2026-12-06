@@ -56,8 +56,8 @@ usage: finch FILE.fasta ... | SEQUENCE | -  [options]   (several files: read as 
 options:
   -o, --out FILE     write a table (protein, GO id, name, score, raw score) instead of printing: tab-separated;
                      comma-separated for a .csv name; a JSON array for .json, one protein per line for .jsonl;
-                     - writes it to the standard output
-  --format F         tsv, csv, json or jsonl: the table's format whatever the name (alone: to the standard output)
+                     GAF 2.2 for .gaf; - writes it to the standard output
+  --format F         tsv, csv, json, jsonl or gaf: the table's format whatever the name (alone: to the standard output)
   --top N            terms per protein (default: 20 when printing, all with -o)
   --min-score X      only terms scoring at least X (default: 0 when printing, 0.01 with -o; 0.5 with --no-parents)
   --no-parents       hide a term when one of its more specific terms also reaches the cutoff
@@ -93,13 +93,14 @@ pub(crate) struct Args {
     format: Option<Format>, // --format, else from the -o name
 }
 
-/// The table's format: tab- or comma-separated, a JSON array, or JSON Lines (one protein per line).
-#[derive(Clone, Copy, PartialEq)]
+/// The output format: tab- or comma-separated, a JSON array, JSON Lines (one protein per line), or GAF 2.2.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Format {
     Tsv,
     Csv,
     Json,
     Jsonl,
+    Gaf,
 }
 
 impl Format {
@@ -109,9 +110,61 @@ impl Format {
             "csv" => Format::Csv,
             "json" => Format::Json,
             "jsonl" | "ndjson" => Format::Jsonl,
+            "gaf" => Format::Gaf,
             _ => return None,
         })
     }
+}
+
+/// Howard Hinnant's civil-from-days algorithm: days since 1970-01-01 to (year, month, day).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+fn gaf_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let (y, m, d) = civil_from_days(secs.div_euclid(86400));
+    format!("{y:04}{m:02}{d:02}")
+}
+
+fn write_gaf_header(out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(out, "!gaf-version: 2.2")?;
+    writeln!(out, "!generated-by: finch {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn gaf_row(id: &str, go_id: &str, date: &str) -> String {
+    let id = id.replace(['\t', '\n', '\r'], " ");
+    [
+        "finch",
+        &id,
+        &id,
+        "enables",
+        go_id,
+        "finch:predict",
+        "IEA",
+        "",
+        "F",
+        "",
+        "",
+        "protein",
+        "",
+        date,
+        "finch",
+        "",
+        "",
+    ]
+    .join("\t")
 }
 
 /// The table being written (FILE.partial until the run is over), removed when finch stops on an error.
@@ -189,7 +242,7 @@ fn parse(argv: &[String]) -> Args {
             "--dump" => a.dump = Some(PathBuf::from(val())),
             "--scores" => a.scores = Some(PathBuf::from(val())),
             "--batch-tokens" => a.batch_tokens = num(val(), arg),
-            "--format" => a.format = Some(Format::parse(&val()).unwrap_or_else(|| fail("--format: tsv, csv, json or jsonl"))),
+            "--format" => a.format = Some(Format::parse(&val()).unwrap_or_else(|| fail("--format: tsv, csv, json, jsonl or gaf"))),
             s if s.starts_with('-') && s.len() > 1 => fail(&format!("unknown option {s} (finch --help)")),
             s if a.input.is_none() => a.input = Some(s.to_string()),
             s => a.more.push(s.to_string()),
@@ -943,6 +996,7 @@ fn main() {
         .unwrap_or(Format::Tsv);
     let csv = format == Format::Csv;
     let json = matches!(format, Format::Json | Format::Jsonl);
+    let gaf = format == Format::Gaf;
     // a device or pipe (/dev/null, /dev/stdout, a named pipe) is written as it is, with no .partial
     let special = |p: &Path| std::fs::metadata(p).is_ok_and(|m| !m.is_file() && !m.is_dir());
     let file = args.out.clone().filter(|p| p.as_os_str() != "-" && !builtin);
@@ -974,7 +1028,11 @@ fn main() {
     };
     let to_file = args.out.is_some() || args.format.is_some(); // a table (--format alone: to the standard output)
     if to_file && !builtin && !json {
-        row(&mut out, &["protein_id", "go_id", "go_name", "score", "raw_score"]);
+        if gaf {
+            written(write_gaf_header(&mut out));
+        } else {
+            row(&mut out, &["protein_id", "go_id", "go_name", "score", "raw_score"]);
+        }
     }
     if format == Format::Json && !builtin {
         written(write!(out, "["));
@@ -1046,6 +1104,7 @@ fn main() {
     let (total, residues): (usize, usize) = (seqs.len(), seqs.iter().map(|s| s.chars().count()).sum());
     let start = Instant::now();
     let (mut done, mut done_residues, mut shown) = (0usize, 0usize, Instant::now());
+    let date = gaf.then(gaf_date).unwrap_or_default();
     let mut all: Vec<f32> = Vec::new();
     run(&m, &mut dev, &seqs, budget, args.dump.as_deref(), &mut |p, s| {
         let raw = s.raw;
@@ -1075,7 +1134,9 @@ fn main() {
             }
         }
         for j in chosen.into_iter().filter(|_| !json) {
-            if to_file {
+            if gaf {
+                written(writeln!(out, "{}", gaf_row(&ids[p], &m.terms[j], &date)));
+            } else if to_file {
                 row(&mut out, &[&ids[p], &m.terms[j], &m.names[j], &format!("{:.4}", prop[j]), &format!("{:.4}", raw[j])]);
             } else {
                 written(writeln!(out, "{:.3}  {}  {}", prop[j], m.terms[j], m.names[j]));
@@ -1108,5 +1169,75 @@ fn main() {
     // would only cost time (a GPU device prints its timers and kernel counts when closed: then it is closed)
     if std::env::var_os("FINCH_TIMERS").is_none() && std::env::var_os("FINCH_DEBUG").is_none() {
         exit(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_parse_supports_gaf_and_extensions() {
+        assert_eq!(Format::parse("gaf"), Some(Format::Gaf));
+        assert_eq!(Format::parse("GAF"), Some(Format::Gaf));
+        assert_eq!(Format::parse("tsv"), Some(Format::Tsv));
+        assert_eq!(Format::parse("csv"), Some(Format::Csv));
+        assert_eq!(Format::parse("json"), Some(Format::Json));
+        assert_eq!(Format::parse("jsonl"), Some(Format::Jsonl));
+        assert_eq!(Format::parse("unknown"), None);
+        let ext = Path::new("out.gaf").extension().and_then(|e| Format::parse(&e.to_string_lossy()));
+        assert_eq!(ext, Some(Format::Gaf));
+    }
+
+    #[test]
+    fn civil_date_conversion_and_gaf_date() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(10957), (2000, 1, 1));
+        assert_eq!(civil_from_days(11016), (2000, 2, 29));
+        assert_eq!(civil_from_days(11017), (2000, 3, 1));
+        assert_eq!(civil_from_days(20000), (2024, 10, 4));
+        assert_eq!(civil_from_days(20793), (2026, 12, 6));
+        let d = gaf_date();
+        assert_eq!(d.len(), 8);
+        assert!(d.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn gaf_header_and_17_columns() {
+        let mut buf = Vec::new();
+        write_gaf_header(&mut buf).unwrap();
+        let header = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = header.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "!gaf-version: 2.2");
+        assert!(lines[1].starts_with("!generated-by: finch "));
+
+        let line = gaf_row("sp|P12345|TEST_HUMAN", "GO:0003674", "20261206");
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols, [
+            "finch",
+            "sp|P12345|TEST_HUMAN",
+            "sp|P12345|TEST_HUMAN",
+            "enables",
+            "GO:0003674",
+            "finch:predict",
+            "IEA",
+            "",
+            "F",
+            "",
+            "",
+            "protein",
+            "",
+            "20261206",
+            "finch",
+            "",
+            "",
+        ]);
+
+        let sanitized = gaf_row("bad\tid\nwith\rws", "GO:0005515", "20261206");
+        let scols: Vec<&str> = sanitized.split('\t').collect();
+        assert_eq!(scols.len(), 17);
+        assert_eq!(scols[1], "bad id with ws");
+        assert_eq!(scols[2], "bad id with ws");
     }
 }
