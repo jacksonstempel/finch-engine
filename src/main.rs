@@ -539,12 +539,37 @@ fn cpu_speed(m: &Model, k: &dyn Kernels) -> f64 {
     2.0 * (256 * lin.n_in * lin.n_out) as f64 / best.max(1e-9)
 }
 
+/// Proteins per length-bucketing chunk (used uniformly by CLI and GUI).
+const CHUNK_PROTEINS: usize = 512;
+
+/// Approximate encoder compute work (GFLOPs) for a protein of `residues` residues on model `m`.
+pub(crate) fn protein_work(m: &Model, residues: usize) -> f64 {
+    if residues == 0 {
+        return 0.0;
+    }
+    let w = m.width as f64;
+    let ffn = m.ffn as f64;
+    let layers = m.layers.len().max(1) as f64;
+    let linear_per_tok = 2.0 * (4.0 * w * w + 2.0 * w * ffn);
+    let attn_per_pair = 4.0 * w;
+    let flops: f64 = seq::windows(residues, m.window)
+        .into_iter()
+        .map(|(_, size)| {
+            let l = (size + 2) as f64;
+            l * linear_per_tok + l * l * attn_per_pair
+        })
+        .sum();
+    (flops * layers) / 1e9
+}
+
 /// What the model says about one protein: `raw` scores (terms), before the ontology. `logits` and `pooled` (the
-/// head's input) are there for --dump; the CUDA path fills them only then.
-struct Scores {
-    raw: Vec<f32>,
-    logits: Vec<f32>,
-    pooled: Vec<f32>,
+/// head's input) are there for --dump; the CUDA path fills them only then. `focus` (per-residue composite attention
+/// fold-enrichment) is filled only when requested by the GUI for small inputs.
+pub(crate) struct Scores {
+    pub raw: Vec<f32>,
+    pub logits: Vec<f32>,
+    pub pooled: Vec<f32>,
+    pub focus: Vec<f32>,
 }
 
 /// The windows of a protein of `length` residues for the CUDA path, which joins them on the card: (first residue,
@@ -578,7 +603,7 @@ fn cuda_batch(m: &Model, seqs: &[String], k: usize, budget: usize) -> (cuda::Bat
 
 /// The CUDA path of `run` on one card: batches of whole proteins, everything on the card. Returns how many proteins
 /// it did: all of them, unless the card failed (then the caller finishes on the CPU).
-fn run_cuda(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option<&Path>, emit: &mut dyn FnMut(usize, Scores)) -> usize {
+fn run_cuda(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option<&Path>, want_focus: bool, emit: &mut dyn FnMut(usize, Scores)) -> usize {
     let (width, terms) = (m.width, m.terms.len());
     let fail_at = gpus::injected(1)[0];
     let mut budget = budget; // smaller if the card runs out of memory
@@ -598,13 +623,13 @@ fn run_cuda(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: O
         };
         let timer = timer::Timer::start("cuda_pass");
         count += 1;
-        let scores = if fail_at == Some(count) {
+        let out = if fail_at == Some(count) {
             Err(format!("failure injected at its batch {count} (FINCH_CUDA_FAIL)"))
         } else {
-            dev.cuda.as_mut().unwrap().forward(&batch, if dump.is_some() { Some(&mut tap) } else { None })
+            dev.cuda.as_mut().unwrap().forward(&batch, if dump.is_some() { Some(&mut tap) } else { None }, want_focus.then_some(m))
         };
         drop(timer);
-        let scores = match scores {
+        let (scores, mut focuses) = match out {
             Ok(s) => s,
             Err(e) if e.contains("out of GPU memory") && n > 1 => {
                 // the card has less memory free than when it was opened: smaller batches
@@ -616,7 +641,7 @@ fn run_cuda(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: O
                 // one protein too long for the card's memory (a batch of its own): it alone on the CPU (the CPU
                 // kernels the device keeps), the rest on the card; unwind-safe so GUI cancel keeps `dev.cuda`
                 eprintln!("{}: {e}; protein {} ({} residues) does not fit on the card: computing it on the CPU", dev.name, k + 1, seqs[k].chars().count());
-                on_cpu(m, &mut dev.kernels, &seqs[k], &mut |s| emit(k, s));
+                on_cpu(m, &mut dev.kernels, &seqs[k], want_focus, &mut |s| emit(k, s));
                 k += 1;
                 continue;
             }
@@ -635,7 +660,8 @@ fn run_cuda(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: O
         }
         for i in 0..n {
             let part = |x: &[f32]| if x.is_empty() { Vec::new() } else { x[i * x.len() / n..(i + 1) * x.len() / n].to_vec() };
-            emit(k + i, Scores { raw: scores[i * terms..(i + 1) * terms].to_vec(), logits: part(&logits), pooled: part(&pooled) });
+            let focus = if want_focus && i < focuses.len() { std::mem::take(&mut focuses[i]) } else { Vec::new() };
+            emit(k + i, Scores { raw: scores[i * terms..(i + 1) * terms].to_vec(), logits: part(&logits), pooled: part(&pooled), focus });
         }
         k += n;
     }
@@ -647,7 +673,7 @@ fn run_cuda(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: O
 /// card failed (then the caller finishes on the CPU); a card that fails leaves its batches to the others.
 /// Out of memory (gpus.rs): the card halves the batch and later batches are smaller; a protein that does not fit on
 /// a card alone is computed on the CPU (the CPU kernels the device keeps), in its place, as on one card.
-fn run_gpus(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, emit: &mut dyn FnMut(usize, Scores)) -> usize {
+fn run_gpus(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, want_focus: bool, emit: &mut dyn FnMut(usize, Scores)) -> usize {
     let g = dev.gpus.as_mut().unwrap();
     let kernels = &mut dev.kernels;
     let terms = m.terms.len();
@@ -664,16 +690,17 @@ fn run_gpus(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, emit: &
         let (batch, _) = cuda_batch(m, seqs, k, budget.min(limit.load(std::sync::atomic::Ordering::SeqCst)));
         let first = k;
         k += batch.proteins();
-        Some((first, Arc::new(batch)))
-    }, |(first, batch), out| {
+        Some((first, Arc::new(batch), want_focus))
+    }, |(first, batch, _), mut out| {
         let _t = timer::Timer::start("emit");
         for i in 0..batch.proteins() {
             let p = first + i;
             if out.unfit.contains(&i) {
                 eprintln!("{name}: out of GPU memory; protein {} ({} residues) does not fit on the card: computing it on the CPU", p + 1, seqs[p].chars().count());
-                on_cpu(m, kernels, &seqs[p], &mut |s| emit(p, s));
+                on_cpu(m, kernels, &seqs[p], want_focus, &mut |s| emit(p, s));
             } else {
-                emit(p, Scores { raw: out.scores[i * terms..(i + 1) * terms].to_vec(), logits: Vec::new(), pooled: Vec::new() });
+                let focus = if want_focus && i < out.focus.len() { std::mem::take(&mut out.focus[i]) } else { Vec::new() };
+                emit(p, Scores { raw: out.scores[i * terms..(i + 1) * terms].to_vec(), logits: Vec::new(), pooled: Vec::new(), focus });
             }
         }
         done = first + batch.proteins();
@@ -690,10 +717,10 @@ fn run_gpus(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, emit: &
 
 /// One protein on the CPU with `kernels` (the CPU kernels a GPU device keeps), for a protein too long for the
 /// card's memory; `kernels` is given back also if `emit` unwinds (the GUI's cancel).
-fn on_cpu(m: &Model, kernels: &mut Box<dyn Kernels>, seq: &String, emit: &mut dyn FnMut(Scores)) {
+fn on_cpu(m: &Model, kernels: &mut Box<dyn Kernels>, seq: &String, want_focus: bool, emit: &mut dyn FnMut(Scores)) {
     let mut cpu = Device { name: "CPU".into(), int16: false, kernels: std::mem::replace(kernels, Box::new(ops::Reference)), metal: None, gpu: None, cuda: None, gpus: None };
     let budget = cpu.budget();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(m, &mut cpu, std::slice::from_ref(seq), budget, None, &mut |_, s| emit(s))));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_slice(m, &mut cpu, std::slice::from_ref(seq), budget, None, want_focus, &mut |_, s| emit(s))));
     *kernels = cpu.kernels;
     if let Err(e) = r {
         std::panic::resume_unwind(e);
@@ -702,7 +729,7 @@ fn on_cpu(m: &Model, kernels: &mut Box<dyn Kernels>, seq: &String, emit: &mut dy
 
 /// The Metal path of `run`: batches of whole proteins, full pass (embed -> layers -> blend -> pool -> head -> sigmoid)
 /// on Apple Metal unified memory. Matches `run_cuda` with OOM batch-halving and unwind-safe single-protein CPU fallback.
-fn run_metal(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option<&Path>, emit: &mut dyn FnMut(usize, Scores)) -> usize {
+fn run_metal(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option<&Path>, want_focus: bool, emit: &mut dyn FnMut(usize, Scores)) -> usize {
     let (width, terms) = (m.width, m.terms.len());
     let mut budget = budget;
     let mut k = 0;
@@ -719,9 +746,9 @@ fn run_metal(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: 
             },
         };
         let timer = timer::Timer::start("metal_pass");
-        let scores = dev.metal.as_mut().unwrap().forward(&batch, if dump.is_some() { Some(&mut tap) } else { None });
+        let out = dev.metal.as_mut().unwrap().forward(&batch, if dump.is_some() { Some(&mut tap) } else { None }, want_focus.then_some(m));
         drop(timer);
-        let scores = match scores {
+        let (scores, mut focuses) = match out {
             Ok(s) => s,
             Err(e) if e.contains("out of GPU memory") && n > 1 => {
                 budget = (batch.ids.len() / 2).max(1);
@@ -733,7 +760,7 @@ fn run_metal(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: 
                 let g = dev.metal.take();
                 let cpu_budget = dev.budget();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(m, dev, &seqs[k..k + 1], cpu_budget, None, &mut |_, s| emit(k, s));
+                    run_slice(m, dev, &seqs[k..k + 1], cpu_budget, None, want_focus, &mut |_, s| emit(k, s));
                 }));
                 dev.metal = g;
                 if let Err(p) = r {
@@ -758,16 +785,16 @@ fn run_metal(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: 
         }
         for i in 0..n {
             let part = |x: &[f32]| if x.is_empty() { Vec::new() } else { x[i * x.len() / n..(i + 1) * x.len() / n].to_vec() };
-            emit(k + i, Scores { raw: scores[i * terms..(i + 1) * terms].to_vec(), logits: part(&logits), pooled: part(&pooled) });
+            let focus = if want_focus && i < focuses.len() { std::mem::take(&mut focuses[i]) } else { Vec::new() };
+            emit(k + i, Scores { raw: scores[i * terms..(i + 1) * terms].to_vec(), logits: part(&logits), pooled: part(&pooled), focus });
         }
         k += n;
     }
     k
 }
 
-/// Runs the proteins through the model in input order; `emit(index, scores)` is called once per protein, in order.
-/// `dump`: folder for the intermediate tensors (.npy, named as tools/golden.py names them).
-fn run(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option<&Path>, emit: &mut dyn FnMut(usize, Scores)) {
+/// Runs a slice of proteins through the active device in slice order without reordering.
+fn run_slice(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option<&Path>, want_focus: bool, emit: &mut dyn FnMut(usize, Scores)) {
     struct Win {
         protein: usize,
         index: usize,
@@ -777,11 +804,11 @@ fn run(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option
     }
     let full_gpu = dev.on_cards() || dev.metal.is_some();
     let done = if dev.gpus.is_some() {
-        run_gpus(m, dev, seqs, budget, emit) // (never with --dump: Device::open takes one card then)
+        run_gpus(m, dev, seqs, budget, want_focus, emit) // (never with --dump: Device::open takes one card then)
     } else if dev.cuda.is_some() {
-        run_cuda(m, dev, seqs, budget, dump, emit)
+        run_cuda(m, dev, seqs, budget, dump, want_focus, emit)
     } else if dev.metal.is_some() {
-        run_metal(m, dev, seqs, budget, dump, emit)
+        run_metal(m, dev, seqs, budget, dump, want_focus, emit)
     } else {
         0
     };
@@ -832,13 +859,85 @@ fn run(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option
             seq::join(&mut states, &hidden[(s.start + 1) * width..(s.start + s.len - 1) * width], w.start, width);
             if w.last {
                 let _t = timer::Timer::start("head");
-                let pooled = ops::pool(m, &states);
+                let (pooled, focus) = if want_focus {
+                    ops::pool_with_focus(m, &states)
+                } else {
+                    (ops::pool(m, &states), Vec::new())
+                };
                 let logits = ops::head(dev.kernels.as_ref(), m, &pooled);
                 states.clear();
-                emit(w.protein, Scores { raw: sigmoid(&logits), logits, pooled });
+                emit(w.protein, Scores { raw: sigmoid(&logits), logits, pooled, focus });
             }
         }
     }
+}
+
+/// Runs the proteins through the model with unified chunked length-bucketing (`CHUNK_PROTEINS`): each chunk is
+/// sorted longest-first for the backend and emitted to `emit(orig_idx, scores)` in exact original input order.
+/// Reordering is skipped when `dump.is_some()` (so `--dump s00.w0.*` filenames stay 1:1 with input order) or
+/// `seqs.len() <= 2`. When `on_progress` is given, it is invoked with `(orig_idx, immediately_emitted)` right
+/// after each protein finishes on the backend.
+pub(crate) fn run_opts(
+    m: &Model,
+    dev: &mut Device,
+    seqs: &[String],
+    budget: usize,
+    dump: Option<&Path>,
+    want_focus: bool,
+    mut on_progress: Option<&mut dyn FnMut(usize, bool)>,
+    emit: &mut dyn FnMut(usize, Scores),
+) {
+    if dump.is_some() || seqs.len() <= 2 {
+        run_slice(m, dev, seqs, budget, dump, want_focus, &mut |p, s| {
+            if let Some(cb) = on_progress.as_mut() {
+                cb(p, true);
+            }
+            emit(p, s);
+        });
+        return;
+    }
+    let mut chunk_budget = budget;
+    let mut base = 0;
+    while base < seqs.len() {
+        let end = (base + CHUNK_PROTEINS).min(seqs.len());
+        let chunk_len = end - base;
+        let mut order: Vec<usize> = (0..chunk_len).collect();
+        order.sort_by(|&a, &b| {
+            seqs[base + b].chars().count().cmp(&seqs[base + a].chars().count())
+                .then_with(|| a.cmp(&b))
+        });
+        let sorted_seqs: Vec<String> = order.iter().map(|&i| seqs[base + i].clone()).collect();
+        let mut ready: Vec<Option<Scores>> = (0..chunk_len).map(|_| None).collect();
+        let mut next_emit = 0usize;
+        let was_gpu = dev.on_cards() || dev.metal.is_some();
+        run_slice(m, dev, &sorted_seqs, chunk_budget, None, want_focus, &mut |sorted_i, scores| {
+            let local_i = order[sorted_i];
+            let orig_i = base + local_i;
+            let immediate = local_i == next_emit;
+            if let Some(cb) = on_progress.as_mut() {
+                cb(orig_i, immediate);
+            }
+            ready[local_i] = Some(scores);
+            while next_emit < chunk_len {
+                if let Some(s) = ready[next_emit].take() {
+                    emit(base + next_emit, s);
+                    next_emit += 1;
+                } else {
+                    break;
+                }
+            }
+        });
+        if was_gpu && !(dev.on_cards() || dev.metal.is_some()) {
+            chunk_budget = dev.budget();
+        }
+        base = end;
+    }
+}
+
+/// Runs the proteins through the model in input order; `emit(index, scores)` is called once per protein, in order.
+/// `dump`: folder for the intermediate tensors (.npy, named as tools/golden.py names them).
+fn run(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, dump: Option<&Path>, emit: &mut dyn FnMut(usize, Scores)) {
+    run_opts(m, dev, seqs, budget, dump, false, None, emit);
 }
 
 fn sigmoid(logits: &[f32]) -> Vec<f32> {
@@ -930,7 +1029,7 @@ fn check_each(m: &Model, g: &mut gpus::Gpus, last: usize) -> Vec<Option<Result<(
     while k < all.len() {
         let (batch, _) = cuda_batch(m, &all, k, g.budget);
         let p = batch.proteins();
-        for (w, r) in g.pool.each(&(k, Arc::new(batch))).into_iter().enumerate() {
+        for (w, r) in g.pool.each(&(k, Arc::new(batch), false)).into_iter().enumerate() {
             match (r, &mut acc[w]) {
                 (Some(Ok(out)), slot @ Some(Ok(_))) if !out.unfit.is_empty() => *slot = Some(Err("a self-test protein does not fit in the card's memory".into())),
                 (Some(Ok(out)), Some(Ok(a))) => {
@@ -1364,5 +1463,19 @@ mod tests {
         assert_eq!(scols.len(), 17);
         assert_eq!(scols[1], "bad id with ws");
         assert_eq!(scols[2], "bad id with ws");
+    }
+
+    #[test]
+    fn protein_work_scales_with_length_and_windows() {
+        let m = Model::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"))).unwrap();
+        assert_eq!(protein_work(&m, 0), 0.0);
+        let w1 = protein_work(&m, 1);
+        let w100 = protein_work(&m, 100);
+        let w500 = protein_work(&m, 500);
+        let w1022 = protein_work(&m, 1022);
+        let w1500 = protein_work(&m, 1500);
+        assert!(w1 > 0.0 && w1 < w100 && w100 < w500 && w500 < w1022 && w1022 < w1500);
+        let w1000 = protein_work(&m, 1000);
+        assert!(w1500 > 1.5 * w1000, "w1500={w1500}, w1000={w1000}");
     }
 }

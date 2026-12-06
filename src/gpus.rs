@@ -13,22 +13,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// A job: the batch of proteins from index `.0` on.
-pub type Job = (usize, Arc<Batch>);
+/// A job: the batch of proteins from index `.0` on, and whether per-residue focus is requested.
+pub type Job = (usize, Arc<Batch>, bool);
 
-/// A batch's result: the scores of its proteins (proteins x terms), and the proteins (indices in the batch) that do
-/// not fit on the card even alone: their scores are zeros here, the CPU computes them.
+/// A batch's result: the scores of its proteins (proteins x terms), optional per-protein focus vectors, and the
+/// proteins (indices in the batch) that do not fit on the card even alone: their scores are zeros here, the CPU
+/// computes them.
 pub struct Out {
     pub scores: Vec<f32>,
+    pub focus: Vec<Vec<f32>>,
     pub unfit: Vec<usize>,
 }
 
 /// `g.forward` of batch `b` (proteins `first`.. of the job's batch), appended to `out`; on running out of memory the
 /// batch is halved and each half run the same way, and `limit` lowered to half the tokens that did not fit.
-fn fitted(g: &mut Gpu, b: &Batch, first: usize, terms: usize, limit: &AtomicUsize, out: &mut Out) -> Result<(), String> {
-    match g.forward(b, None) {
-        Ok(s) => {
+fn fitted(g: &mut Gpu, b: &Batch, first: usize, terms: usize, limit: &AtomicUsize, focus_model: Option<&Model>, out: &mut Out) -> Result<(), String> {
+    match g.forward(b, None, focus_model) {
+        Ok((s, f)) => {
             out.scores.extend_from_slice(&s);
+            out.focus.extend(f);
             Ok(())
         }
         Err(e) if e.contains("out of GPU memory") && b.proteins() > 1 => {
@@ -37,12 +40,15 @@ fn fitted(g: &mut Gpu, b: &Batch, first: usize, terms: usize, limit: &AtomicUsiz
                 eprintln!("{}: {e}; going on with batches of {half} tokens", g.name);
             }
             let h = b.proteins() / 2;
-            fitted(g, &b.part(0..h), first, terms, limit, out)?;
-            fitted(g, &b.part(h..b.proteins()), first + h, terms, limit, out)
+            fitted(g, &b.part(0..h), first, terms, limit, focus_model, out)?;
+            fitted(g, &b.part(h..b.proteins()), first + h, terms, limit, focus_model, out)
         }
         Err(e) if e.contains("out of GPU memory") => {
             out.unfit.push(first);
             out.scores.resize(out.scores.len() + terms, 0.0);
+            if focus_model.is_some() {
+                out.focus.push(Vec::new());
+            }
             Ok(())
         }
         Err(e) => Err(e),
@@ -119,11 +125,16 @@ impl Gpus {
             let mut g = Gpu::open_index(&model, list[w])?;
             let opened = Opened { name: g.name.clone(), startup: g.startup.clone(), budget: g.batch_tokens(), seconds: t.elapsed().as_secs_f64() };
             let mut busy = Busy { card: list[w], batches: 0, proteins: 0, seconds: 0.0, since: Instant::now() };
-            let (terms, limit) = (model.terms.len(), shared.clone());
+            let (terms, limit, model_w) = (model.terms.len(), shared.clone(), model.clone());
             let work: Work<Job, Out> = Box::new(move |job: &Job| {
                 let (t, b) = (Instant::now(), &mut busy); // the whole of `busy` moves in (not copies of its fields)
-                let mut out = Out { scores: Vec::with_capacity(job.1.proteins() * terms), unfit: Vec::new() };
-                let r = fitted(&mut g, &job.1, 0, terms, &limit, &mut out);
+                let focus_model = job.2.then_some(model_w.as_ref());
+                let mut out = Out {
+                    scores: Vec::with_capacity(job.1.proteins() * terms),
+                    focus: if job.2 { Vec::with_capacity(job.1.proteins()) } else { Vec::new() },
+                    unfit: Vec::new(),
+                };
+                let r = fitted(&mut g, &job.1, 0, terms, &limit, focus_model, &mut out);
                 (b.batches, b.proteins, b.seconds) = (b.batches + 1, b.proteins + job.1.proteins(), b.seconds + t.elapsed().as_secs_f64());
                 r.map(|()| out)
             });

@@ -39,7 +39,7 @@ impl Gpu {
     pub fn speed(&self) -> f64 { 0.0 }
     pub fn batch_tokens(&self) -> usize { 1024 }
     pub fn uses_simdgroup(&self) -> bool { false }
-    pub fn forward(&mut self, _b: &Batch, _tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<Vec<f32>, String> {
+    pub fn forward(&mut self, _b: &Batch, _tap: Option<&mut dyn FnMut(&str, &[f32])>, _focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
         Err("Metal is only available on macOS".into())
     }
 }
@@ -485,9 +485,9 @@ mod imp {
             self.rt.commit_and_wait(cb)
         }
 
-        /// Full forward pass on Metal (`Batch` -> raw GO scores `(proteins, terms)`).
+        /// Full forward pass on Metal (`Batch` -> raw GO scores `(proteins, terms)` and optional per-protein focus).
         /// Supports `--dump` taps ("emb", "layerNN", "final_ln", "pooled", "logits").
-        pub fn forward(&mut self, b: &Batch, mut tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<Vec<f32>, String> {
+        pub fn forward(&mut self, b: &Batch, mut tap: Option<&mut dyn FnMut(&str, &[f32])>, focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
             let t = b.ids.len();
             if b.res.len() < 2 || b.res[0] != 0 || t == 0 || b.win.first() != Some(&0)
                 || b.pos.len() != t || b.tok_res.len() != t || b.tok_w.len() != t {
@@ -712,8 +712,18 @@ mod imp {
                 }
                 self.gpu_time_total += gpu_dt;
 
-                let scores = std::slice::from_raw_parts(self.rt.buffer_contents(self.acts[SCORES].ptr) as *const f32, p * self.terms);
-                Ok(scores.to_vec())
+                let scores = std::slice::from_raw_parts(self.rt.buffer_contents(self.acts[SCORES].ptr) as *const f32, p * self.terms).to_vec();
+                let mut focuses = Vec::new();
+                if let Some(m) = focus_model {
+                    let hb = std::slice::from_raw_parts(self.rt.buffer_contents(self.acts[HB].ptr) as *const f32, r * w);
+                    focuses.reserve(p);
+                    for i in 0..p {
+                        let a = b.res[i] as usize * w;
+                        let z = b.res[i + 1] as usize * w;
+                        focuses.push(crate::ops::focus(m, &hb[a..z]));
+                    }
+                }
+                Ok((scores, focuses))
             }
         }
     }

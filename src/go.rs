@@ -3,6 +3,7 @@ use crate::weights::Model;
 
 pub struct Ontology {
     steps: Vec<(u32, u32)>, // (child, parent), every child's own incoming steps come before its outgoing ones
+    parents: Vec<Vec<u32>>, // direct is_a parents of each term
 }
 
 impl Ontology {
@@ -29,7 +30,7 @@ impl Ontology {
         if seen != n {
             return Err("the is_a graph has a cycle".to_string());
         }
-        Ok(Ontology { steps })
+        Ok(Ontology { steps, parents })
     }
 
     /// Each term gets the maximum score over itself and its is_a descendants.
@@ -51,6 +52,68 @@ impl Ontology {
             out[p as usize] = out[p as usize].max(prop[c as usize]);
         }
         out
+    }
+
+    /// Specific -> broader lineage of term `j`: `(chain, extra)`.
+    /// `chain` is the shortest path from `j` up to a root (excluding `j` itself), breaking ties by highest
+    /// propagated score (then term index). `extra` is any other ancestor of `j` with `prop[a] >= min_score`
+    /// not in `chain`, ordered descending by `prop` (then term index).
+    pub fn lineage(&self, j: usize, prop: &[f32], min_score: f32) -> (Vec<usize>, Vec<usize>) {
+        if j >= self.parents.len() || self.parents[j].is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut ancestors = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut seen = std::collections::HashSet::new();
+        for &p in &self.parents[j] {
+            let pu = p as usize;
+            if seen.insert(pu) {
+                queue.push_back(pu);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            ancestors.push(u);
+            for &p in &self.parents[u] {
+                let pu = p as usize;
+                if seen.insert(pu) {
+                    queue.push_back(pu);
+                }
+            }
+        }
+        let mut dist: std::collections::HashMap<usize, usize> = std::collections::HashMap::with_capacity(ancestors.len());
+        fn to_root(u: usize, parents: &[Vec<u32>], dist: &mut std::collections::HashMap<usize, usize>) -> usize {
+            if let Some(&d) = dist.get(&u) {
+                return d;
+            }
+            let d = parents[u].iter().map(|&p| 1 + to_root(p as usize, parents, dist)).min().unwrap_or(0);
+            dist.insert(u, d);
+            d
+        }
+        for &a in &ancestors {
+            to_root(a, &self.parents, &mut dist);
+        }
+        let score = |u: usize| prop.get(u).copied().unwrap_or(0.0);
+        let mut chain = Vec::new();
+        let mut in_chain = std::collections::HashSet::new();
+        let mut cur = j;
+        while let Some(&best) = self.parents[cur].iter().min_by(|&&a, &&b| {
+            let (au, bu) = (a as usize, b as usize);
+            dist[&au].cmp(&dist[&bu])
+                .then_with(|| score(bu).total_cmp(&score(au)))
+                .then_with(|| au.cmp(&bu))
+        }) {
+            let bu = best as usize;
+            if !in_chain.insert(bu) {
+                break;
+            }
+            chain.push(bu);
+            cur = bu;
+        }
+        let mut extra: Vec<usize> = ancestors.into_iter()
+            .filter(|&a| !in_chain.contains(&a) && score(a) >= min_score)
+            .collect();
+        extra.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
+        (chain, extra)
     }
 }
 
@@ -95,12 +158,47 @@ mod tests {
             ((state >> 33) % 50) as f32 / 50.0
         };
         let (prop, raw): (Vec<f32>, Vec<f32>) = (0..n).map(|_| (next(), next())).unzip();
-        let ontology = Ontology { steps: Vec::new() };
+        let ontology = Ontology { steps: Vec::new(), parents: Vec::new() };
         let mut all: Vec<usize> = (0..n).filter(|&j| prop[j] >= 0.1).collect();
         all.sort_by(|&a, &b| prop[b].total_cmp(&prop[a]).then(raw[b].total_cmp(&raw[a])).then(a.cmp(&b)));
         for top in [0, 1, 20, 500, all.len() - 1, all.len(), usize::MAX] {
             let got = Report { top, min_score: 0.1, no_parents: false }.select(&ontology, &prop, &raw);
             assert_eq!(got, all[..top.min(all.len())], "top {top}");
         }
+    }
+
+    #[test]
+    fn lineage_returns_shortest_highest_scoring_chain_and_extra_ancestors() {
+        // DAG:
+        //   0 (root)
+        //   1 -> 0,  2 -> 0
+        //   3 -> 1,  3 -> 2   (two shortest paths of length 2 to root 0)
+        //   4 -> 3,  4 -> 5,  5 -> 1   (4->3->2->0 length 3; 4->5->1->0 length 3)
+        //   6 -> 4,  6 -> 7,  7 -> 8, 8 -> 0  (6->7->8->0 length 3 vs 6->4->... length 4)
+        let parents = vec![
+            vec![],     // 0: root
+            vec![0],    // 1
+            vec![0],    // 2
+            vec![1, 2], // 3
+            vec![3, 5], // 4
+            vec![1],    // 5
+            vec![4, 7], // 6
+            vec![8],    // 7
+            vec![0],    // 8
+        ];
+        let ontology = Ontology { steps: Vec::new(), parents };
+        let prop = [0.99, 0.70, 0.90, 0.65, 0.60, 0.55, 0.50, 0.52, 0.54];
+        // Root has empty lineage
+        assert_eq!(ontology.lineage(0, &prop, 0.5), (vec![], vec![]));
+        // Node 3: paths [1, 0] and [2, 0] tie in length; node 2 scores higher (0.90 > 0.70)
+        assert_eq!(ontology.lineage(3, &prop, 0.5), (vec![2, 0], vec![1]));
+        // Node 6: shortest path is [7, 8, 0] (len 3); extra ancestors >= 0.55 sorted desc by prop
+        let (chain, extra) = ontology.lineage(6, &prop, 0.55);
+        assert_eq!(chain, vec![7, 8, 0]);
+        assert_eq!(extra, vec![2, 1, 3, 4, 5]);
+        // Higher min_score filters extra ancestors
+        let (chain2, extra2) = ontology.lineage(6, &prop, 0.65);
+        assert_eq!(chain2, vec![7, 8, 0]);
+        assert_eq!(extra2, vec![2, 1, 3]);
     }
 }

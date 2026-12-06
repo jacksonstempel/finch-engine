@@ -6,9 +6,9 @@
 <title>finch</title>
 <link rel="icon" href="data:,">
 <style>
-:root{--bg:#F5F5F5;--ink:#1C1C1C;--grey:#6B6B6B;--track:#D6D6D6;--bx:#1C1C1C;--by:#444444;color-scheme:light}
-@media (prefers-color-scheme: dark){:root:not([data-theme=light]){--bg:#1C1C1C;--ink:#F5F5F5;--grey:#9A9A9A;--track:#3C3C3C;--bx:#B4B4B4;--by:#E6E6E6;color-scheme:dark}}
-:root[data-theme=dark]{--bg:#1C1C1C;--ink:#F5F5F5;--grey:#9A9A9A;--track:#3C3C3C;--bx:#B4B4B4;--by:#E6E6E6;color-scheme:dark}
+:root{--bg:#F5F5F5;--ink:#1C1C1C;--grey:#6B6B6B;--track:#D6D6D6;--bx:#1C1C1C;--by:#444444;--hi-rgb:217,119,6;--hi-deep:180,83,9;color-scheme:light}
+@media (prefers-color-scheme: dark){:root:not([data-theme=light]){--bg:#1C1C1C;--ink:#F5F5F5;--grey:#9A9A9A;--track:#3C3C3C;--bx:#B4B4B4;--by:#E6E6E6;--hi-rgb:245,158,11;--hi-deep:251,191,36;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#1C1C1C;--ink:#F5F5F5;--grey:#9A9A9A;--track:#3C3C3C;--bx:#B4B4B4;--by:#E6E6E6;--hi-rgb:245,158,11;--hi-deep:251,191,36;color-scheme:dark}
 html{scrollbar-gutter:stable}
 body{margin:0;background:var(--bg)}
 a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}
@@ -80,20 +80,58 @@ button:hover{background:var(--ink);color:var(--bg)}
 .kv div+div{overflow-wrap:anywhere}
 .num{width:100%;height:28px;box-sizing:border-box;margin:0;padding:0 8px;border:1px solid var(--ink);border-radius:0;background:var(--bg);color:var(--ink);font-family:inherit;font-size:12px}
 .protein{display:flex;flex-direction:column}
-.head{align-self:flex-start;display:flex;flex-wrap:wrap;align-items:baseline;gap:0 16px;margin:0 6px 4px;padding-bottom:3px;border-bottom:1px solid var(--ink)}
-.id{font-weight:700;overflow-wrap:anywhere}
-.len{color:var(--grey)}
-.row{display:grid;grid-template-columns:44px 120px 88px minmax(0,1fr);align-items:center;column-gap:16px;min-height:26px;padding:0 6px}
+.phead-bar{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin:0 6px 6px;flex-wrap:wrap}
+.phead{display:flex;align-items:baseline;gap:14px;padding-bottom:3px;border-bottom:1px solid var(--ink);flex-wrap:wrap}
+.pid{font-weight:700;overflow-wrap:anywhere}
+.plen{border:0;background:transparent;color:var(--grey);font-family:inherit;font-size:inherit;line-height:inherit;padding:0;cursor:pointer}
+.plen:hover{background:transparent;color:var(--ink);text-decoration:underline}
+.plen[aria-expanded=true]{color:var(--ink)}
+.plen-static{color:var(--grey)}
+.pactions{display:flex;align-items:baseline;gap:14px}
+.btn-quiet{border:0;background:transparent;color:var(--grey);font-family:inherit;font-size:11px;line-height:1.5;cursor:pointer;padding:0}
+.btn-quiet:hover{background:transparent;color:var(--ink);text-decoration:underline}
+.seq-box{margin:4px 6px 12px;border-left:1px solid var(--track);padding:4px 0 4px 12px;display:flex;flex-direction:column;gap:6px}
+.seq-wrap{font-size:12px;line-height:1;letter-spacing:0;display:flex;flex-direction:column;gap:2px}
+.seq-line{display:flex;align-items:center}
+.seq-chars{display:inline-flex;flex-wrap:nowrap}
+.res-idx{color:var(--grey);font-size:10px;margin-right:10px;user-select:none;min-width:28px;text-align:right;flex:none}
+.res{display:inline-flex;align-items:center;justify-content:center;width:11px;height:18px;padding:0;border-radius:0;cursor:default;flex:none}
+.res.dim:hover{background:var(--track)}
+.res.lit{background:rgba(var(--hi-rgb),var(--a))}
+.res.lit:hover{background:rgba(var(--hi-rgb),calc(var(--a) + 0.18))}
+.res.hot{color:#fff}
+.res.hot:hover{background:rgb(var(--hi-deep))}
+:root[data-theme=dark] .res.hot{color:#1C1C1C}
+@media (prefers-color-scheme: dark){:root:not([data-theme=light]) .res.hot{color:#1C1C1C}}
+.seq-foot{font-size:11px;color:var(--grey);display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;padding-top:2px}
+.seq-foot b{color:var(--ink)}
+.term-wrap{display:flex;flex-direction:column}
+.row{display:grid;grid-template-columns:44px 120px 88px minmax(0,1fr) auto;align-items:center;column-gap:16px;min-height:26px;padding:0 6px}
+.row.expandable{cursor:pointer}
+.row:hover .broader-btn{color:var(--bg)}
+.row.open{background:transparent}
+.row.open:hover{background:var(--ink);color:var(--bg)}
+.row:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .bar{height:8px}
 .bar div{height:8px;background:currentColor}
 .name{overflow-wrap:anywhere}
+.broader-btn{font-size:11px;color:var(--grey);white-space:nowrap;text-align:right;min-width:74px}
+.drawer{margin:2px 6px 10px 60px;padding:6px 0 4px 12px;border-left:1px solid var(--track);font-size:11px;color:var(--grey);display:flex;flex-direction:column;gap:8px}
+.crumb{line-height:1.55;color:var(--grey)}
+.crumb b{color:var(--ink);font-weight:700}
+.crumb .sep{margin:0 5px;opacity:.6}
+.b-list{display:flex;flex-direction:column;gap:2px}
+.b-item{display:grid;grid-template-columns:44px 88px minmax(0,1fr);align-items:baseline;column-gap:14px;padding:1px 4px}
+.b-item:hover{background:var(--track);color:var(--ink)}
+.b-score{font-variant-numeric:tabular-nums}
+.b-bump{color:var(--ink);opacity:.85}
 .tlink{padding:0;border:0;background:transparent;color:var(--grey);font-family:inherit;font-size:11px;line-height:1.5;cursor:pointer}
 .ctl{container-type:inline-size;margin-top:4px}
 .controls{display:grid;grid-template-columns:auto minmax(0,1fr);grid-template-rows:44px 18px;align-items:center}
 .slot2{padding:0 0 0 16px;font-size:12px;line-height:18px;white-space:nowrap;color:var(--grey)}
 .slot1{grid-column:1/-1;font-size:11px;line-height:18px;height:18px;white-space:nowrap;color:var(--grey)}
 @container (max-width: 440px){.controls{grid-template-rows:44px 18px 18px}.controls .slot2{grid-row:2;grid-column:1/-1;padding:0}.controls .slot1{grid-row:3}}
-@media (max-width: 560px){.setcol{flex:1 1 100% !important}.theme{position:absolute;right:0;top:-26px}}
+@media (max-width: 560px){.setcol{flex:1 1 100% !important}.theme{position:absolute;right:0;top:-26px}.row{grid-template-columns:44px 72px 84px minmax(0,1fr) auto;column-gap:10px}.drawer{margin-left:18px}}
 @media (max-width: 400px){.page{padding-left:12px !important;padding-right:12px !important}.slot2{font-size:11px}}
 </style>
 </head>
@@ -361,6 +399,15 @@ function barWidth(score) {
   return Math.max(0, Math.min(100, Math.round(parseFloat(score) * 100))) + '%';
 }
 
+function focusIntensity(fold) {
+  if (fold <= 1.6) return 0;
+  return Math.min(0.82, Math.log(1 + (fold - 1.6) * 0.4) / Math.log(1 + 55 * 0.4) * 0.78 + 0.08);
+}
+
+function quickGoUrl(id) {
+  return 'https://www.ebi.ac.uk/QuickGO/term/' + (/^GO:\d+$/.test(id) ? id : encodeURIComponent(id));
+}
+
 function megabytes(n) { return (n / 1048576).toFixed(1) + ' MB'; }
 /* pure:end */
 
@@ -376,8 +423,7 @@ var noteTimer = 0;
 var running = null;      // {kind, ctrl, visible, ...} while a request runs (see predict, tool)
 var ran = null;          // {body, name, model, dev, spec, min, top} of the predictions on the page
 var timeLine = '';       // the time and device of the results on the page (their head line)
-var speeds = {};         // residues per ms of the runs so far, per model|device (the progress bar's estimate)
-var results = [];        // proteins received: {id, header, length, terms}
+var results = [];        // proteins received: {id, header, length, terms, seq?, focus?}
 var output = null;       // or a tool's output: {title, subtitle, rows: [[label, value], ...]}
 var savedName = '';      // the file the results on the page came from ('' for typed input)
 var pending = [];        // proteins not yet drawn
@@ -451,7 +497,7 @@ function refresh() {
   put($('predict'), active ? 'STOP' : 'RUN');
   if (active && running.kind === 'predict') {
     bar = true;
-    pct = running.resTotal ? Math.floor(10000 * running.shown / running.resTotal) / 100 : 0;
+    pct = running.workTotal ? Math.floor(10000 * running.shown / running.workTotal) / 100 : 0;
   } else if (active && running.fraction !== null) {
     bar = true;
     pct = Math.floor(10000 * running.fraction) / 100;
@@ -553,54 +599,291 @@ function takeFile(f) {
   });
 }
 
+// renders one protein card with collapsible sequence/focus drawer and clickable specific -> broader GO lineage
+function renderProtein(p) {
+  var card = document.createElement('div');
+  card.className = 'protein';
+  var hasSeq = typeof p.seq === 'string' && p.seq.length > 0;
+  var hasFocus = hasSeq && Object.prototype.toString.call(p.focus) === '[object Array]' && p.focus.length === p.seq.length;
+  var seqOpen = false, seqBox = null, seqCopiedTimer = 0;
+  var openCount = 0, termCtrls = [];
+
+  var bar = document.createElement('div');
+  bar.className = 'phead-bar';
+
+  var phead = document.createElement('div');
+  phead.className = 'phead';
+  var pid = document.createElement('span');
+  pid.className = 'pid';
+  pid.textContent = '>' + p.header;
+  phead.appendChild(pid);
+
+  var plen;
+  if (hasSeq) {
+    plen = document.createElement('button');
+    plen.type = 'button';
+    plen.className = 'plen';
+    plen.textContent = p.length + ' aa';
+    plen.title = hasFocus ? 'Show sequence and model focus' : 'Show sequence';
+    plen.setAttribute('aria-expanded', 'false');
+    plen.addEventListener('click', function () {
+      seqOpen = !seqOpen;
+      plen.setAttribute('aria-expanded', seqOpen ? 'true' : 'false');
+      plen.title = seqOpen ? 'Hide sequence' : (hasFocus ? 'Show sequence and model focus' : 'Show sequence');
+      if (seqOpen) {
+        if (!seqBox) seqBox = buildSeqBox();
+        bar.insertAdjacentElement('afterend', seqBox);
+      } else if (seqBox && seqBox.parentNode) {
+        seqBox.parentNode.removeChild(seqBox);
+      }
+    });
+  } else {
+    plen = document.createElement('span');
+    plen.className = 'plen-static';
+    plen.textContent = p.length + ' aa';
+  }
+  phead.appendChild(plen);
+  bar.appendChild(phead);
+
+  var actions = document.createElement('div');
+  actions.className = 'pactions';
+  actions.style.display = 'none';
+  var colBtn = document.createElement('button');
+  colBtn.type = 'button';
+  colBtn.className = 'btn-quiet';
+  colBtn.addEventListener('click', function () {
+    var k;
+    for (k = 0; k < termCtrls.length; k++) termCtrls[k].close();
+  });
+  actions.appendChild(colBtn);
+  bar.appendChild(actions);
+  card.appendChild(bar);
+
+  function updateCollapse() {
+    if (openCount > 0) {
+      colBtn.textContent = openCount > 1 ? 'collapse all (' + openCount + ')' : 'collapse';
+      actions.style.display = 'flex';
+    } else {
+      actions.style.display = 'none';
+    }
+  }
+
+  function buildSeqBox() {
+    var box = document.createElement('div');
+    box.className = 'seq-box';
+    var seqWrap = document.createElement('div');
+    seqWrap.className = 'seq-wrap';
+    var foot = document.createElement('div');
+    foot.className = 'seq-foot';
+    var footInfo = document.createElement('span');
+    footInfo.textContent = hasFocus ? 'composite per-residue attention weights' : 'sequence';
+    var footRight = document.createElement('span');
+    footRight.style.cssText = 'display:flex;gap:12px;align-items:baseline';
+    var posSpan = document.createElement('span');
+    var copySeq = document.createElement('button');
+    copySeq.type = 'button';
+    copySeq.className = 'btn-quiet';
+    copySeq.textContent = 'copy seq';
+    copySeq.addEventListener('click', function () {
+      copyText(p.seq, function () {
+        copySeq.textContent = 'copied';
+        clearTimeout(seqCopiedTimer);
+        seqCopiedTimer = setTimeout(function () { copySeq.textContent = 'copy seq'; }, 1200);
+      }, copySeq);
+    });
+    footRight.appendChild(posSpan);
+    footRight.appendChild(copySeq);
+    foot.appendChild(footInfo);
+    foot.appendChild(footRight);
+
+    function showPos(idx) {
+      posSpan.textContent = '';
+      var b = document.createElement('b');
+      b.textContent = p.seq.charAt(idx) + String(idx + 1);
+      posSpan.appendChild(b);
+      if (hasFocus) {
+        posSpan.appendChild(document.createTextNode(' \u00b7 ' + Number(p.focus[idx]).toFixed(1) + '\u00d7 baseline'));
+      }
+    }
+    if (hasFocus) {
+      var topI = 0, k;
+      for (k = 1; k < p.focus.length; k++) if (p.focus[k] > p.focus[topI]) topI = k;
+      showPos(topI);
+    }
+
+    var start, i, end, line, idxEl, chars, sp, a;
+    function bindHover(el, pos) {
+      el.addEventListener('mouseenter', function () { showPos(pos); });
+    }
+    for (start = 0; start < p.seq.length; start += 60) {
+      line = document.createElement('div');
+      line.className = 'seq-line';
+      idxEl = document.createElement('span');
+      idxEl.className = 'res-idx';
+      idxEl.textContent = String(start + 1);
+      line.appendChild(idxEl);
+      chars = document.createElement('span');
+      chars.className = 'seq-chars';
+      end = Math.min(p.seq.length, start + 60);
+      for (i = start; i < end; i++) {
+        sp = document.createElement('span');
+        sp.textContent = p.seq.charAt(i);
+        a = hasFocus ? focusIntensity(p.focus[i]) : 0;
+        if (a > 0) {
+          sp.className = a > 0.55 ? 'res lit hot' : 'res lit';
+          sp.style.setProperty('--a', a.toFixed(2));
+        } else {
+          sp.className = 'res dim';
+        }
+        bindHover(sp, i);
+        chars.appendChild(sp);
+      }
+      line.appendChild(chars);
+      seqWrap.appendChild(line);
+    }
+    box.appendChild(seqWrap);
+    box.appendChild(foot);
+    return box;
+  }
+
+  function makeTermRow(t) {
+    var wrap = document.createElement('div');
+    wrap.className = 'term-wrap';
+    var chain = t[5] || [], extra = t[6] || [];
+    var hasLineage = chain.length > 0;
+    var totalBroader = chain.length + extra.length;
+    var isOpen = false, drawer = null;
+
+    var row = document.createElement('div');
+    row.className = hasLineage ? 'row expandable' : 'row';
+    row.tabIndex = hasLineage ? 0 : -1;
+    if (hasLineage) row.setAttribute('aria-expanded', 'false');
+
+    var sc = document.createElement('div');
+    sc.textContent = t[2];
+    row.appendChild(sc);
+
+    var barEl = document.createElement('div');
+    barEl.className = 'bar dither';
+    barEl.setAttribute('aria-hidden', 'true');
+    var barFill = document.createElement('div');
+    barFill.style.width = barWidth(t[2]);
+    barEl.appendChild(barFill);
+    row.appendChild(barEl);
+
+    var a = document.createElement('a');
+    a.href = quickGoUrl(t[0]);
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = t[0];
+    a.addEventListener('click', function (e) { e.stopPropagation(); });
+    row.appendChild(a);
+
+    var nm = document.createElement('div');
+    nm.className = 'name';
+    nm.textContent = t[1];
+    row.appendChild(nm);
+
+    var br = document.createElement('div');
+    br.className = 'broader-btn';
+    br.textContent = hasLineage ? '+' + totalBroader + ' broader' : '';
+    row.appendChild(br);
+    wrap.appendChild(row);
+
+    function buildDrawer() {
+      var dr = document.createElement('div');
+      dr.className = 'drawer';
+      var crumb = document.createElement('div');
+      crumb.className = 'crumb';
+      var rootNode = document.createElement('b');
+      rootNode.textContent = t[1];
+      crumb.appendChild(rootNode);
+      var k, sep, node;
+      for (k = 0; k < chain.length; k++) {
+        sep = document.createElement('span');
+        sep.className = 'sep';
+        sep.textContent = '\u203a';
+        crumb.appendChild(sep);
+        node = document.createElement('span');
+        node.textContent = chain[k][1];
+        crumb.appendChild(node);
+      }
+      dr.appendChild(crumb);
+
+      var ordered = chain.concat(extra);
+      var bl = document.createElement('div');
+      bl.className = 'b-list';
+      for (k = 0; k < ordered.length; k++) {
+        var b = ordered[k];
+        var item = document.createElement('div');
+        item.className = 'b-item';
+        var bs = document.createElement('div');
+        bs.className = 'b-score';
+        bs.textContent = Number(b[2]).toFixed(3);
+        var ba = document.createElement('a');
+        ba.href = quickGoUrl(b[0]);
+        ba.target = '_blank';
+        ba.rel = 'noopener noreferrer';
+        ba.textContent = b[0];
+        ba.addEventListener('click', function (e) { e.stopPropagation(); });
+        var bn = document.createElement('div');
+        bn.textContent = b[1];
+        if (b[2] - b[3] >= 0.01) {
+          var bump = document.createElement('span');
+          bump.className = 'b-bump';
+          bump.textContent = ' (raw ' + Number(b[3]).toFixed(3) + ')';
+          bn.appendChild(bump);
+        }
+        item.appendChild(bs);
+        item.appendChild(ba);
+        item.appendChild(bn);
+        bl.appendChild(item);
+      }
+      dr.appendChild(bl);
+      return dr;
+    }
+
+    function setOpen(next) {
+      if (isOpen === next) return;
+      isOpen = next;
+      openCount += isOpen ? 1 : -1;
+      row.className = isOpen ? 'row expandable open' : 'row expandable';
+      row.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      br.textContent = isOpen ? 'hide \u25b4' : '+' + totalBroader + ' broader';
+      if (isOpen) {
+        if (!drawer) drawer = buildDrawer();
+        wrap.appendChild(drawer);
+      } else if (drawer && drawer.parentNode) {
+        drawer.parentNode.removeChild(drawer);
+      }
+      updateCollapse();
+    }
+
+    if (hasLineage) {
+      termCtrls.push({ close: function () { setOpen(false); } });
+      row.addEventListener('click', function () { setOpen(!isOpen); });
+      row.addEventListener('keydown', function (e) {
+        if (e.target && e.target.tagName === 'A') return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          setOpen(!isOpen);
+        }
+      });
+    }
+    return wrap;
+  }
+
+  var j;
+  for (j = 0; j < p.terms.length; j++) card.appendChild(makeTermRow(p.terms[j]));
+  return card;
+}
+
 // draws the proteins received and not yet drawn
 function draw() {
   frame = 0;
-  var list = $('list'), frag = document.createDocumentFragment(), i, j, p, t, el, head, d, row, bar, a;
+  var list = $('list'), frag = document.createDocumentFragment(), i;
   var some = pending.splice(0, pending.length);
-  for (i = 0; i < some.length; i++) {
-    p = some[i];
-    el = document.createElement('div');
-    el.className = 'protein';
-    head = document.createElement('div');
-    head.className = 'head';
-    d = document.createElement('div');
-    d.className = 'id';
-    d.textContent = '>' + p.header;
-    head.appendChild(d);
-    d = document.createElement('div');
-    d.className = 'len';
-    d.textContent = p.length + ' aa';
-    head.appendChild(d);
-    el.appendChild(head);
-    for (j = 0; j < p.terms.length; j++) {
-      t = p.terms[j];
-      row = document.createElement('div');
-      row.className = 'row';
-      d = document.createElement('div');
-      d.textContent = t[2];
-      row.appendChild(d);
-      bar = document.createElement('div');
-      bar.className = 'bar dither';
-      bar.setAttribute('aria-hidden', 'true');
-      d = document.createElement('div');
-      d.style.width = barWidth(t[2]);
-      bar.appendChild(d);
-      row.appendChild(bar);
-      a = document.createElement('a');
-      a.href = 'https://www.ebi.ac.uk/QuickGO/term/' + (/^GO:\d+$/.test(t[0]) ? t[0] : encodeURIComponent(t[0]));
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.textContent = t[0];
-      row.appendChild(a);
-      d = document.createElement('div');
-      d.className = 'name';
-      d.textContent = t[1];
-      row.appendChild(d);
-      el.appendChild(row);
-    }
-    frag.appendChild(el);
-  }
+  for (i = 0; i < some.length; i++) frag.appendChild(renderProtein(some[i]));
   list.appendChild(frag);
   refresh();
 }
@@ -800,10 +1083,8 @@ function predict() {
   // Every run starts quiet: RUN stays, no bar. It shows as a prediction (STOP, the bar) once finch's first line
   // says it did not keep the scores, or if that line takes 400 ms (a model loading, a large input): so an answer from
   // kept scores never flashes STOP, whatever the page remembers (a reload, an input typed again).
-  // The results are drawn when the run is complete. The bar moves in residues: what has arrived, and between
-  // arrivals an estimate at the speed this model and device ran at before (this session) or so far, never more than
-  // one wave of batches ahead of what has arrived; before anything is known it eases towards most of the first wave.
-  // The bar glides to that value, so it neither waits at 0 nor jumps.
+  // The results are drawn when the run is complete. The bar tracks exact model compute work (workDone / workTotal),
+  // gliding smoothly to each update as batches finish.
   if (!rewrite) {
     clearResults(); // a new input: the old results go at once, when RUN is pressed (the only thing that clears them)
     ran = null;
@@ -811,8 +1092,7 @@ function predict() {
   var run = start('predict');
   run.rewrite = rewrite;
   run.name = settings.name;
-  run.resTotal = 0; run.wave = 0; run.res = 0; run.t0 = Date.now(); run.tl = 0; run.shown = 0;
-  run.key = settings.model + '|' + dev;
+  run.workTotal = 0; run.workDone = 0; run.shown = 0;
   run.answered = false;
   run.onVisible = function () { // a prediction after all: STOP, the bar; the results before go (they are for other settings)
     if (run.rewrite) {
@@ -825,12 +1105,10 @@ function predict() {
   refresh();
   function tick() {
     if (running !== run) return clearInterval(run.tick);
-    if (!run.resTotal) return;
-    var now = Date.now(), rate = speeds[run.key] || (run.res ? run.res / Math.max(run.tl - run.t0, 1) : 0), est;
-    if (rate) est = Math.min(rate * (now - run.t0), run.res + run.wave);
-    else est = 0.9 * run.wave * (1 - Math.exp(-(now - run.t0) / 1500));
-    est = Math.min(Math.max(est, run.res), 0.98 * run.resTotal);
-    run.shown += Math.max(0, est - run.shown) * 0.2;
+    if (!run.workTotal) return;
+    var target = Math.min(run.workDone, run.workTotal);
+    var d = target - run.shown;
+    if (d > 0) run.shown += d < run.workTotal * 0.002 ? d : d * 0.25;
     refresh();
   }
   var url = '/predict' + query('&model=' + encodeURIComponent(settings.model) + dev +
@@ -841,22 +1119,24 @@ function predict() {
       run.answered = true;
       run.total = o.total;
       run.device = o.device;
-      run.resTotal = o.residues || 1;
-      run.wave = Math.min(o.batch || run.resTotal, run.resTotal);
-      run.t0 = Date.now();
+      run.workTotal = o.work_total > 0 ? o.work_total : (o.residues || 1);
       run.kept = o.kept === true;
       if (!run.kept) visible(run);
       refresh();
     }
+    if (o.work_done !== undefined) {
+      run.workDone = Math.max(run.workDone, o.work_done);
+    }
     if (o.id !== undefined) {
       if (!run.got) { run.got = []; }
       run.got.push(o);
-      run.res += o.length || 0;
-      run.tl = Date.now();
+      if (o.work_done === undefined) {
+        run.workDone += o.work > 0 ? o.work : (o.length || 0);
+      }
     }
     if (o.done) {
+      run.workDone = run.workTotal;
       run.time = timeText(o.seconds, run.device);
-      if (!run.kept && o.seconds > 0.2) speeds[run.key] = o.residues / (o.seconds * 1000);
     }
   }).then(function () {
     if (running !== run) return;
@@ -938,24 +1218,28 @@ function copied() {
   copiedTimer = setTimeout(function () { note.style.visibility = 'hidden'; }, 1500);
 }
 
-function copy() {
-  var tsv = output ? outputText(output) : buildTsv(results), button = $('copy');
+function copyText(text, onDone, focusEl) {
   function fallback() {
     var ta = document.createElement('textarea');
-    ta.value = tsv;
+    ta.value = text;
     ta.style.position = 'fixed';
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    try { if (document.execCommand('copy')) copied(); } catch (e) { /* nothing more to try */ }
+    try { if (document.execCommand('copy')) onDone(); } catch (e) { /* nothing more to try */ }
     document.body.removeChild(ta);
-    button.focus();
+    if (focusEl) focusEl.focus();
   }
   if (navigator.clipboard && window.isSecureContext) {
-    navigator.clipboard.writeText(tsv).then(copied, fallback);
+    navigator.clipboard.writeText(text).then(onDone, fallback);
   } else {
     fallback();
   }
+}
+
+function copy() {
+  var tsv = output ? outputText(output) : buildTsv(results);
+  copyText(tsv, copied, $('copy'));
 }
 
 function themeIsDark() {

@@ -19,7 +19,7 @@
 //! The model and the device live on one worker thread (a CUDA context belongs to the thread that made it), which
 //! keeps them between requests and runs one job at a time; connection threads hand it jobs over a channel. With
 //! several NVIDIA cards the device has a thread of its own per card (gpus.rs), kept with it between requests.
-use crate::{go, run, seq, Device, Model};
+use crate::{go, protein_work, run_opts, seq, Device, Model};
 use std::any::Any;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -530,11 +530,79 @@ pub fn json_str(s: &str) -> String {
     out
 }
 
-/// One protein's line: id, header line, length and the terms (GO id, name, propagated score, raw score), numbers formatted as the
-/// command line formats them ({:.3} printed, {:.4} in the table).
-pub fn protein_json(id: &str, header: &str, length: usize, terms: &[(&str, &str, f32, f32)]) -> String {
-    let t: Vec<String> = terms.iter().map(|(go, name, s, r)| format!("[{},{},\"{s:.3}\",\"{s:.4}\",\"{r:.4}\"]", json_str(go), json_str(name))).collect();
-    format!("{{\"id\":{},\"header\":{},\"length\":{length},\"terms\":[{}]}}", json_str(id), json_str(header), t.join(","))
+/// One ancestor entry in a term's lineage: `(go_id, name, prop_score, raw_score)`.
+pub type Ancestor<'a> = (&'a str, &'a str, f32, f32);
+
+/// One reported term with its specific -> broader lineage `(chain, extra)`.
+pub type TermLineage<'a> = (&'a str, &'a str, f32, f32, Vec<Ancestor<'a>>, Vec<Ancestor<'a>>);
+
+fn ancestor_json(a: &Ancestor<'_>) -> String {
+    let f3 = |x: f32| if x.is_finite() { format!("{x:.3}") } else { "0".to_string() };
+    format!("[{},{},{},{}]", json_str(a.0), json_str(a.1), f3(a.2), f3(a.3))
+}
+
+/// One protein's GUI line: id, header line, length, compute work, terms (GO id, name, score {:.3}, score {:.4},
+/// raw score {:.4}, and optional specific -> broader lineage `[chain, extra]`), optional sequence, and optional
+/// 1-decimal-place per-residue attention focus fold-enrichments.
+pub fn protein_detail_json(
+    id: &str,
+    header: &str,
+    length: usize,
+    work: f64,
+    work_done: f64,
+    terms: &[TermLineage<'_>],
+    seq: Option<&str>,
+    focus: &[f32],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(256 + terms.len() * 128 + seq.map_or(0, str::len) + focus.len() * 6);
+    let _ = write!(
+        out,
+        "{{\"id\":{},\"header\":{},\"length\":{length},\"work\":{work:.6},\"work_done\":{work_done:.6},\"terms\":[",
+        json_str(id),
+        json_str(header)
+    );
+    for (i, (go, name, s, r, chain, extra)) in terms.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "[{},{},\"{s:.3}\",\"{s:.4}\",\"{r:.4}\"", json_str(go), json_str(name));
+        if !chain.is_empty() || !extra.is_empty() {
+            out.push_str(",[");
+            for (k, a) in chain.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                out.push_str(&ancestor_json(a));
+            }
+            out.push_str("],[");
+            for (k, a) in extra.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                out.push_str(&ancestor_json(a));
+            }
+            out.push(']');
+        }
+        out.push(']');
+    }
+    out.push(']');
+    if let Some(s) = seq {
+        let _ = write!(out, ",\"seq\":{}", json_str(s));
+    }
+    if !focus.is_empty() {
+        out.push_str(",\"focus\":[");
+        for (i, &v) in focus.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let v = if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+            let _ = write!(out, "{v:.1}");
+        }
+        out.push(']');
+    }
+    out.push('}');
+    out
 }
 
 /// Reads the head (within HEAD_SECONDS in all); returns it and the bytes of the body read with it.
@@ -801,7 +869,14 @@ struct Worker {
 struct Scores {
     key: (u64, usize, String), // the input's hash, the model's switch position, the device's name
     raw: Vec<f32>,             // (proteins, terms)
+    focus: Vec<Vec<f32>>,      // per-protein composite attention focus (empty if not computed)
 }
+
+/// Limits for computing/streaming per-residue attention focus and raw sequences in the GUI, so giant uploads
+/// never bloat browser memory.
+const MAX_FOCUS_PROTEINS: usize = 200;
+const MAX_FOCUS_RESIDUES: usize = 100_000;
+const MAX_SEQ_RESIDUES: usize = 5_000_000;
 
 /// Raw scores kept at most (1 GB: about 30,000 proteins); a larger run is predicted again.
 const MAX_SCORES: usize = 1 << 30;
@@ -942,19 +1017,32 @@ impl Worker {
             h.finish()
         }, slot, dev.name.clone());
         let n = m.terms.len();
-        let terms_of = |p: usize, raw: &[f32]| {
+        let lengths: Vec<usize> = seqs.iter().map(|s| s.chars().count()).collect();
+        let residues: usize = lengths.iter().sum();
+        let works: Vec<f64> = lengths.iter().map(|&len| protein_work(m, len)).collect();
+        let work_total: f64 = works.iter().sum();
+        let want_focus = seqs.len() <= MAX_FOCUS_PROTEINS && residues <= MAX_FOCUS_RESIDUES;
+        let want_seq = residues <= MAX_SEQ_RESIDUES;
+        let terms_of = |p: usize, raw: &[f32], focus: &[f32], work_done: f64| {
             let prop = ontology.propagate(raw);
-            let terms: Vec<(&str, &str, f32, f32)> = report.select(ontology, &prop, raw).into_iter()
-                .map(|j| (m.terms[j].as_str(), m.names[j].as_str(), prop[j], raw[j])).collect();
-            protein_json(&ids[p], &headers[p], seqs[p].chars().count(), &terms)
+            let terms: Vec<TermLineage<'_>> = report.select(ontology, &prop, raw).into_iter().map(|j| {
+                let (chain_idx, extra_idx) = ontology.lineage(j, &prop, report.min_score);
+                let map_anc = |idx: Vec<usize>| -> Vec<Ancestor<'_>> {
+                    idx.into_iter().map(|a| (m.terms[a].as_str(), m.names[a].as_str(), prop[a], raw[a])).collect()
+                };
+                (m.terms[j].as_str(), m.names[j].as_str(), prop[j], raw[j], map_anc(chain_idx), map_anc(extra_idx))
+            }).collect();
+            let seq_opt = want_seq.then_some(seqs[p].as_str());
+            protein_detail_json(&ids[p], &headers[p], lengths[p], works[p], work_done, &terms, seq_opt, focus)
         };
-        let residues: usize = seqs.iter().map(|s| s.chars().count()).sum();
         let budget = dev.budget();
         let kept = self.last.as_ref().is_some_and(|c| c.key == key);
-        // batch: the residues of the first wave of batches (one per card), for the page's progress bar
+        // batch: kept for backwards compatibility; work_total drives the exact work-based progress bar
         let wave = budget * dev.gpus.as_ref().map_or(1, |g| g.pool.alive().max(1));
-        let head = format!("{{\"total\":{},\"residues\":{residues},\"batch\":{wave},\"kept\":{kept},\"model\":{},\"device\":{}}}",
-                           seqs.len(), json_str(&m.name), json_str(&dev.name));
+        let head = format!(
+            "{{\"total\":{},\"residues\":{residues},\"work_total\":{work_total:.6},\"batch\":{wave},\"kept\":{kept},\"model\":{},\"device\":{}}}",
+            seqs.len(), json_str(&m.name), json_str(&dev.name)
+        );
         if reply.send(Msg::Line(head)).is_err() {
             return;
         }
@@ -962,8 +1050,11 @@ impl Worker {
         let done = |seconds: f64| format!("{{\"done\":true,\"proteins\":{},\"residues\":{residues},\"seconds\":{seconds:.3}}}", seqs.len());
         // the same input on the same model and device as the last run: its scores, selected again
         if let Some(last) = self.last.as_ref().filter(|_| kept) {
+            let mut work_done = 0.0f64;
             for p in 0..seqs.len() {
-                if cancel.load(Ordering::SeqCst) || reply.send(Msg::Line(terms_of(p, &last.raw[p * n..(p + 1) * n]))).is_err() {
+                work_done += works[p];
+                let foc = last.focus.get(p).map(Vec::as_slice).unwrap_or(&[]);
+                if cancel.load(Ordering::SeqCst) || reply.send(Msg::Line(terms_of(p, &last.raw[p * n..(p + 1) * n], foc, work_done))).is_err() {
                     return;
                 }
             }
@@ -972,16 +1063,31 @@ impl Worker {
         }
         self.last = None; // its memory first
         let mut keep: Vec<f32> = if seqs.len() * n * 4 <= MAX_SCORES { vec![0.0; seqs.len() * n] } else { Vec::new() };
+        let mut keep_focus: Vec<Vec<f32>> = if !keep.is_empty() && want_focus { vec![Vec::new(); seqs.len()] } else { Vec::new() };
+        let work_done = std::cell::Cell::new(0.0f64);
         let _stop = StopGuard::new(cancel.clone());
         let result = catch_unwind(AssertUnwindSafe(|| {
-            run(m, dev, &seqs, budget, None, &mut |p, s| {
+            let mut on_progress = |orig_i: usize, immediate: bool| {
+                if cancel.load(Ordering::SeqCst) {
+                    resume_unwind(Box::new(Cancelled));
+                }
+                let done_now = work_done.get() + works[orig_i];
+                work_done.set(done_now);
+                if !immediate && reply.send(Msg::Line(format!("{{\"work_done\":{done_now:.6}}}"))).is_err() {
+                    resume_unwind(Box::new(Cancelled));
+                }
+            };
+            run_opts(m, dev, &seqs, budget, None, want_focus, Some(&mut on_progress), &mut |p, s| {
                 if cancel.load(Ordering::SeqCst) {
                     resume_unwind(Box::new(Cancelled));
                 }
                 if !keep.is_empty() {
                     keep[p * n..(p + 1) * n].copy_from_slice(&s.raw);
+                    if !keep_focus.is_empty() {
+                        keep_focus[p] = s.focus.clone();
+                    }
                 }
-                if reply.send(Msg::Line(terms_of(p, &s.raw))).is_err() {
+                if reply.send(Msg::Line(terms_of(p, &s.raw, &s.focus, work_done.get()))).is_err() {
                     resume_unwind(Box::new(Cancelled));
                 }
             })
@@ -992,7 +1098,7 @@ impl Worker {
                 eprintln!("{} proteins, {residues} residues in {seconds:.2} s on {}", seqs.len(), dev.name);
                 let _ = reply.send(Msg::Line(done(seconds)));
                 if !keep.is_empty() {
-                    self.last = Some(Scores { key, raw: keep });
+                    self.last = Some(Scores { key, raw: keep, focus: keep_focus });
                 }
             }
             Err(p) if p.is::<Cancelled>() => eprintln!("run stopped by the page after {seconds:.1} s"),
@@ -1188,13 +1294,25 @@ mod tests {
         assert_eq!(json_str("a\"b\\c"), "\"a\\\"b\\\\c\"");
         assert_eq!(json_str("t\tn\nr\r\u{1}\u{1f}\u{7f}"), "\"t\\tn\\nr\\r\\u0001\\u001f\\u007f\"");
         assert_eq!(json_str("é\u{2028}"), "\"é\\u2028\"");
-        let line = protein_json("sp|P1|X\"\\\u{2}", "sp|P1|X\"\\\u{2} d\te", 142, &[("GO:0005344", "oxygen \"carrier\" activity", 0.99349, 0.95)]);
-        assert_eq!(line, "{\"id\":\"sp|P1|X\\\"\\\\\\u0002\",\"header\":\"sp|P1|X\\\"\\\\\\u0002 d\\te\",\"length\":142,\"terms\":[[\"GO:0005344\",\"oxygen \\\"carrier\\\" activity\",\"0.993\",\"0.9935\",\"0.9500\"]]}");
-        assert_eq!(protein_json("a", "a", 1, &[]), "{\"id\":\"a\",\"header\":\"a\",\"length\":1,\"terms\":[]}");
+        let line = protein_detail_json(
+            "sp|P1|X\"\\\u{2}",
+            "sp|P1|X\"\\\u{2} d\te",
+            142,
+            1.25,
+            1.25,
+            &[("GO:0005344", "oxygen \"carrier\" activity", 0.99349, 0.95, vec![("GO:0005488", "binding", 0.99349, 0.98)], vec![])],
+            Some("MKTA"),
+            &[0.44, 1.26, 58.04, 0.2],
+        );
         // what the page parses is what was escaped: through finch's own JSON reader
         let back = crate::json::Json::parse(&line).unwrap();
         assert_eq!(back.get("id").and_then(|j| j.str()), Some("sp|P1|X\"\\\u{2}"));
         assert_eq!(back.get("header").and_then(|j| j.str()), Some("sp|P1|X\"\\\u{2} d\te"));
+        assert_eq!(back.get("seq").and_then(|j| j.str()), Some("MKTA"));
+        assert!(line.contains("\"focus\":[0.4,1.3,58.0,0.2]"), "{line}");
+        assert!(line.contains("[\"GO:0005488\",\"binding\",0.993,0.980]"), "{line}");
+        let minimal = protein_detail_json("a", "a", 1, 0.5, 0.5, &[], None, &[]);
+        assert_eq!(minimal, "{\"id\":\"a\",\"header\":\"a\",\"length\":1,\"work\":0.500000,\"work_done\":0.500000,\"terms\":[]}");
     }
 
     #[test]
