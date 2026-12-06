@@ -138,8 +138,8 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(h.finish().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// SHA-256 (FIPS 180-4), for checking downloads.
-struct Sha256 {
+/// SHA-256 (FIPS 180-4), for checking downloads and model fingerprints.
+pub(crate) struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
     used: usize,
@@ -157,7 +157,7 @@ const K: [u32; 64] = [
 ];
 
 impl Sha256 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Sha256 {
             state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
             block: [0; 64],
@@ -165,7 +165,7 @@ impl Sha256 {
             length: 0,
         }
     }
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.length += data.len() as u64;
         while !data.is_empty() {
             let n = (64 - self.used).min(data.len());
@@ -207,7 +207,7 @@ impl Sha256 {
             *s = s.wrapping_add(v);
         }
     }
-    fn finish(mut self) -> [u8; 32] {
+    pub(crate) fn finish(mut self) -> [u8; 32] {
         let bits = self.length * 8;
         self.update(&[0x80]);
         while self.used != 56 {

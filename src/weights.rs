@@ -1,10 +1,11 @@
 //! The weights file: a safetensors file with int8 matrices, their per-row scales, and the model's configuration,
 //! GO terms and is_a edges in its metadata (FORMAT.md; written by tools/pack.py). The file is mapped (mapped.rs): the
 //! int8 matrices are views of it; the small FP32 arrays are copied out.
+use crate::download::Sha256;
 use crate::json::Json;
 use crate::mapped::{Map, I8s};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -149,9 +150,9 @@ impl Reader {
     }
 }
 
-/// The open file, the length of its header and the header of a weights file; an error naming the file if it is not
-/// one, or is shorter than its header says (a download cut short).
-fn header(path: &Path) -> Result<(File, u64, Json), String> {
+/// The open file, its byte size, the raw header bytes and the parsed header of a weights file; an error naming
+/// the file if it is not one, or is shorter than its header says (a download cut short).
+fn header_raw(path: &Path) -> Result<(File, u64, Vec<u8>, Json), String> {
     let name = path.display();
     let mut file = File::open(path).map_err(|e| format!("{name}: {e}"))?;
     let size = file.metadata().map_err(|e| format!("{name}: {e}"))?.len();
@@ -195,12 +196,74 @@ fn header(path: &Path) -> Result<(File, u64, Json), String> {
     if need > size {
         return Err(cut(need));
     }
-    Ok((file, n, header))
+    Ok((file, size, text, header))
+}
+
+fn header(path: &Path) -> Result<(File, u64, Json), String> {
+    let (file, _, raw, header) = header_raw(path)?;
+    Ok((file, raw.len() as u64, header))
+}
+
+/// Fast (<1 ms) structural fingerprint of a safetensors file: SHA-256 of
+/// (file_size_le_u64 || header_bytes || first_4KB_after_header || middle_4KB || last_4KB), first 16 hex chars.
+fn fingerprint_parts(file: &mut File, size: u64, header_bytes: &[u8]) -> Result<String, String> {
+    const SAMPLE: usize = 4096;
+    let mut h = Sha256::new();
+    h.update(&size.to_le_bytes());
+    h.update(header_bytes);
+    let payload_start = 8u64 + header_bytes.len() as u64;
+    let payload_len = size.saturating_sub(payload_start);
+    let sample_len = payload_len.min(SAMPLE as u64) as usize;
+    if sample_len > 0 {
+        let mut buf = [0u8; SAMPLE];
+        let offsets = [
+            payload_start,
+            payload_start + (payload_len - sample_len as u64) / 2,
+            size - sample_len as u64,
+        ];
+        for off in offsets {
+            file.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+            file.read_exact(&mut buf[..sample_len]).map_err(|e| e.to_string())?;
+            h.update(&buf[..sample_len]);
+        }
+    }
+    let digest = h.finish();
+    Ok(digest[..8].iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Fast structural fingerprint (16 hex chars) of a weights file, without reading the full file.
+#[allow(dead_code)]
+pub fn fingerprint(path: &Path) -> Result<String, String> {
+    let (mut file, size, raw, _) = header_raw(path)?;
+    fingerprint_parts(&mut file, size, &raw).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Summary metadata of a weights file, read from its header plus 12 KB of sampled payload.
+pub struct ModelInfo {
+    pub bytes: u64,
+    pub name: String,
+    pub width: usize,
+    pub layers: usize,
+    pub terms: usize,
+    pub fingerprint: String,
+}
+
+/// Reads metadata and fast fingerprint of a finch weights file without mapping its tensors.
+pub fn inspect(path: &Path) -> Result<ModelInfo, String> {
+    let (mut file, size, raw, header) = header_raw(path)?;
+    let meta = header.get("__metadata__").ok_or_else(|| format!("{}: missing __metadata__", path.display()))?;
+    let cfg_str = meta.get("config").and_then(Json::str).ok_or_else(|| format!("{}: missing config", path.display()))?;
+    let cfg = Json::parse(cfg_str)?;
+    let int = |k: &str| cfg.get(k).and_then(json_usize).ok_or_else(|| format!("config: {k} is missing or invalid"));
+    let name = cfg.get("name").and_then(Json::str).unwrap_or("model").to_string();
+    let (width, layers, terms) = (int("width")?, int("layers")?, int("terms")?);
+    let fingerprint = fingerprint_parts(&mut file, size, &raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(ModelInfo { bytes: size, name, width, layers, terms, fingerprint })
 }
 
 /// Ok if `path` is a whole weights file (its header read, its length checked; no weights read).
 pub fn check(path: &Path) -> Result<(), String> {
-    header(path).map(|_| ())
+    header_raw(path).map(|_| ())
 }
 
 impl Model {
@@ -309,5 +372,26 @@ impl Model {
             test_scores: r.vec("selftest.scores", test_len)?,
             test_sequences,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_and_inspect_tiny_model() {
+        let p = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"));
+        let fp1 = fingerprint(p).unwrap();
+        let fp2 = fingerprint(p).unwrap();
+        assert_eq!(fp1, fp2);
+        assert_eq!(fp1.len(), 16);
+        assert!(fp1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{fp1}");
+
+        let info = inspect(p).unwrap();
+        assert_eq!(info.fingerprint, fp1);
+        assert!(info.bytes > 0);
+        assert!(!info.name.is_empty());
+        assert!(info.width > 0 && info.layers > 0 && info.terms > 0);
     }
 }
