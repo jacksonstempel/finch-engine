@@ -72,17 +72,31 @@ pub fn download(args: &[String]) {
         let mut partial = path.clone().into_os_string();
         partial.push(".partial");
         let partial = PathBuf::from(partial);
-        eprintln!("{file} ({:.1} GB) -> {}", bytes as f64 / 1e9, dir.display());
-        use std::io::IsTerminal;
-        let mut curl = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-        curl.args(["-fL", "--retry", "3", "-C", "-", "-o"]).arg(&partial).arg(&url);
-        curl.arg(if std::io::stderr().is_terminal() { "-#" } else { "-sS" });
-        match curl.status() {
-            Err(_) => crate::fail(&format!("download: curl not found; download {url} with a browser into {}", dir.display())),
-            Ok(s) if !s.success() => crate::fail(&format!("download: curl failed for {url} ({s}); run finch download again to resume")),
-            Ok(_) => {}
+        if std::fs::symlink_metadata(&partial).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(&partial);
+        }
+        let existing = std::fs::metadata(&partial).map_or(0, |m| m.len());
+        if existing > bytes {
+            let _ = std::fs::remove_file(&partial);
+        }
+        if existing != bytes {
+            eprintln!("{file} ({:.1} GB) -> {}", bytes as f64 / 1e9, dir.display());
+            use std::io::IsTerminal;
+            let mut curl = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+            curl.args(["-q", "-fL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--retry", "3", "-C", "-", "-o"]).arg(&partial);
+            curl.arg(if std::io::stderr().is_terminal() { "-#" } else { "-sS" });
+            curl.arg("--").arg(&url);
+            match curl.status() {
+                Err(_) => crate::fail(&format!("download: curl not found; download {url} with a browser into {}", dir.display())),
+                Ok(s) if !s.success() => crate::fail(&format!("download: curl failed for {url} ({s}); run finch download again to resume")),
+                Ok(_) => {}
+            }
         }
         let got = std::fs::metadata(&partial).map_or(0, |m| m.len());
+        if got > bytes {
+            let _ = std::fs::remove_file(&partial);
+            crate::fail(&format!("download: {file} is {got} bytes, not {bytes}; removed corrupt partial file, run finch download again"));
+        }
         if got != bytes {
             crate::fail(&format!("download: {file} is {got} bytes, not {bytes}; run finch download again to resume"));
         }

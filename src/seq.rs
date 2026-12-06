@@ -133,9 +133,17 @@ pub fn proteins(records: Vec<Record>) -> Result<(Vec<Record>, Skipped), String> 
     }
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let taken: std::collections::HashSet<String> = out.iter().map(|r| r.id.clone()).collect();
+    let mut next_k: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for r in &mut out {
         if !seen.insert(r.id.clone()) {
-            let id = (2..).map(|k| format!("{}_{k}", r.id)).find(|c| !taken.contains(c) && !seen.contains(c)).unwrap();
+            let k = next_k.entry(r.id.clone()).or_insert(2);
+            let id = loop {
+                let candidate = format!("{}_{k}", r.id);
+                *k += 1;
+                if !taken.contains(&candidate) && !seen.contains(&candidate) {
+                    break candidate;
+                }
+            };
             seen.insert(id.clone());
             r.id = id;
         }

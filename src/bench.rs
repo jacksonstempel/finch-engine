@@ -136,10 +136,11 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
             })));
             run_piece(dev);
         }
-        rates.push(size as f64 / t.elapsed().as_secs_f64());
+        rates.push(size as f64 / t.elapsed().as_secs_f64().max(1e-9));
     }
     progress(Progress { fraction: 1.0, next: 1.0, eta: 0.0, line: String::new() });
-    let total = start.elapsed().as_secs_f64();
+    let total = start.elapsed().as_secs_f64().max(1e-9);
+    let cards = dev.gpus.as_ref().map_or(1, |g| g.pool.alive().max(1));
     let rps = (size * times) as f64 / total;
     let pps = rps / mean; // proteins of the set's mean length per second, for the time of 20,000
     let mut lengths = lengths();
@@ -173,8 +174,12 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
 
 /// 262144.7 -> "262,145".
 fn thousands(x: f64) -> String {
-    let digits = format!("{:.0}", x);
+    let neg = x < 0.0;
+    let digits = format!("{:.0}", x.abs());
     let mut out = String::new();
+    if neg && digits != "0" {
+        out.push('-');
+    }
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i) % 3 == 0 {
             out.push(',');

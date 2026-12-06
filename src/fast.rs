@@ -44,6 +44,7 @@ pub struct Fast {
 /// integer inputs (a scale per row, from the row) by the int8 weights with 32-bit integer sums (fast/igemm.rs); the
 /// head's in f32 (int8 weights widened to f32), which keeps the scores' last step exact.
 pub fn kernels(threads: usize, isa: Isa) -> (String, Box<dyn Kernels>) {
+    assert!(isa.available(), "instruction set {isa:?} is not supported on this CPU");
     let name = match isa {
         Isa::Avx512Vnni => "AVX-512+VNNI",
         Isa::Avx512 => "AVX-512",
@@ -81,6 +82,9 @@ fn exp<const FMA: bool>(x: f32) -> f32 {
 #[allow(clippy::excessive_precision)]
 fn gelu<const FMA: bool>(x: f32) -> f32 {
     const A: f32 = -1.595_769_121_605_731; // -2 sqrt(2/pi)
+    if x < -14.0 {
+        return 0.0;
+    }
     x / (1.0 + exp::<FMA>(x * fma::<FMA>(x * x, 0.044715 * A, A)))
 }
 
@@ -103,19 +107,19 @@ fn lanes<const V: usize>(x: &[f32], start: f32, map: impl Fn(f32) -> f32, join: 
 // ---- shared pieces ----
 
 /// An output matrix that several threads fill, each its own part.
-struct Out<T = f32>(*mut T, usize);
+struct Out<'a, T = f32>(*mut T, usize, std::marker::PhantomData<&'a mut [T]>);
 
 // SAFETY: see `part`.
-unsafe impl<T> Sync for Out<T> {}
+unsafe impl<T: Send> Sync for Out<'_, T> {}
 
-impl<T> Out<T> {
-    fn new(y: &mut [T]) -> Out<T> {
-        Out(y.as_mut_ptr(), y.len())
+impl<'a, T> Out<'a, T> {
+    fn new(y: &'a mut [T]) -> Out<'a, T> {
+        Out(y.as_mut_ptr(), y.len(), std::marker::PhantomData)
     }
     /// SAFETY: the parts taken by different threads must not overlap.
     #[allow(clippy::mut_from_ref)]
     unsafe fn part(&self, at: usize, n: usize) -> &mut [T] {
-        assert!(at + n <= self.1);
+        assert!(at.checked_add(n).is_some_and(|end| end <= self.1));
         std::slice::from_raw_parts_mut(self.0.add(at), n)
     }
 }
@@ -148,7 +152,7 @@ struct LinearJob<'a> {
     lin: &'a Linear,
     act: Act,
     add: bool,
-    y: Out,
+    y: Out<'a>,
     rows: usize,
     grid: (usize, usize), // items: blocks of rows x blocks of columns
 }
@@ -266,7 +270,8 @@ fn linear_item<const V: usize, const MR: usize, const FMA: bool>(micro: Micro<MR
         let kc = KC.min(lin.n_in - p0);
         let panel = &mut panel[..slices * kc * nr];
         dequantize(lin, j0, n, p0, kc, nr, panel);
-        mul_panel(micro, nr, &job.x[t0 * lin.n_in + p0..], lin.n_in, rows, kc, panel, slices, sums);
+        // SAFETY: called from an `#[target_feature]` function after `isa.available()` was checked.
+        unsafe { mul_panel(micro, nr, &job.x[t0 * lin.n_in + p0..], lin.n_in, rows, kc, panel, slices, sums) };
     }
     let (scale, bias) = (&lin.scale[j0..j0 + n], &lin.bias[j0..j0 + n]);
     for t in 0..rows {
@@ -284,8 +289,8 @@ const I16_TOP: f32 = 32767.0;
 struct QuantJob<'a> {
     x: &'a [f32],
     n_in: usize,
-    xq: Out<u32>, // rows of n_in.div_ceil(2) pairs
-    xs: Out<f32>, // the rows' scales
+    xq: Out<'a, u32>, // rows of n_in.div_ceil(2) pairs
+    xs: Out<'a, f32>, // the rows' scales
     rows: usize,
     items: usize,
 }
@@ -305,7 +310,12 @@ fn quantize_item<const V: usize>(job: &QuantJob, item: usize) {
         };
         let top = lanes::<V>(x, 0.0, |v| v.abs(), |a, b| if b > a { b } else { a });
         let finite = lanes::<V>(x, 0.0, |v| v - v, |a, b| a + b) == 0.0; // NaN for a NaN or an infinity
-        let inv = if top > 0.0 { I16_TOP / top } else { 0.0 };
+        let inv = if top > 0.0 {
+            let r = I16_TOP / top;
+            if r.is_finite() { r } else { 0.0 }
+        } else {
+            0.0
+        };
         *scale = if !finite { f32::NAN } else { top / I16_TOP };
         // round to nearest, ties to even, by adding 1.5 * 2^23: the sum's last 16 bits are the level (two's
         // complement) for |level| < 2^22; plain float arithmetic, so the loop becomes vector code on every set
@@ -326,7 +336,7 @@ struct ILinearJob<'a> {
     lin: &'a Linear,
     act: Act,
     add: bool,
-    y: Out,
+    y: Out<'a>,
     rows: usize,
     grid: (usize, usize),
 }
@@ -349,7 +359,8 @@ fn ilinear_item<const V: usize, const MR: usize, const FMA: bool>(micro: IMicro<
         let pairs = kc.div_ceil(2);
         let panel = &mut panel[..slices * pairs * nr];
         widen(lin, j0, n, p0, kc, nr, panel);
-        imul_panel(micro, nr, &job.xq[t0 * stride + p0 / 2..], stride, rows, pairs, panel, slices, sums);
+        // SAFETY: called from an `#[target_feature]` function after `isa.available()` was checked.
+        unsafe { imul_panel(micro, nr, &job.xq[t0 * stride + p0 / 2..], stride, rows, pairs, panel, slices, sums) };
     }
     let (scale, bias) = (&lin.scale[j0..j0 + n], &lin.bias[j0..j0 + n]);
     for t in 0..rows {
@@ -368,7 +379,7 @@ struct NormJob<'a> {
     x: &'a [f32],
     norm: &'a Norm,
     eps: f32,
-    y: Out,
+    y: Out<'a>,
     rows: usize,
     items: usize,
 }
@@ -396,7 +407,7 @@ struct AttentionJob<'a> {
     qkv: &'a [f32],
     m: &'a Model,
     spans: &'a [Span],
-    out: Out,
+    out: Out<'a>,
 }
 
 /// Two products with the micro-kernel: scores = Q . K^T (rotated queries and keys), then, after the softmax of each
@@ -445,7 +456,8 @@ fn attention_item<const V: usize, const MR: usize, const FMA: bool>(micro: Micro
         let padded = rn.div_ceil(MR) * MR;
         let scores = &mut scores[..padded * n_wide];
         scores.fill(0.0);
-        mul_panel(micro, nr, &q[r0 * hd..], hd, rn, hd, keys, n_slices, scores);
+        // SAFETY: called from an `#[target_feature]` function after `isa.available()` was checked.
+        unsafe { mul_panel(micro, nr, &q[r0 * hd..], hd, rn, hd, keys, n_slices, scores) };
         for i in 0..rn {
             let s = &mut scores[i * n_wide..i * n_wide + n];
             let top = lanes::<V>(s, f32::NEG_INFINITY, |v| v, |a, b| if b > a { b } else { a });
@@ -458,7 +470,8 @@ fn attention_item<const V: usize, const MR: usize, const FMA: bool>(micro: Micro
         sums.fill(0.0);
         for p0 in (0..n).step_by(KC) {
             let kc = KC.min(n - p0);
-            mul_panel(micro, nr, &scores[p0..], n_wide, rn, kc, &values[d_slices * nr * p0..], d_slices, sums);
+            // SAFETY: called from an `#[target_feature]` function after `isa.available()` was checked.
+            unsafe { mul_panel(micro, nr, &scores[p0..], n_wide, rn, kc, &values[d_slices * nr * p0..], d_slices, sums) };
         }
         for i in 0..rn {
             // SAFETY: this head's columns of this window's rows belong to this item alone.
@@ -634,9 +647,16 @@ impl Kernels for Fast {
 
     fn attention(&self, qkv: &[f32], m: &Model, spans: &[Span], out: &mut [f32]) {
         let _t = Timer::start("cpu.attention");
-        let rows = qkv.len() / (3 * m.width);
-        assert!(out.len() == rows * m.width && m.head_dim <= KC && m.head_dim.is_multiple_of(2));
-        assert!(spans.iter().all(|s| s.len >= 1 && s.len <= 1024 && s.start + s.len <= rows));
+        assert!(m.width > 0 && m.head_dim > 0 && m.heads.checked_mul(m.head_dim) == Some(m.width));
+        let stride = 3 * m.width;
+        let rows = qkv.len() / stride;
+        assert!(qkv.len() == rows * stride && out.len() == rows * m.width && m.head_dim <= KC && m.head_dim.is_multiple_of(2));
+        assert!(spans.iter().all(|s| s.len >= 1 && s.len <= 1024 && s.start.checked_add(s.len).is_some_and(|e| e <= rows)));
+        if spans.len() > 1 {
+            let mut ordered: Vec<(usize, usize)> = spans.iter().map(|s| (s.start, s.start + s.len)).collect();
+            ordered.sort_unstable();
+            assert!(ordered.windows(2).all(|w| w[0].1 <= w[1].0), "attention spans must not overlap");
+        }
         let job = AttentionJob { qkv, m, spans, out: Out::new(out) };
         self.run(spans.len() * m.heads, &|i, scratch| unsafe { on_isa!(self.isa, attention(&job, i, scratch)) });
     }
@@ -674,6 +694,7 @@ pub fn abench(m: &Model, k: &dyn Kernels) {
 /// `finch kbench`: the speed of the linear kernel on the models' layer shapes (random weights; one protein of 400
 /// residues and a full batch; the best of the runs within a second).
 pub fn kbench(threads: usize, isa: Isa) {
+    assert!(isa.available(), "instruction set {isa:?} is not supported on this CPU");
     let (name, k) = kernels(threads, isa);
     println!("{name}");
     // SAFETY: `isa` came from `Isa::select`, which only hands out instruction sets that this CPU has.

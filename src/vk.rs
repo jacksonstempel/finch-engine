@@ -125,13 +125,15 @@ unsafe fn offers(f: &Fns, p: &Phys) -> String {
     struct Chain { stype: u32, next: *mut std::ffi::c_void, flags: [u32; 4] }
     #[repr(C)]
     struct Features2 { stype: u32, next: *mut std::ffi::c_void, features: [u32; 56] }
+    let has_f16 = api >= (1 << 22) | (2 << 12) || names.iter().any(|n| n == "VK_KHR_shader_float16_int8");
     let (mut float16, mut storage16) = (false, false);
     if api >= (1 << 22) | (1 << 12) {
         let mut st = Chain { stype: 1000083000, next: null_mut(), flags: [0; 4] };
         let mut fl = Chain { stype: 1000082000, next: &mut st as *mut Chain as *mut _, flags: [0; 4] };
-        let mut f2 = Features2 { stype: 1000059000, next: &mut fl as *mut Chain as *mut _, features: [0; 56] };
+        let head: *mut std::ffi::c_void = if has_f16 { &mut fl as *mut Chain as *mut _ } else { &mut st as *mut Chain as *mut _ };
+        let mut f2 = Features2 { stype: 1000059000, next: head, features: [0; 56] };
         (f.vkGetPhysicalDeviceFeatures2)(p.pd, &mut f2 as *mut Features2 as *mut _);
-        (float16, storage16) = (fl.flags[0] != 0, st.flags[0] != 0);
+        (float16, storage16) = (has_f16 && fl.flags[0] != 0, st.flags[0] != 0);
     }
     let yes = |b: bool| if b { "yes" } else { "no" };
     format!("Vulkan {}.{}, 16-bit floats in shaders: {}, in buffers: {}, matrix extensions: {}", api >> 22, (api >> 12) & 0x3ff,
@@ -166,6 +168,7 @@ struct Dev {
     cmd_pool: Handle,
     cmd: Ptr,
     recording: bool,
+    poisoned: bool,
     fence: Handle,
     set_pool: Handle,
     query_pool: Handle,
@@ -209,7 +212,7 @@ impl Dev {
     unsafe fn open(pick: Option<&str>, timers: bool) -> Result<(Dev, String), String> {
         let (f, instance) = instance()?;
         let mut d = Dev { f, instance, device: null_mut(), queue: null_mut(), mem: std::mem::zeroed(), heap: 0, align: 16,
-            max_range: 0, max_groups: [0; 3], period: 0.0, tick_mask: 0, cmd_pool: 0, cmd: null_mut(), recording: false, fence: 0,
+            max_range: 0, max_groups: [0; 3], period: 0.0, tick_mask: 0, cmd_pool: 0, cmd: null_mut(), recording: false, poisoned: false, fence: 0,
             set_pool: 0, query_pool: 0, pipes: Vec::new(), buffers: Vec::new(), memories: Vec::new(), allocated: 0,
             staging: 0, staging_map: null_mut() };
         let mut all = physical_devices(&d.f, instance)?;
@@ -246,7 +249,8 @@ impl Dev {
         (d.f.vkGetDeviceQueue)(d.device, family as u32, 0, &mut d.queue);
         d.heap = p.heap;
         d.mem = p.mem;
-        d.align = (p.props.u32(OFF_STORAGE_ALIGNMENT) as u64).max(16);
+        let align64 = p.props.u32(OFF_STORAGE_ALIGNMENT) as u64 | ((p.props.u32(OFF_STORAGE_ALIGNMENT + 4) as u64) << 32);
+        d.align = align64.max(16);
         d.max_range = p.props.u32(OFF_MAX_STORAGE_BUFFER_RANGE) as u64;
         d.max_groups = [0, 1, 2].map(|i| p.props.u32(OFF_MAX_GROUP_COUNT + 4 * i));
         if families[family].timestampValidBits > 0 {
@@ -349,6 +353,9 @@ impl Dev {
 
     /// Starts recording the command buffer if it is not being recorded.
     unsafe fn begin(&mut self) -> Result<(), String> {
+        if self.poisoned {
+            return Err("the Vulkan device failed earlier and cannot be reused".into());
+        }
         if !self.recording {
             let info = CommandBufferBeginInfo { sType: 42, pNext: null(), flags: 1 /* submitted once */, pInheritanceInfo: null() };
             check((self.f.vkBeginCommandBuffer)(self.cmd, &info), "vkBeginCommandBuffer")?;
@@ -367,9 +374,19 @@ impl Dev {
         let info = SubmitInfo { sType: 4, pNext: null(), waitSemaphoreCount: 0, pWaitSemaphores: null(), pWaitDstStageMask: null(),
             commandBufferCount: 1, pCommandBuffers: &self.cmd, signalSemaphoreCount: 0, pSignalSemaphores: null() };
         let start = std::time::Instant::now();
-        check((self.f.vkQueueSubmit)(self.queue, 1, &info, self.fence), "vkQueueSubmit")?;
-        check((self.f.vkWaitForFences)(self.device, 1, &self.fence, 1, 120_000_000_000), "waiting for the GPU")?;
-        check((self.f.vkResetFences)(self.device, 1, &self.fence), "vkResetFences")?;
+        if let Err(e) = check((self.f.vkQueueSubmit)(self.queue, 1, &info, self.fence), "vkQueueSubmit") {
+            self.poisoned = true;
+            return Err(e);
+        }
+        if let Err(e) = check((self.f.vkWaitForFences)(self.device, 1, &self.fence, 1, 120_000_000_000), "waiting for the GPU") {
+            self.poisoned = true;
+            let _ = (self.f.vkDeviceWaitIdle)(self.device);
+            return Err(e);
+        }
+        if let Err(e) = check((self.f.vkResetFences)(self.device, 1, &self.fence), "vkResetFences") {
+            self.poisoned = true;
+            return Err(e);
+        }
         Ok(start.elapsed().as_secs_f64())
     }
 
@@ -379,9 +396,19 @@ impl Dev {
         let (from, to, region) = if upload {
             (self.staging, buffer, BufferCopy { srcOffset: 0, dstOffset: offset, size: size as u64 })
         } else {
+            // Make prior compute writes visible to transfer reads.
+            let pre = MemoryBarrier { sType: 46, pNext: null(), srcAccessMask: 0x40 /* shader write */, dstAccessMask: 0x800 /* transfer read */ };
+            (self.f.vkCmdPipelineBarrier)(self.cmd, 0x800 /* compute */, 0x1000 /* transfer */, 0, 1, &pre, 0, null(), 0, null());
             (buffer, self.staging, BufferCopy { srcOffset: offset, dstOffset: 0, size: size as u64 })
         };
         (self.f.vkCmdCopyBuffer)(self.cmd, from, to, 1, &region);
+        let post = if upload {
+            MemoryBarrier { sType: 46, pNext: null(), srcAccessMask: 0x1000 /* transfer write */, dstAccessMask: 0x20 /* shader read */ }
+        } else {
+            MemoryBarrier { sType: 46, pNext: null(), srcAccessMask: 0x1000 /* transfer write */, dstAccessMask: 0x2000 /* host read */ }
+        };
+        let dst_stage = if upload { 0x800 /* compute */ } else { 0x4000 /* host */ };
+        (self.f.vkCmdPipelineBarrier)(self.cmd, 0x1000 /* transfer */, dst_stage, 0, 1, &post, 0, null(), 0, null());
         self.submit().map(|_| ())
     }
 
@@ -413,6 +440,8 @@ impl Dev {
         }
         self.begin()?;
         (self.f.vkCmdCopyBuffer)(self.cmd, self.staging, buffer, regions.len() as u32, regions.as_ptr());
+        let post = MemoryBarrier { sType: 46, pNext: null(), srcAccessMask: 0x1000 /* transfer write */, dstAccessMask: 0x20 /* shader read */ };
+        (self.f.vkCmdPipelineBarrier)(self.cmd, 0x1000 /* transfer */, 0x800 /* compute */, 0, 1, &post, 0, null(), 0, null());
         regions.clear();
         self.submit().map(|_| ())
     }
@@ -505,7 +534,7 @@ impl Gpu {
     /// `timers`: measure the GPU time per shader with timestamp queries.
     fn open_with(m: &Model, pick: Option<&str>, timers: bool) -> Result<Gpu, String> {
         let (w, ffn, hd, vocab) = (m.width, m.ffn, m.head_dim, m.embed.len() / m.width.max(1));
-        if w == 0 || w % 4 != 0 || ffn % 4 != 0 || hd % 4 != 0 || hd > 64 || m.heads * hd != w || m.cos.len() != 1024 * hd / 2 || m.window + 2 > 1024 {
+        if w == 0 || ffn == 0 || vocab == 0 || m.embed.len() != vocab * w || w % 4 != 0 || ffn % 4 != 0 || hd == 0 || hd % 4 != 0 || hd > 64 || m.heads * hd != w || m.cos.len() != 1024 * hd / 2 || m.window + 2 > 1024 {
             return Err("the GPU backend needs a width, MLP width and head size (64 at most) that are multiples of 4".into());
         }
         // SAFETY: Vulkan is called as its specification asks; `d` owns every object and outlives its use
@@ -523,7 +552,7 @@ impl Gpu {
             for (i, &(spirv, bindings, _)) in SHADERS.iter().enumerate() {
                 d.pipeline(spirv, bindings, (hd / 4) as u32).map_err(|e| format!("{name}: shader {}: {e}", KIND_NAMES[i]))?;
             }
-            d.set_pool(2 + 8 * m.layers.len() as u32)?;
+            d.set_pool(4 + 6 * m.layers.len() as u32)?;
             let mut bufs = [0; 7];
             for (i, floats) in [1, 2, w, w, 3 * w, w, ffn].into_iter().enumerate() {
                 bufs[i] = d.buffer((cap * floats * 4) as u64, false)?.0;
@@ -583,6 +612,8 @@ impl Gpu {
                     g.run(op, 0, 64, None)?;
                     g.budget = (64.0 * op.cost / g.flush()?.max(1e-6) * SUBMIT_SECONDS).max(MIN_BUDGET);
                 }
+                g.times = [0.0; 5];
+                g.submits = (0, 0.0, 0.0);
             }
             Ok(g)
         }
@@ -720,19 +751,22 @@ impl Gpu {
     /// Submits what was recorded, waits for it, and sets the next budget from the speed seen. The seconds it took.
     unsafe fn flush(&mut self) -> Result<f64, String> {
         if !self.d.recording {
+            self.used = 0.0;
+            self.stamps.clear();
             return Ok(0.0);
         }
+        let used = std::mem::replace(&mut self.used, 0.0);
+        let stamps = std::mem::take(&mut self.stamps);
         let seconds = self.d.submit()?;
         self.submits = (self.submits.0 + 1, self.submits.1 + seconds, self.submits.2.max(seconds));
-        if self.adapt && (self.used >= 0.5 * self.budget || seconds > SUBMIT_SECONDS) {
-            self.budget = (self.used / seconds.max(1e-6) * SUBMIT_SECONDS).min(self.budget * 8.0).max(MIN_BUDGET);
+        if self.adapt && (used >= 0.5 * self.budget || seconds > SUBMIT_SECONDS) {
+            self.budget = (used / seconds.max(1e-6) * SUBMIT_SECONDS).min(self.budget * 8.0).max(MIN_BUDGET);
         }
-        self.used = 0.0;
-        if !self.stamps.is_empty() {
-            let mut ticks = vec![0u64; 2 * self.stamps.len()];
+        if !stamps.is_empty() {
+            let mut ticks = vec![0u64; 2 * stamps.len()];
             check((self.d.f.vkGetQueryPoolResults)(self.d.device, self.d.query_pool, 0, ticks.len() as u32, 8 * ticks.len(), ticks.as_mut_ptr() as _, 8,
                                                    1 | 2 /* 64 bits, wait */), "vkGetQueryPoolResults")?;
-            for (i, kind) in self.stamps.drain(..).enumerate() {
+            for (i, kind) in stamps.into_iter().enumerate() {
                 self.times[kind as usize] += (ticks[2 * i + 1].wrapping_sub(ticks[2 * i]) & self.d.tick_mask) as f64 * self.d.period * 1e-9;
             }
         }

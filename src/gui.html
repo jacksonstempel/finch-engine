@@ -659,10 +659,16 @@ function request(url, body, run, line) {
           if (!finished) throw new Error('the connection to finch was lost');
           return null;
         }
-        return pump();
+        return pump().catch(function (e) {
+      try { reader.cancel().catch(function () {}); } catch (_) {}
+      throw e;
+    });
       });
     }
-    return pump();
+    return pump().catch(function (e) {
+      try { reader.cancel().catch(function () {}); } catch (_) {}
+      throw e;
+    });
   });
 }
 
@@ -830,6 +836,7 @@ function predict() {
   var url = '/predict' + query('&model=' + encodeURIComponent(settings.model) + dev +
     '&specific=' + encodeURIComponent(settings.spec) + '&min=' + encodeURIComponent(settings.min) + '&top=' + encodeURIComponent(settings.top));
   request(url, body, run, function (o) {
+    if (running !== run) return;
     if (o.total !== undefined) {
       run.answered = true;
       run.total = o.total;
@@ -895,21 +902,27 @@ function predictOrStop() {
   if (running.visible) stop(); else go();
 }
 
+var preloadSeq = 0, preloadCtrl = null;
 function preload(quiet) {
   if (running) return; // the next run loads what the switches say
+  if (preloadCtrl) preloadCtrl.abort();
+  preloadCtrl = new AbortController();
+  var seq = ++preloadSeq;
   var model = radio('model'), device = radio('device');
   busy = quiet === true ? '' : 'loading ' + model + (device === 'auto' ? '' : ' on ' + device);
   error = '';
   refresh();
   var mine = busy;
-  fetch('/load' + query('&model=' + encodeURIComponent(model) + deviceQuery()), { method: 'POST' })
+  fetch('/load' + query('&model=' + encodeURIComponent(model) + deviceQuery()), { method: 'POST', signal: preloadCtrl.signal })
     .then(function (r) { return r.json(); })
     .then(function (j) {
+      if (seq !== preloadSeq) return;
       if (busy === mine) busy = '';
       if (quiet === true && j.error && running) return; // a run has begun since, and says it itself
       if (j.error) error = j.error;
       refresh();
-    }, function () {
+    }, function (e) {
+      if (seq !== preloadSeq || (e && e.name === 'AbortError')) return;
       if (busy === mine) busy = '';
       error = 'cannot reach finch (is it still running?)';
       refresh();
@@ -994,7 +1007,7 @@ function save() {
 function remember() {
   var picked = [], el = document.querySelectorAll('input[name="card"]:checked'), i;
   for (i = 0; i < el.length; i++) picked.push(el[i].value);
-  var v = ($('adv').style.display === 'none' ? '0' : '1') + '|' + cardsValue(picked, radio('cards')).replace(/,/g, '.') + '|' + trim($('threads').value);
+  var v = ($('adv').style.display === 'none' ? '0' : '1') + '|' + cardsValue(picked, radio('cards')).replace(/,/g, '.') + '|' + trim($('threads').value).replace(/[^0-9]/g, '');
   document.cookie = 'finch_adv=' + v + '; path=/; max-age=31536000; SameSite=Strict';
 }
 

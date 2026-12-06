@@ -75,10 +75,12 @@ cu_fns! {
     cuDeviceTotalMem_v2: fn(*mut usize, i32) -> CuResult;
     cuDeviceGetAttribute: fn(*mut i32, i32, i32) -> CuResult;
     cuCtxCreate_v2: fn(*mut Ptr, u32, i32) -> CuResult;
+    cuCtxSetCurrent: fn(Ptr) -> CuResult;
     cuCtxDestroy_v2: fn(Ptr) -> CuResult;
     cuCtxSynchronize: fn() -> CuResult;
     cuMemGetInfo_v2: fn(*mut usize, *mut usize) -> CuResult;
     cuModuleLoadDataEx: fn(*mut Ptr, *const c_void, u32, *mut i32, *mut *mut c_void) -> CuResult;
+    cuModuleUnload: fn(Ptr) -> CuResult;
     cuModuleGetFunction: fn(*mut Ptr, Ptr, *const c_char) -> CuResult;
     cuFuncSetAttribute: fn(Ptr, i32, i32) -> CuResult;
     // (map, data type, rank, address, dimensions, strides, box, element strides, interleave, swizzle, L2 promotion, fill)

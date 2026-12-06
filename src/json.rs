@@ -11,7 +11,7 @@ pub enum Json {
 
 impl Json {
     pub fn parse(text: &str) -> Result<Json, String> {
-        let mut p = Parser { s: text.as_bytes(), i: 0 };
+        let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0 };
         let v = p.value()?;
         p.space();
         if p.i != p.s.len() {
@@ -45,9 +45,12 @@ impl Json {
     }
 }
 
+const MAX_DEPTH: usize = 128;
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -72,12 +75,17 @@ impl Parser<'_> {
         match self.s.get(self.i) {
             None => self.err("unexpected end"),
             Some(b'{') => {
+                if self.depth >= MAX_DEPTH {
+                    return self.err("too deeply nested");
+                }
+                self.depth += 1;
                 self.i += 1;
                 let mut items = Vec::new();
                 loop {
                     self.space();
                     if self.s.get(self.i) == Some(&b'}') {
                         self.i += 1;
+                        self.depth -= 1;
                         return Ok(Json::Obj(items));
                     }
                     if !items.is_empty() {
@@ -97,12 +105,17 @@ impl Parser<'_> {
                 }
             }
             Some(b'[') => {
+                if self.depth >= MAX_DEPTH {
+                    return self.err("too deeply nested");
+                }
+                self.depth += 1;
                 self.i += 1;
                 let mut items = Vec::new();
                 loop {
                     self.space();
                     if self.s.get(self.i) == Some(&b']') {
                         self.i += 1;
+                        self.depth -= 1;
                         return Ok(Json::Arr(items));
                     }
                     if !items.is_empty() {
@@ -123,9 +136,9 @@ impl Parser<'_> {
                 while self.i < self.s.len() && matches!(self.s[self.i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
                     self.i += 1;
                 }
-                match std::str::from_utf8(&self.s[start..self.i]).ok().and_then(|t| t.parse().ok()) {
-                    Some(x) => Ok(Json::Num(x)),
-                    None => self.err("bad number"),
+                match std::str::from_utf8(&self.s[start..self.i]).ok().and_then(|t| t.parse::<f64>().ok()) {
+                    Some(x) if x.is_finite() => Ok(Json::Num(x)),
+                    _ => self.err("bad number"),
                 }
             }
         }
@@ -169,8 +182,14 @@ impl Parser<'_> {
                         Some(b'u') => {
                             let mut u = self.hex4()?;
                             if (0xD800..0xDC00).contains(&u) && self.s[self.i..].starts_with(b"\\u") {
+                                let saved = self.i;
                                 self.i += 2;
-                                u = 0x10000 + ((u - 0xD800) << 10) + (self.hex4()?.wrapping_sub(0xDC00) & 0x3FF);
+                                match self.hex4() {
+                                    Ok(lo) if (0xDC00..0xE000).contains(&lo) => {
+                                        u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                                    }
+                                    _ => self.i = saved,
+                                }
                             }
                             char::from_u32(u).unwrap_or('\u{FFFD}')
                         }
@@ -194,5 +213,14 @@ mod tests {
         assert_eq!(j.get("b").unwrap().get("c").unwrap().str(), Some("x\n\"y\"\u{e9}\u{1F600}"));
         assert!(j.get("d").unwrap().arr().is_empty());
         assert!(Json::parse("{\"a\": 1,}").is_err());
+    }
+    #[test]
+    fn rejects_deep_nesting_non_finite_and_preserves_following_escape_on_bad_surrogate() {
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        assert!(Json::parse(&deep).is_err());
+        assert!(Json::parse("1e400").is_err());
+        assert!(Json::parse("-1e400").is_err());
+        assert_eq!(Json::parse(r#""\uD800\u0041""#).unwrap().str(), Some("\u{FFFD}A"));
+        assert_eq!(Json::parse(r#""\uD83D\uDE00""#).unwrap().str(), Some("\u{1F600}"));
     }
 }

@@ -249,15 +249,19 @@ fn serve(argv: &[String]) -> Result<(), String> {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
             let _ = respond(&mut stream, 503, "application/json", &err_json("too many connections"));
             continue;
         }
         active.fetch_add(1, Ordering::SeqCst);
-        let (info, jobs, active) = (info.clone(), jobs.clone(), active.clone());
-        std::thread::spawn(move || {
+        let (info, jobs, active_c) = (info.clone(), jobs.clone(), active.clone());
+        let spawned = std::thread::Builder::new().name("finch-http".into()).spawn(move || {
             let _ = catch_unwind(AssertUnwindSafe(|| connection(stream, &info, &jobs)));
-            active.fetch_sub(1, Ordering::SeqCst);
+            active_c.fetch_sub(1, Ordering::SeqCst);
         });
+        if spawned.is_err() {
+            active.fetch_sub(1, Ordering::SeqCst);
+        }
     }
     Ok(())
 }
@@ -448,7 +452,9 @@ fn unescape(s: &str) -> Result<String, Reject> {
 /// own name to 127.0.0.1 (DNS rebinding) sends its own name.
 pub fn host_ok(host: Option<&str>, port: u16) -> bool {
     let Some(h) = host else { return false };
-    h == format!("127.0.0.1:{port}") || h.eq_ignore_ascii_case(&format!("localhost:{port}"))
+    h == format!("127.0.0.1:{port}")
+        || h.eq_ignore_ascii_case(&format!("localhost:{port}"))
+        || (port == 80 && (h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost")))
 }
 
 /// The token, compared in constant time.
@@ -549,6 +555,9 @@ fn read_head(s: &mut TcpStream) -> Result<(Request, Vec<u8>), Reject> {
         };
         buf.extend_from_slice(&chunk[..n]);
         if let Some(end) = head_end(&buf) {
+            if end > MAX_HEAD {
+                return reject(431, "request headers too large");
+            }
             let req = parse_head(&buf[..end])?;
             return Ok((req, buf[end..].to_vec()));
         }
@@ -648,10 +657,18 @@ fn handle(s: &mut TcpStream, info: &Info, jobs: &Sender<Job>) -> Result<(), Reje
 /// Sends the worker's lines as they come. An error before the first line becomes an HTTP error; a client that goes
 /// away cancels the run.
 fn stream(s: &mut TcpStream, rx: &Receiver<Msg>, cancel: &AtomicBool) -> Result<(), Reject> {
-    let first = match rx.recv() {
-        Ok(Msg::Line(l)) => l,
-        Ok(Msg::Fail(code, e)) => return Err(Reject(code, e)),
-        Err(_) => return reject(500, "finch's worker stopped"),
+    let first = loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Msg::Line(l)) => break l,
+            Ok(Msg::Fail(code, e)) => return Err(Reject(code, e)),
+            Err(RecvTimeoutError::Timeout) => {
+                if gone(s) {
+                    cancel.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return reject(500, "finch's worker stopped"),
+        }
     };
     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\n{COMMON}\r\n");
     let send = |s: &mut TcpStream, line: &str| s.write_all(line.as_bytes()).and_then(|_| s.write_all(b"\n")).and_then(|_| s.flush());
@@ -684,13 +701,18 @@ fn stream(s: &mut TcpStream, rx: &Receiver<Msg>, cancel: &AtomicBool) -> Result<
     Ok(())
 }
 
-/// Whether the other end closed the connection (the page sends nothing more after its request: a read that ends is
-/// a close).
+/// Whether the other end closed the connection (the page sends nothing more after its request: a read that ends or
+/// resets is a close).
 fn gone(s: &TcpStream) -> bool {
     if s.set_nonblocking(true).is_err() {
         return false;
     }
-    let closed = matches!(s.peek(&mut [0u8; 1]), Ok(0));
+    let closed = match s.peek(&mut [0u8; 1]) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => false,
+        Err(_) => true,
+    };
     let _ = s.set_nonblocking(false);
     closed
 }
@@ -705,16 +727,26 @@ fn choice(req: &Request, name: &str, options: &[&str]) -> Result<usize, Reject> 
 /// (1 to 4096), each by default as finch gui was started. The cards do not matter to the CPU device.
 pub fn spec(req: &Request, defaults: &Spec) -> Result<Spec, Reject> {
     let device = DEVICES[choice(req, "device", &DEVICES)?].to_string();
-    let cards = req.param("cards").map_or(defaults.cards.clone(), |c| c.trim().to_lowercase());
-    if !(cards == "auto" || cards == "all" || (!cards.is_empty() && cards.bytes().all(|b| b.is_ascii_digit() || b == b','))) {
+    let explicit_cards = req.param("cards");
+    let cards = explicit_cards.map_or(defaults.cards.clone(), |c| c.trim().to_lowercase());
+    let valid_list = !cards.is_empty()
+        && cards.bytes().all(|b| b.is_ascii_digit() || b == b',')
+        && cards.split(',').any(|p| !p.is_empty());
+    if !(cards == "auto" || cards == "all" || valid_list) {
         return reject(400, "cards: auto, all, or card numbers (0,2)");
     }
     let threads = match req.param("threads").map(str::trim) {
         None | Some("") => defaults.threads,
         Some(t) => t.parse::<usize>().ok().filter(|n| (1..=4096).contains(n)).map_or_else(|| reject(400, "CPU threads: a whole number from 1"), Ok)?,
     };
-    // one card number alone is that card (--gpus takes a lone number as a count of cards)
-    let cards = if device == "cpu" { "auto".to_string() } else if cards.bytes().all(|b| b.is_ascii_digit()) && !cards.is_empty() { format!("{cards},") } else { cards };
+    // one card number explicitly sent by the page is that card index (--gpus takes a lone number as a count of cards)
+    let cards = if device == "cpu" {
+        "auto".to_string()
+    } else if explicit_cards.is_some() && cards.bytes().all(|b| b.is_ascii_digit()) && !cards.is_empty() {
+        format!("{cards},")
+    } else {
+        cards
+    };
     Ok(Spec { device, cards, threads })
 }
 
@@ -776,9 +808,20 @@ const MAX_SCORES: usize = 1 << 30;
 /// A prediction the page stopped (the connection closed): unwinds out of `run`.
 use crate::ops::Stopped as Cancelled;
 
-/// The STOP of the job in progress, for the CPU's layers to see (ops::STOP).
-fn set_stop(f: Option<Arc<AtomicBool>>) {
-    *crate::ops::STOP.lock().unwrap_or_else(|e| e.into_inner()) = f;
+/// RAII guard for `ops::STOP`, ensuring it is always cleared even on panic unwind.
+struct StopGuard;
+
+impl StopGuard {
+    fn new(f: Arc<AtomicBool>) -> StopGuard {
+        *crate::ops::STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+        StopGuard
+    }
+}
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        *crate::ops::STOP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 fn start_worker(files: [Option<PathBuf>; 2], base: Vec<String>) -> Sender<Job> {
@@ -834,15 +877,11 @@ impl Worker {
                 let _ = reply.send(msg);
             }
             Job::Predict { slot, spec, report, body, held, reply, cancel } => {
-                set_stop(Some(cancel.clone()));
                 self.predict(slot, &spec, &report, &body, &reply, &cancel);
-                set_stop(None);
                 drop((body, held)); // the claim on MAX_HELD ends with the body
             }
             Job::Tool { tool, slot, spec, reply, cancel } => {
-                set_stop(Some(cancel.clone()));
                 self.tool(TOOLS[tool], slot, &spec, &reply, &cancel);
-                set_stop(None);
             }
         }
     }
@@ -871,7 +910,10 @@ impl Worker {
         Ok(())
     }
 
-    fn predict(&mut self, slot: usize, spec: &Spec, report: &go::Report, body: &[u8], reply: &SyncSender<Msg>, cancel: &AtomicBool) {
+    fn predict(&mut self, slot: usize, spec: &Spec, report: &go::Report, body: &[u8], reply: &SyncSender<Msg>, cancel: &Arc<AtomicBool>) {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let (ids, headers, seqs): (Vec<String>, Vec<String>, Vec<String>) = match read_body(body) {
             Ok(x) => x.into_iter().fold((Vec::new(), Vec::new(), Vec::new()), |mut v, (i, h, s)| {
                 v.0.push(i);
@@ -881,8 +923,14 @@ impl Worker {
             }),
             Err(e) => return drop(reply.send(Msg::Fail(400, e))),
         };
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         if let Err(e) = self.ensure(slot, spec) {
             return drop(reply.send(Msg::Fail(500, e)));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return;
         }
         let l = self.loaded.as_mut().unwrap();
         let (m, ontology, dev) = (&l.model, &l.ontology, &mut l.device.as_mut().unwrap().1);
@@ -923,6 +971,7 @@ impl Worker {
         }
         self.last = None; // its memory first
         let mut keep: Vec<f32> = if seqs.len() * n * 4 <= MAX_SCORES { vec![0.0; seqs.len() * n] } else { Vec::new() };
+        let _stop = StopGuard::new(cancel.clone());
         let result = catch_unwind(AssertUnwindSafe(|| {
             run(m, dev, &seqs, budget, None, &mut |p, s| {
                 if cancel.load(Ordering::SeqCst) {
@@ -958,7 +1007,10 @@ impl Worker {
 
 impl Worker {
     /// `finch info`, `test` or `bench` for the page: the same rows as the command line shows, as lines (module doc).
-    fn tool(&mut self, tool: &str, slot: usize, spec: &Spec, reply: &SyncSender<Msg>, cancel: &AtomicBool) {
+    fn tool(&mut self, tool: &str, slot: usize, spec: &Spec, reply: &SyncSender<Msg>, cancel: &Arc<AtomicBool>) {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let start = Instant::now();
         let rows_json = |rows: &[(String, String)]| {
             let r: Vec<String> = rows.iter().map(|(l, v)| format!("[{},{}]", json_str(l), json_str(v))).collect();
@@ -983,6 +1035,9 @@ impl Worker {
         if let Err(e) = self.ensure(slot, spec) {
             return drop(reply.send(Msg::Fail(500, e)));
         }
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let l = self.loaded.as_mut().unwrap();
         let (seconds, (_, dev, opened)) = (l.seconds, l.device.as_mut().unwrap());
         let (m, startup) = (&l.model, seconds + *opened);
@@ -990,6 +1045,7 @@ impl Worker {
         if reply.send(Msg::Line(head(title, &format!("{} on {}", MODELS[slot], dev.name)))).is_err() {
             return;
         }
+        let _stop = StopGuard::new(cancel.clone());
         let result = catch_unwind(AssertUnwindSafe(|| {
             if tool == "test" {
                 let (rows, limit) = crate::self_test(m, dev);
@@ -1100,6 +1156,9 @@ mod tests {
         assert!(host_ok(Some("127.0.0.1:5000"), 5000));
         assert!(host_ok(Some("localhost:5000"), 5000));
         assert!(host_ok(Some("LocalHost:5000"), 5000));
+        assert!(host_ok(Some("127.0.0.1"), 80));
+        assert!(host_ok(Some("localhost"), 80));
+        assert!(host_ok(Some("127.0.0.1:80"), 80));
         for h in ["127.0.0.1", "127.0.0.1:5001", "evil.example:5000", "localhost.evil.example:5000", "127.0.0.1:5000.evil", "[::1]:5000", ""] {
             assert!(!host_ok(Some(h), 5000), "{h}");
         }
@@ -1147,9 +1206,12 @@ mod tests {
         assert_eq!(sp("device=AUTO&cards=All").unwrap().cards, "all");
         assert_eq!(sp("device=cpu&cards=0,2").unwrap().cards, "auto"); // the CPU has no cards
         assert_eq!(sp("device=gpu&threads=").unwrap().threads, 16);
-        for q in ["device=gpu&cards=two", "device=gpu&cards=", "device=gpu&threads=0", "device=gpu&threads=-1", "device=gpu&threads=99999", "device=tpu"] {
+        for q in ["device=gpu&cards=two", "device=gpu&cards=", "device=gpu&cards=,,,", "device=gpu&threads=0", "device=gpu&threads=-1", "device=gpu&threads=99999", "device=tpu"] {
             assert_eq!(sp(q).unwrap_err().0, 400, "{q}");
         }
+        // default --gpus 2 (a count of cards) is not rewritten to "2," (card index 2) when cards param is omitted
+        let d2 = Spec { device: String::new(), cards: "2".into(), threads: 16 };
+        assert_eq!(spec(&req("POST /predict?device=gpu HTTP/1.1\r\n\r\n"), &d2).unwrap().cards, "2");
     }
 
     #[test]
