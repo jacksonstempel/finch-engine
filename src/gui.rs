@@ -854,7 +854,8 @@ fn panic_text(p: &Box<dyn Any + Send>) -> String {
 /// sequences skipped. The id (the header's first word, "query" without headers) goes into the table; the page shows
 /// the whole header line as it is in the FASTA.
 pub fn read_body(body: &[u8]) -> Result<Vec<(String, String, String)>, String> {
-    let (records, skipped) = seq::proteins(seq::read_records(&seq::decode(body))?)?;
+    let raw = crate::gzip::maybe_gunzip(body, Some(MAX_BODY))?;
+    let (records, skipped) = seq::proteins(seq::read_records(&seq::decode(&raw))?)?;
     if records.is_empty() && !skipped.empty.is_empty() {
         return Err("no protein sequences (no amino-acid letters)".to_string());
     }
@@ -1234,5 +1235,15 @@ mod tests {
         assert_eq!(read_body(b">\nGG").unwrap(), own(&[("seq0", "", "GG")]));
         assert!(read_body(b"  \n").is_err());
         assert!(read_body(b"MK\n>a\nGG").is_err());
+        // gzip-compressed FASTA body works transparently through read_body
+        let gz: Vec<u8> = "1f8b08000000000000ff014900b6ff3e73707c5036393930357c4842415f48554d414e0a4d564c535041444b544e564b414157474b5647414841474559474145414c45524d464c53465054544b545946504846444c53480aa234bc3c49000000"
+            .as_bytes().chunks_exact(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect();
+        let got = read_body(&gz).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "sp|P69905|HBA_HUMAN");
+        assert!(got[0].2.starts_with("MVLSPADKTNVK"));
+        assert!(read_body(b"\x1f\x8b\x08\x00\x00").is_err());
     }
 }

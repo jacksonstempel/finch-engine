@@ -16,6 +16,7 @@ mod fast;
 mod go;
 mod gpus;
 mod gui;
+mod gzip;
 mod json;
 mod mapped;
 mod math;
@@ -45,7 +46,7 @@ usage: finch FILE.fasta ... | SEQUENCE | -  [options]   (several files: read as 
        finch test                   check this computer's results against the reference scores in the weights file
        finch bench                  measure speed on built-in proteins of typical lengths (start-up apart; a
                                     fixed amount of work, so it takes longer on a slow device)
-       finch info                   what finch sees on this computer
+       finch info [--json]          what finch sees on this computer (with --json, machine-readable JSON)
        finch download [650m|3b|all] [--to DIR]
                                     download weights (default 650m) into finch's folder: FINCH_HOME, else
                                     %LOCALAPPDATA%\\finch (Windows), ~/Library/Application Support/finch (macOS)
@@ -93,6 +94,7 @@ pub(crate) struct Args {
     scores: Option<PathBuf>, // development: all propagated scores as one .npy (proteins, terms)
     batch_tokens: usize,
     format: Option<Format>, // --format, else from the -o name
+    json: bool,             // --json (for `finch info --json`)
 }
 
 /// The output format: tab- or comma-separated, a JSON array, JSON Lines (one protein per line), or GAF 2.2.
@@ -205,7 +207,7 @@ fn written(r: std::io::Result<()>) {
 
 fn parse(argv: &[String]) -> Args {
     let mut a = Args { input: None, literal_input: false, more: Vec::new(), out: None, top: None, min_score: None, no_parents: false, model: None,
-                       device: "auto".into(), gpus: "auto".into(), threads: 0, isa: "auto".into(), dump: None, scores: None, batch_tokens: 0, format: None };
+                       device: "auto".into(), gpus: "auto".into(), threads: 0, isa: "auto".into(), dump: None, scores: None, batch_tokens: 0, format: None, json: false };
     let mut it = argv.iter();
     let mut after_dashdash = false;
     while let Some(arg) = it.next() {
@@ -245,6 +247,7 @@ fn parse(argv: &[String]) -> Args {
             "--scores" => a.scores = Some(PathBuf::from(val())),
             "--batch-tokens" => a.batch_tokens = num(val(), arg),
             "--format" => a.format = Some(Format::parse(&val()).unwrap_or_else(|| fail("--format: tsv, csv, json, jsonl or gaf"))),
+            "--json" => a.json = true,
             s if s.starts_with('-') && s.len() > 1 => fail(&format!("unknown option {s} (finch --help)")),
             s if a.input.is_none() => a.input = Some(s.to_string()),
             s => a.more.push(s.to_string()),
@@ -1040,6 +1043,85 @@ pub(crate) fn info_rows(args: &Args) -> Vec<(String, String)> {
     rows
 }
 
+/// Discovers `finch*.safetensors` files in `download::model_dirs()` (plus an explicit `--model FILE`, if given),
+/// deduplicated by file name and ordered smallest first.
+fn discover_models(extra: Option<&str>) -> Vec<PathBuf> {
+    let mut found: Vec<(u64, PathBuf)> = Vec::new();
+    if let Some(w) = extra {
+        let p = Path::new(w);
+        if p.is_file() {
+            found.push((std::fs::metadata(p).map_or(0, |m| m.len()), p.to_path_buf()));
+        }
+    }
+    for d in &download::model_dirs() {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("finch") && name.ends_with(".safetensors")
+                && !found.iter().any(|(_, p)| p.file_name() == Some(&e.file_name()))
+            {
+                found.push((std::fs::metadata(e.path()).map_or(0, |m| m.len()), e.path()));
+            }
+        }
+    }
+    found.sort();
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Machine-readable JSON for `finch info --json` (and `finch info --format json`).
+fn info_json(args: &Args) -> String {
+    let jstrs = |items: &[String]| -> String {
+        format!("[{}]", items.iter().map(|s| gui::json_str(s)).collect::<Vec<_>>().join(", "))
+    };
+    let features: Vec<String> = cpu::describe().split_whitespace().map(str::to_string).collect();
+    let isa = cpu::Isa::select("auto").unwrap().name();
+    let (cuda_driver, cuda_list, cuda_used) = match cuda::devices() {
+        Ok((cards, driver)) => {
+            let used = if cards.is_empty() { Vec::new() } else { cuda_cards(args).unwrap_or_default() };
+            let drv = if cards.is_empty() && driver.is_empty() { "null".to_string() } else { gui::json_str(&driver) };
+            (drv, cards, used)
+        }
+        Err(_) => ("null".to_string(), Vec::new(), Vec::new()),
+    };
+    let cuda_used_str: Vec<String> = cuda_used.iter().map(usize::to_string).collect();
+    let metal_devs = if cfg!(target_os = "macos") { metal::devices() } else { Vec::new() };
+    let vk_devs = vk::devices();
+    let mut models = Vec::new();
+    for path in discover_models(args.model.as_deref()) {
+        if let Ok(info) = weights::inspect(&path) {
+            let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            models.push(format!(
+                "    {{\n      \"path\": {},\n      \"file\": {},\n      \"bytes\": {},\n      \"name\": {},\n      \"width\": {},\n      \"layers\": {},\n      \"terms\": {},\n      \"fingerprint\": {}\n    }}",
+                gui::json_str(&path.to_string_lossy()),
+                gui::json_str(&file),
+                info.bytes,
+                gui::json_str(&info.name),
+                info.width,
+                info.layers,
+                info.terms,
+                gui::json_str(&info.fingerprint),
+            ));
+        }
+    }
+    let models_json = if models.is_empty() {
+        "[]".to_string()
+    } else {
+        format!("[\n{}\n  ]", models.join(",\n"))
+    };
+    format!(
+        "{{\n  \"version\": {},\n  \"os\": {},\n  \"arch\": {},\n  \"cpu\": {{\n    \"threads\": {},\n    \"isa\": {},\n    \"features\": {}\n  }},\n  \"cuda\": {{\n    \"driver\": {cuda_driver},\n    \"cards\": {},\n    \"cards_used\": [{}]\n  }},\n  \"metal\": {{\n    \"devices\": {}\n  }},\n  \"vulkan\": {{\n    \"devices\": {}\n  }},\n  \"models\": {models_json}\n}}",
+        gui::json_str(env!("CARGO_PKG_VERSION")),
+        gui::json_str(std::env::consts::OS),
+        gui::json_str(std::env::consts::ARCH),
+        args.threads,
+        gui::json_str(isa),
+        jstrs(&features),
+        jstrs(&cuda_list),
+        cuda_used_str.join(", "),
+        jstrs(&metal_devs),
+        jstrs(&vk_devs),
+    )
+}
+
 /// The proteins to predict: (ids, cleaned sequences) from a file, or a sequence typed on the command line.
 /// The proteins of the input: FASTA files (several are read as one; "-" is the standard input), or a sequence given
 /// on the command line (capital letters: a mistyped file name is not taken for a protein). (ids, sequences)
@@ -1061,7 +1143,8 @@ fn read_input(inputs: &[String]) -> (Vec<String>, Vec<String>) {
         } else {
             fail(&format!("{x}: no such file"))
         };
-        let text = seq::decode(&bytes);
+        let raw = gzip::maybe_gunzip(&bytes, None).unwrap_or_else(|e| fail(&format!("{x}: {e}")));
+        let text = seq::decode(&raw);
         records.extend(seq::read_records(&text).unwrap_or_else(|e| fail(&format!("{x}: {e}"))));
     }
     let what = if inputs.len() == 1 { inputs[0].as_str() } else { "input" };
@@ -1098,12 +1181,25 @@ fn main() {
         exit(2)
     });
     if !args.literal_input && command == "info" {
+        if !args.more.is_empty() {
+            fail(&format!("unexpected argument {}", args.more[0]));
+        }
+        if args.json || args.format == Some(Format::Json) {
+            println!("{}", info_json(&args));
+            return;
+        }
+        if args.format.is_some() {
+            fail("info: --format supports json only");
+        }
         let rows = info_rows(&args);
         let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
         for (label, value) in &rows {
             println!("{label:width$}  {value}");
         }
         return;
+    }
+    if args.json {
+        fail("--json is for finch info (use --format json for predictions)");
     }
     if !args.literal_input && command == "kbench" {
         // hidden: speed of the linear kernel alone (no weights file needed)
@@ -1364,5 +1460,33 @@ mod tests {
         assert_eq!(scols.len(), 17);
         assert_eq!(scols[1], "bad id with ws");
         assert_eq!(scols[2], "bad id with ws");
+    }
+
+    #[test]
+    fn info_json_parses_and_reports_model_fingerprint() {
+        let tiny = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors");
+        let args = parse(&["info".into(), "--json".into(), "--model".into(), tiny.into()]);
+        assert!(args.json);
+        let out = info_json(&args);
+        let j = json::Json::parse(&out).expect("info_json must emit valid JSON");
+        assert_eq!(j.get("version").and_then(json::Json::str), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(j.get("os").and_then(json::Json::str), Some(std::env::consts::OS));
+        assert_eq!(j.get("arch").and_then(json::Json::str), Some(std::env::consts::ARCH));
+        let cpu = j.get("cpu").expect("cpu object");
+        assert!(cpu.get("threads").and_then(json::Json::num).unwrap_or(0.0) >= 1.0);
+        assert!(cpu.get("isa").and_then(json::Json::str).is_some());
+        assert!(matches!(cpu.get("features"), Some(json::Json::Arr(_))));
+        assert!(j.get("cuda").and_then(|c| c.get("cards")).is_some());
+        assert!(j.get("cuda").and_then(|c| c.get("cards_used")).is_some());
+        assert!(j.get("metal").and_then(|m| m.get("devices")).is_some());
+        assert!(j.get("vulkan").and_then(|v| v.get("devices")).is_some());
+        let models = j.get("models").expect("models array").arr();
+        let m = models.iter().find(|m| m.get("file").and_then(json::Json::str) == Some("finch-tiny.safetensors"))
+            .expect("tiny model discovered");
+        let fp = m.get("fingerprint").and_then(json::Json::str).expect("fingerprint");
+        assert_eq!(fp, weights::fingerprint(Path::new(tiny)).unwrap());
+        assert!(m.get("width").and_then(json::Json::num).unwrap_or(0.0) > 0.0);
+        assert!(m.get("layers").and_then(json::Json::num).unwrap_or(0.0) > 0.0);
+        assert!(m.get("terms").and_then(json::Json::num).unwrap_or(0.0) > 0.0);
     }
 }
