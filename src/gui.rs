@@ -806,7 +806,7 @@ struct RemoteWorker {
     name: String,
     jobs: Sender<RemoteJob>,
     gone: Arc<AtomicBool>, // the page left it: the thread ends its connection, also one still being made
-    open: Arc<AtomicBool>, // connected now
+    open: Arc<AtomicBool>, // connected now, or connecting for the page's /load
 }
 
 struct RemoteJob {
@@ -931,7 +931,12 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
                     let _ = reply.try_send(Msg::Line(format!("{{\"wait\":{}}}", json_str(text))));
                     eprintln!("{text}");
                 };
-                match Link::open(&r, &stop, &mut status) {
+                // a connection made for the page's /load (the remote chosen) goes on when the page goes away (a reload)
+                // and keeps its place in a queue, as switching away does; STOP of a run, the page closed (gone) or
+                // the idle minutes end it. Meanwhile it counts as connected: a page reloaded comes back to it.
+                let stop_open = || (!job.load && job.cancel.load(Ordering::SeqCst)) || gone.load(Ordering::SeqCst);
+                open.store(job.load, Ordering::SeqCst);
+                match Link::open(&r, &stop_open, &mut status) {
                     Ok(l) => {
                         ended = None;
                         eprintln!("[{}] finch {} is running there", r.name, l.version);
@@ -939,6 +944,7 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
                         open.store(true, Ordering::SeqCst);
                     }
                     Err(e) => {
+                        open.store(false, Ordering::SeqCst);
                         let _ = job.reply.send(Msg::Fail(502, e));
                         continue;
                     }

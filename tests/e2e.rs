@@ -504,6 +504,10 @@ fn gui_on_a_remote() {
     let dir = temp_dir("gui-remote");
     std::fs::copy(tiny_model(), dir.join("finch-650m.safetensors")).unwrap();
     let r = remote_here(&dir, false);
+    // and `slow`: the same, after 3 s (a job waiting in a queue)
+    let ini = std::fs::read_to_string(&r.0).unwrap();
+    let slow = ini.replace("[here]", "[slow]").replace("command = ", "command = sleep 3; ");
+    std::fs::write(&r.0, format!("{ini}\n{slow}")).unwrap();
     let mut child = Command::new(finch_bin())
         .args(["gui", "--port", "0", "--no-browser"])
         .env("FINCH_HOME", &dir).env("FINCH_REMOTES", &r.0).env("FINCH_SSH", &r.1)
@@ -519,7 +523,7 @@ fn gui_on_a_remote() {
     let host = format!("Host: 127.0.0.1:{port}");
 
     let (code, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
-    assert!(code == 200 && info.contains("\"remotes\":[\"here\"]"), "{info}");
+    assert!(code == 200 && info.contains("\"remotes\":[\"here\",\"slow\"]"), "{info}");
     // the remote chosen: it connects and loads its model (streamed), and is then connected
     let (code, load) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=here HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert!(code == 200 && load.contains("\"device\":\"here: ") && load.contains("\"done\":true"), "{load}");
@@ -585,6 +589,22 @@ fn gui_on_a_remote() {
     assert!(info.contains("\"connected\":[]"), "the remote ended: not connected: {info}");
     let (code, body) = http_request(port, &req, fasta);
     assert!(code == 200 && body.contains("{\"wait\":\"reconnecting to here (the connection had ended") && body.contains("\"terms\":["), "{body}");
+    // a page reloaded while the remote it chose still connects (waits in a queue): the connection goes on, and the
+    // page comes back to it
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("POST /load?t={tok}&model=650m&device=auto&on=slow HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n").as_bytes()).unwrap();
+        let mut first = [0u8; 256];
+        let n = s.read(&mut first).unwrap();
+        assert!(String::from_utf8_lossy(&first[..n]).contains("connecting to slow"));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+    assert!(info.contains("\"connected\":[\"here\",\"slow\"]"), "reloaded while connecting: {info}");
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let req = format!("POST /predict?t={tok}&model=650m&device=cpu&on=slow&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
+    let (code, body) = http_request(port, &req, fasta);
+    assert!(code == 200 && !body.contains("connecting") && body.contains("\"terms\":["), "connected while the page was away: {body}");
     // a remote that is not configured: refused
     let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=nosuch HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 400);
