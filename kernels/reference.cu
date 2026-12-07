@@ -104,7 +104,8 @@ extern "C" __global__ void blend(const half *h, const u32 *tok_res, const float 
 }
 
 // One thread per output element; an attention slot recomputes the protein's scores (twice: the largest, then the sums).
-extern "C" __global__ void pool(const half *hb, const u32 *res, const float *key, half *pooled, u32 P, u32 W, u32 pool_heads) {
+// With `att`, the first column's thread of each slot also writes the scores of its head: att[r * pool_heads + j].
+extern "C" __global__ void pool(const half *hb, const u32 *res, const float *key, half *pooled, float *att, u32 P, u32 W, u32 pool_heads) {
     size_t p = ROW;
     u32 e = COL, E = (1 + pool_heads) * W;
     if (p >= P || e >= E) return;
@@ -126,6 +127,7 @@ extern "C" __global__ void pool(const half *hb, const u32 *res, const float *key
             float a = 0;
             for (u32 j = 0; j < W; j++) a += F(rows[(size_t)i * W + j]) * k[j];
             float w = expf(a - top);
+            if (att && c == 0) att[((size_t)res[p] + i) * pool_heads + slot - 1] = a;
             total += w;
             sum += w * F(rows[(size_t)i * W + c]);
         }

@@ -16,7 +16,7 @@ NVCC90=${NVCC_SM90A:-/usr/local/cuda/bin/nvcc}
 NVCC80=${NVCC_SM80:-/software/gpu/cuda/12.4/bin/nvcc}; [ -x "$NVCC80" ] || NVCC80=$NVCC90
 inc() { echo "$(dirname "$(dirname "$1")")/targets/x86_64-linux/include"; }
 SASS=; [ "$1" = sass ] && { SASS=1; shift; }
-for m in ${FINCH_FILES:-rows linear_mma attention}; do
+for m in ${FINCH_FILES:-rows linear_mma attention reference}; do
     [ -f "$ROOT/kernels/$m.cu" ] || continue
     "$NVCC80" -ptx -O3 -std=c++17 -ccbin /usr/bin/g++ -arch=sm_80 -DFINCH_SM=80 "$@" -I "$(inc "$NVCC80")" -I"$ROOT/kernels" "$ROOT/kernels/$m.cu" -o "$OUT/${m}_sm80.ptx"
     "$NVCC90" -ptx -O3 -std=c++17 -ccbin /usr/bin/g++ -arch=sm_90a -DFINCH_SM=90 "$@" -I "$(inc "$NVCC90")" -I"$ROOT/kernels" "$ROOT/kernels/$m.cu" -o "$OUT/${m}_sm90a.ptx"

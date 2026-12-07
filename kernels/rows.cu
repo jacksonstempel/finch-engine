@@ -153,7 +153,8 @@ extern "C" __global__ void blend(const V16* h, const u32* tok_res, const f32* to
 
 // ---------------------------------------------------------------------------------------------------------------------
 // pool: pooled[p] = [ mean over the protein's residue rows | for each pooling head j: sum_r softmax_r(hb[r] . key[j]) hb[r] ]
-// One block per protein: block (320, 1), grid (P, 1). Requires W % 8 == 0, W <= 8 * POOL_BLOCK = 2560 and
+// and, when `att` is not null, the heads' scores att[r * pool_heads + j] = hb[r] . key[j] (FP32; the host makes the
+// attention focus from them). One block per protein: block (320, 1), grid (P, 1). Requires W % 8 == 0, W <= 8 * POOL_BLOCK = 2560 and
 // pool_heads <= POOL_HEADS (4). Thread i owns columns 8i .. 8i+7 of every row and keeps their running sums in
 // registers; rows are taken POOL_G at a time: partial dot products -> block reduction -> running-maximum softmax
 // weights (computed once, by warp 0) -> weighted accumulation. Each row is read once.
@@ -162,7 +163,7 @@ extern "C" __global__ void blend(const V16* h, const u32* tok_res, const f32* to
 #define POOL_G 4
 #define POOL_WARPS (POOL_BLOCK / 32)
 
-extern "C" __global__ void pool(const V16* hb, const u32* res, const f32* key, V16* pooled, u32 P, u32 W, u32 pool_heads) {
+extern "C" __global__ void pool(const V16* hb, const u32* res, const f32* key, V16* pooled, f32* att, u32 P, u32 W, u32 pool_heads) {
     __shared__ f32 part[POOL_WARPS][POOL_G * POOL_HEADS];  // per-warp partial dot products
     __shared__ f32 wgt[POOL_G * POOL_HEADS];                // softmax numerators of this step, [g][j]
     __shared__ f32 fac[POOL_HEADS];                         // rescale of the running sums when the maximum grew
@@ -207,6 +208,7 @@ extern "C" __global__ void pool(const V16* hb, const u32* res, const f32* key, V
                 for (u32 w = 0; w < POOL_WARPS; w++) a += part[w][g * POOL_HEADS + tid];
                 s[g] = (r + g < r1) ? a : NEG_BIG;
                 m_new = fmax_(m_new, s[g]);
+                if (att && tid < pool_heads && r + g < r1) att[(u64)(r + g) * pool_heads + tid] = a;
             }
             f32 f = ex2((m - m_new) * LOG2E), t = tot[tid] * f;
             for (u32 g = 0; g < POOL_G; g++) {

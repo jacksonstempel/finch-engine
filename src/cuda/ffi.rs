@@ -63,7 +63,6 @@ cu_fns! {
     cuMemFreeHost: fn(*mut c_void) -> CuResult;
     cuMemsetD8_v2: fn(DevPtr, u8, usize) -> CuResult;
     cuMemcpyHtoD_v2: fn(DevPtr, *const c_void, usize) -> CuResult;
-    cuMemcpyDtoH_v2: fn(*mut c_void, DevPtr, usize) -> CuResult;
     cuMemcpyHtoDAsync_v2: fn(DevPtr, *const c_void, usize, Ptr) -> CuResult;
     cuMemcpyDtoHAsync_v2: fn(*mut c_void, DevPtr, usize, Ptr) -> CuResult;
     cuStreamCreate: fn(*mut Ptr, u32) -> CuResult;
