@@ -629,7 +629,7 @@ pub(crate) fn protein_work(m: &Model, residues: usize) -> f64 {
 }
 
 /// What the model says about one protein: `raw` scores (terms), before the ontology, plus optional per-residue
-/// composite attention `focus` (filled only when requested by the GUI for small inputs).
+/// composite attention `focus` (filled only when asked for: the GUI, FINCH_FOCUS).
 pub(crate) struct Scores {
     pub raw: Vec<f32>,
     pub focus: Vec<f32>,

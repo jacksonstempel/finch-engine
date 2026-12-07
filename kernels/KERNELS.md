@@ -138,7 +138,7 @@ in registers would fix that). At the sizes of a real batch `widen` (15 to 79 MB 
 per batch. Share of a whole pass (64 windows of 300-600 tokens, 650M, 134 ms of kernel time, 217,000 tokens/s):
 `linear` 80%, `attention` 14%, `layernorm` 3.6%, `widen` 2.0%, everything else 0.4% (3B: 87%, 8%, 2.5%, 1.9%).
 
-PTX text and the driver's compile at first load (empty compile cache; later loads take under 10 ms): `rows` 117 KB,
+PTX text and the driver's compile at first load (empty compile cache; later loads take under 10 ms): `rows` 119 KB,
 0.17 s; `linear_mma` 527 KB, 0.56 s; `attention` 87 KB, 0.11 s; per set.
 
 Against PyTorch's goldens (`test_model.py`, limits `TOL['cuda']`): 650M whole model as one mixed batch (17 windows of
