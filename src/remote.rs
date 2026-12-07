@@ -184,6 +184,20 @@ fn section(r: &Remote) -> String {
             r.home.as_ref().map_or(String::new(), |h| format!("home = {h}\n")))
 }
 
+/// A failure finch serve reported, as said here: it speaks of itself as "this computer" and of finch download, which
+/// would mean this one; the remote's name and finch remote setup instead.
+pub fn theirs(e: &str, name: &str) -> String {
+    for m in ["650M", "3B"] {
+        if e.starts_with(&format!("no {m} weights file: finch download")) {
+            return format!("{name} has no {m} weights file (finch remote setup {name} --model {} installs it)", m.to_lowercase());
+        }
+    }
+    if e.contains("this computer") {
+        return format!("{name}: {}", e.replace("this computer", name));
+    }
+    e.to_string()
+}
+
 /// A query value, %-escaped.
 pub fn escape(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
@@ -333,6 +347,34 @@ impl Link {
             String::new()
         };
         if last.is_empty() { format!("{}: {what}", self.remote.name) } else { format!("{}: {what} ({last}{hint})", self.remote.name) }
+    }
+
+    /// Whether the connection is still there between requests: what came meanwhile is read (the remote's messages
+    /// kept for a failure's message); None if it is, else the last thing the remote or ssh said (perhaps nothing), as
+    /// when the remote's job reached its time limit.
+    pub fn ended(&mut self) -> Option<String> {
+        loop {
+            match self.lines.try_recv() {
+                Ok(Got::Line(l)) => {
+                    let text = l.trim_start_matches('\u{0}');
+                    let text = match text.starts_with('{').then(|| Json::parse(text).ok()).flatten() {
+                        Some(j) => j.get("log").and_then(Json::str).unwrap_or("").to_string(),
+                        None => text.to_string(),
+                    };
+                    if !text.trim().is_empty() {
+                        remember(&self.said, &text);
+                        eprintln!("[{}] {}", self.remote.name, text.trim());
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Ok(Got::Closed) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+        Some(said.iter().rev().find(|l| !l.starts_with("Connection to ") && !l.contains("Warning: Permanently added"))
+            .map_or(String::new(), |l| l.trim_end_matches('.').to_string()))
     }
 
     /// Sends a request and passes on its answer's lines until it ends. `each` returns false when nobody wants the
@@ -711,6 +753,9 @@ pub(crate) fn remote_main(args: &crate::Args, name: &str, command: &str, builtin
     };
     let never = || false;
     let mut link = Link::open(&r, &never, &mut |s| eprintln!("{s}")).unwrap_or_else(|e| fail(&e));
+    if link.version != env!("CARGO_PKG_VERSION") {
+        eprintln!("{name} runs finch {} (finch {} here; finch remote setup {name} installs the same version there)", link.version, env!("CARGO_PKG_VERSION"));
+    }
     let ok = std::cell::Cell::new(true);
     let start = std::time::Instant::now();
     let (total, residues) = (seqs.len(), seqs.iter().map(|s| s.chars().count()).sum::<usize>());
@@ -720,7 +765,7 @@ pub(crate) fn remote_main(args: &crate::Args, name: &str, command: &str, builtin
     let result = link.request(&target, &body, &never, &mut |reply| {
         let line = match reply {
             Reply::Fail(_, e) => {
-                failure = Some(e);
+                failure = Some(theirs(&e, name));
                 return false;
             }
             Reply::Line(l) => l,
@@ -807,6 +852,12 @@ mod tests {
         // written back with the key
         assert!(section(&l[0]).ends_with("home = /proj/my finch/\n"));
         assert_eq!(parse_config(&section(&l[0])).unwrap()[0], l[0]);
+    }
+    #[test]
+    fn their_failures() {
+        assert_eq!(theirs("no 3B weights file: finch download 3b", "hpc"), "hpc has no 3B weights file (finch remote setup hpc --model 3b installs it)");
+        assert_eq!(theirs("no usable GPU (CUDA: no CUDA device on this computer)", "hpc"), "hpc: no usable GPU (CUDA: no CUDA device on hpc)");
+        assert_eq!(theirs("no protein sequences", "hpc"), "no protein sequences");
     }
     #[test]
     fn escapes() {

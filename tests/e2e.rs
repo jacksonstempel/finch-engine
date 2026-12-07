@@ -424,7 +424,9 @@ fn remote_here(dir: &std::path::Path, tty: bool) -> (PathBuf, PathBuf) {
     } else {
         // skips ssh's options and the destination, runs the rest with sh (as ssh -T DEST COMMAND)
         let p = dir.join("ssh");
-        std::fs::write(&p, "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -e|-o|-p|-i|-l|-J|-F) shift 2;; -*) shift;; *) break;; esac; done\nshift\nexec sh -c \"$*\"\n").unwrap();
+        // (its process id in ssh.pid, for a test that ends the remote as a job's time limit would)
+        std::fs::write(&p, format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -e|-o|-p|-i|-l|-J|-F) shift 2;; -*) shift;; *) break;; esac; done\nshift\necho $$ > '{}'\nexec sh -c \"$*\"\n",
+                                   dir.join("ssh.pid").display())).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
@@ -493,6 +495,11 @@ fn remote_on_writes_what_a_run_here_writes() {
     assert!(!ok && err.contains("nosuch"), "{err}");
     let (ok, _, err) = finch_with(&(r.0.clone(), dir.join("no-ssh-here")), &[f, "--on", "here"]);
     assert!(!ok && err.contains("ssh"), "{err}");
+    // a remote with another finch version: said (and the run goes on)
+    std::fs::write(&r.0, format!("[old]\nssh = nowhere\ncommand = '{}' serve --model '{}' --device cpu | sed -u 's/\"version\":\"[^\"]*\"/\"version\":\"0.0.1\"/'\nterminal = no\n",
+                                 finch_bin(), tiny_model().display())).unwrap();
+    let (ok, _, err) = finch_with(&r, &[f, "--on", "old"]);
+    assert!(ok && err.contains("old runs finch 0.0.1 (finch "), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -502,6 +509,10 @@ fn gui_on_a_remote() {
     let dir = temp_dir("gui-remote");
     std::fs::copy(tiny_model(), dir.join("finch-650m.safetensors")).unwrap();
     let r = remote_here(&dir, false);
+    // and `slow`: the same, after 3 s (a job waiting in a queue)
+    let ini = std::fs::read_to_string(&r.0).unwrap();
+    let slow = ini.replace("[here]", "[slow]").replace("command = ", "command = echo queued; sleep 3; ");
+    std::fs::write(&r.0, format!("{ini}\n{slow}")).unwrap();
     let mut child = Command::new(finch_bin())
         .args(["gui", "--port", "0", "--no-browser"])
         .env("FINCH_HOME", &dir).env("FINCH_REMOTES", &r.0).env("FINCH_SSH", &r.1)
@@ -517,7 +528,7 @@ fn gui_on_a_remote() {
     let host = format!("Host: 127.0.0.1:{port}");
 
     let (code, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
-    assert!(code == 200 && info.contains("\"remotes\":[\"here\"]"), "{info}");
+    assert!(code == 200 && info.contains("\"remotes\":[\"here\",\"slow\"]"), "{info}");
     // the remote chosen: it connects and loads its model (streamed), and is then connected
     let (code, load) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=here HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert!(code == 200 && load.contains("\"device\":\"here: ") && load.contains("\"done\":true"), "{load}");
@@ -549,13 +560,27 @@ fn gui_on_a_remote() {
     let req = format!("POST /predict?t={tok}&model=650m&device=cpu&threads=1&on=here&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
     let (code, body) = http_request(port, &req, fasta);
     assert!(code == 200 && body.contains("1 thread"), "{body}");
+    // a model the remote lacks: said as the remote's, with what installs it there (not finch download here)
+    let req = format!("POST /predict?t={tok}&model=3b&device=cpu&on=here&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
+    let (_, body) = http_request(port, &req, fasta);
+    assert!(body.contains("here has no 3B weights file (finch remote setup here --model 3b installs it)"), "{body}");
     // the page back on this computer: the remote stays connected (switching back reuses its job)
     let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=cpu HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 200);
     let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
     assert!(info.contains("\"connected\":[\"here\"]"), "still connected after going local: {info}");
-    // the page closed (and not back within the grace): the connection ends
-    let (code, _) = http_request(port, &format!("POST /bye?t={tok} HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
+    // two pages open (each says its id): one closed, the other keeps the remote
+    for p in ["A", "B"] {
+        let (code, _) = http_request(port, &format!("GET /info?t={tok}&p={p} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+        assert_eq!(code, 200);
+    }
+    let (code, _) = http_request(port, &format!("POST /bye?t={tok}&p=A HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
+    assert_eq!(code, 200);
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+    assert!(info.contains("\"connected\":[\"here\"]"), "one of two pages closed: still connected: {info}");
+    // the last page closed (and not back within the grace): the connection ends
+    let (code, _) = http_request(port, &format!("POST /bye?t={tok}&p=B HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 200);
     std::thread::sleep(std::time::Duration::from_secs(12));
     let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
@@ -564,6 +589,33 @@ fn gui_on_a_remote() {
     let req = format!("POST /predict?t={tok}&model=650m&device=cpu&on=here&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
     let (code, body) = http_request(port, &req, fasta);
     assert!(code == 200 && body.contains("{\"wait\":\"connecting to here\"}") && body.contains("{\"wait\":\"here: loading 650M (cpu)\"}") && body.contains("\"terms\":["), "{body}");
+    // the remote ends between runs (a job's time limit): seen, and the next run connects anew, saying why
+    let pid = std::fs::read_to_string(dir.join("ssh.pid")).unwrap().trim().to_string();
+    let _ = Command::new("pkill").args(["-9", "-P", &pid]).status();
+    let _ = Command::new("kill").args(["-9", &pid]).status();
+    std::thread::sleep(std::time::Duration::from_secs(7));
+    let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+    assert!(info.contains("\"connected\":[]"), "the remote ended: not connected: {info}");
+    let (code, body) = http_request(port, &req, fasta);
+    assert!(code == 200 && body.contains("{\"wait\":\"reconnecting to here (the connection had ended") && body.contains("\"terms\":["), "{body}");
+    // a page reloaded while the remote it chose still connects (waits in a queue): the connection goes on, and the
+    // page comes back to it
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("POST /load?t={tok}&model=650m&device=auto&on=slow HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n").as_bytes()).unwrap();
+        let mut first = [0u8; 256];
+        let n = s.read(&mut first).unwrap();
+        assert!(String::from_utf8_lossy(&first[..n]).contains("connecting to slow"));
+        std::thread::sleep(std::time::Duration::from_millis(500)); // the remote's "queued" said meanwhile
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+    assert!(info.contains("\"connected\":[\"here\",\"slow\"]"), "reloaded while connecting: {info}");
+    // a run then waits for that connection, and says what the remote said last (not a bare "starting")
+    let req = format!("POST /predict?t={tok}&model=650m&device=cpu&on=slow&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
+    let (code, body) = http_request(port, &req, fasta);
+    assert!(code == 200 && body.starts_with("{\"wait\":\"waiting for slow (queued)\"}") && !body.contains("connecting")
+            && body.contains("\"terms\":["), "connected while the page was away: {body}");
     // a remote that is not configured: refused
     let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=nosuch HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 400);
