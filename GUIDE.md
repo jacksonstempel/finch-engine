@@ -99,7 +99,8 @@ finch remote list             # also shows where the remotes file is
   or the "computer" row in `finch gui` (`finch gui --on cluster` starts on it). The output is the same, to the byte,
   as a run on that computer.
 - The connection, and a scheduler job with it (also one still waiting in the queue), ends when finch exits or is
-  killed, when the page goes back to this computer, or after 15 idle minutes (`idle = MINUTES` in the file).
+  killed, when the page is closed (not reloaded), or after 15 idle minutes (`idle = MINUTES` in the file). Switching
+  the page to this computer and back keeps the job: the page reconnects to it, model loaded.
 - An ssh that cannot give a terminal: `terminal = no` in the file; a queued job is then given up only once it starts.
   `finch remote --help` has the rest.
 

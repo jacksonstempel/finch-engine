@@ -161,7 +161,12 @@ struct Info {
     token: String,
     remotes: Vec<crate::remote::Remote>,
     links: std::sync::Mutex<Vec<RemoteWorker>>, // the remotes the page has used, each with its own thread
+    bye: std::sync::Mutex<Option<Instant>>,    // when the page said it was closing (and nothing came since)
 }
+
+/// After the page says it is closing (/bye), this long without a request ends the remotes' connections and jobs; a
+/// page reloaded asks again sooner, and keeps them.
+const BYE_GRACE: Duration = Duration::from_secs(10);
 
 /// What `finch gui` and `finch serve` take: the command line's --model, --device, --gpus, --threads, --isa.
 struct Setup {
@@ -244,6 +249,18 @@ fn serve(argv: &[String]) -> Result<(), String> {
         token: token()?,
         remotes,
         links: std::sync::Mutex::new(Vec::new()),
+        bye: std::sync::Mutex::new(None),
+    });
+    // the page closed: once the grace has passed without a request, the remotes' jobs end
+    let watch = info.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let mut bye = watch.bye.lock().unwrap_or_else(|e| e.into_inner());
+        if bye.is_some_and(|t| t.elapsed() >= BYE_GRACE) {
+            *bye = None;
+            drop(bye);
+            close_remotes(&watch, None);
+        }
     });
 
     let jobs = start_worker(st.slots.files.clone(), st.isa.clone());
@@ -676,11 +693,13 @@ fn handle(s: &mut TcpStream, info: &Info, jobs: &Sender<Job>) -> Result<(), Reje
     let (req, body) = read_head(s)?;
     admit(&req, info.port, &info.token)?;
     let length = req.body_length()?;
+    // the page is (still or again) open
+    *info.bye.lock().unwrap_or_else(|e| e.into_inner()) = if req.path == "/bye" { Some(Instant::now()) } else { None };
+    if req.path == "/bye" {
+        return respond(s, 200, "text/plain", "").map_err(|e| Reject(500, e.to_string()));
+    }
     if let Some(name) = req.param("on") {
         return remote_request(s, &req, body, length, info, name);
-    }
-    if req.path == "/load" {
-        close_remotes(info, None); // the page is back on this computer: the remotes' jobs end
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
@@ -757,7 +776,8 @@ fn make_job(req: &Request, body: Vec<u8>, held: Option<Held>, defaults: &Spec, s
 // Remotes (remote.rs): the page's device "on:NAME" sends its requests to finch serve there
 
 /// A remote the page uses: its thread, which keeps the connection between requests (and with it the remote's job and
-/// loaded model), until the page goes back to this computer or to another remote, or the remote's idle minutes pass.
+/// loaded model) while the page is on this computer or another remote too, until the page closes (/bye) or the
+/// remote's idle minutes pass.
 struct RemoteWorker {
     name: String,
     jobs: Sender<RemoteJob>,
@@ -814,7 +834,6 @@ fn remote_request(s: &mut TcpStream, req: &Request, body: Vec<u8>, length: usize
     } else {
         (None, Vec::new())
     };
-    close_remotes(info, Some(name));
     let (tx, rx) = sync_channel(QUEUED_LINES);
     let cancel = Arc::new(AtomicBool::new(false));
     let load = req.path == "/load";

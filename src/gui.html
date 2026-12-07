@@ -1475,6 +1475,10 @@ holdable($('thr-up'), 1);
 holdable($('thr-down'), -1);
 $('cards').addEventListener('change', cardsChanged);
 $('find').addEventListener('input', findChanged);
+// the page closing: finch ends the remotes' jobs unless the page is back soon (a reload)
+window.addEventListener('pagehide', function () {
+  if (navigator.sendBeacon) navigator.sendBeacon('/bye' + query(''), '');
+});
 $('more1').addEventListener('click', function () { drawMore(PAGE); });
 $('more2').addEventListener('click', function () { drawMore(10 * PAGE); });
 // the attention switch: remembered; it applies from the next RUN

@@ -502,7 +502,8 @@ finch remote: computers finch can run on over ssh (finch FILE --on NAME, finch g
   finch remote test NAME                    connect, show what finch sees there, run finch test there
 
 ssh DESTINATION must work without a password (a key). The connection ends when finch here ends (also if it is
-killed), when the page goes back to this computer, or after 15 idle minutes; with a scheduler, the job ends with it,
+killed), when the page is closed, or after 15 idle minutes (switching the page away and back keeps it); with a
+scheduler, the job ends with it,
 also one still queued.
 
 finch remote setup: run it on your computer, at a terminal: it asks for the folder there (on a cluster, project

@@ -547,6 +547,17 @@ fn gui_on_a_remote() {
     let req = format!("POST /predict?t={tok}&model=650m&device=cpu&threads=1&on=here&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
     let (code, body) = http_request(port, &req, fasta);
     assert!(code == 200 && body.contains("1 thread"), "{body}");
+    // the page back on this computer: the remote stays connected (switching back reuses its job)
+    let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=cpu HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
+    assert_eq!(code, 200);
+    let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+    assert!(info.contains("\"connected\":[\"here\"]"), "still connected after going local: {info}");
+    // the page closed (and not back within the grace): the connection ends
+    let (code, _) = http_request(port, &format!("POST /bye?t={tok} HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
+    assert_eq!(code, 200);
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+    assert!(info.contains("\"connected\":[]"), "closed after the page left: {info}");
     // a remote that is not configured: refused
     let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=nosuch HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 400);
