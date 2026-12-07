@@ -495,6 +495,11 @@ fn remote_on_writes_what_a_run_here_writes() {
     assert!(!ok && err.contains("nosuch"), "{err}");
     let (ok, _, err) = finch_with(&(r.0.clone(), dir.join("no-ssh-here")), &[f, "--on", "here"]);
     assert!(!ok && err.contains("ssh"), "{err}");
+    // a remote with another finch version: said (and the run goes on)
+    std::fs::write(&r.0, format!("[old]\nssh = nowhere\ncommand = '{}' serve --model '{}' --device cpu | sed -u 's/\"version\":\"[^\"]*\"/\"version\":\"0.0.1\"/'\nterminal = no\n",
+                                 finch_bin(), tiny_model().display())).unwrap();
+    let (ok, _, err) = finch_with(&r, &[f, "--on", "old"]);
+    assert!(ok && err.contains("old runs finch 0.0.1 (finch "), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
