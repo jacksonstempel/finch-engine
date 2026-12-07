@@ -68,6 +68,30 @@ finch gui [--port N] [--no-browser]
 - Click a protein's length (`N aa`) to toggle composite per-residue attention weights from the pooling heads across the sequence.
 - Changing `--top`, `--min-score`, or specific-only re-filters cached predictions instantly without re-running the model.
 
+## Remotes: a cluster or another computer (`--on NAME`)
+
+finch can do the work on a computer you reach with ssh (a cluster's GPU node, a workstation) while the page, the input
+and the results stay on yours. Install finch and its weights there, then name the remote once:
+
+```bash
+finch remote add cluster login.example.edu "srun --gres=gpu:1 --time=2:00:00 finch serve"
+finch remote test cluster     # connects, shows what finch sees there, runs its self-test
+finch remote list             # also shows where the remotes file is
+```
+
+- The destination is anything `ssh` accepts (a host in `~/.ssh/config` works). ssh must log in without a password
+  (a key); finch never prompts.
+- The command starts `finch serve` there: just `finch serve` on a workstation, or through the scheduler on a cluster
+  (Slurm `srun`, PBS `qsub -I`, LSF `bsub -Is`; not `sbatch`, which does not stay attached). finch knows no scheduler.
+  Options for that computer go in the command (`finch serve --gpus all`); device `auto` means what it says.
+- Use it with `finch proteins.fasta -o out.tsv --on cluster`, `finch test --on cluster`, `predict(..., on="cluster")`,
+  or the "computer" row in `finch gui` (`finch gui --on cluster` starts on it). The output is the same, to the byte,
+  as a run on that computer.
+- The connection, and a scheduler job with it (also one still waiting in the queue), ends when finch exits or is
+  killed, when the page goes back to this computer, or after 15 idle minutes (`idle = MINUTES` in the file).
+- An ssh that cannot give a terminal: `terminal = no` in the file; a queued job is then given up only once it starts.
+  `finch remote --help` has the rest.
+
 ## Diagnostics & scripting
 
 ```bash

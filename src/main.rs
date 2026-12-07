@@ -24,6 +24,7 @@ mod math;
 mod metal;
 mod ops;
 mod pool;
+mod remote;
 mod seq;
 mod timer;
 mod vk;
@@ -51,7 +52,9 @@ usage: finch FILE.fasta ... | SEQUENCE | -  [options]   (several files: read as 
                                     download weights (default 650m) into finch's folder: FINCH_HOME, else
                                     %LOCALAPPDATA%\\finch (Windows), ~/Library/Application Support/finch (macOS)
                                     or ~/.local/share/finch
-       finch gui [--port N] [--no-browser]
+       finch remote [list|add|remove|test]
+                                    computers to run on over ssh (--on NAME), such as a cluster's GPU nodes
+       finch gui [--port N] [--no-browser] [--on NAME]
                                     the graphical interface: a page in your browser, served by finch on this computer
                                     only (127.0.0.1); also with --model, --device auto|cpu|gpu, --gpus, --threads; on
                                     Windows also when finch.exe is started without arguments (a double-click)
@@ -75,6 +78,8 @@ options:
                      results do not depend on which card ran which protein), all (also cards of other kinds), N (the
                      N best), or card indices such as 0,2 (finch info lists them; CUDA_VISIBLE_DEVICES is respected)
   --threads N        CPU threads (default: all)
+  --on NAME          run on another computer over ssh: a workstation, or a cluster's GPU through its scheduler (finch
+                     remote --help); the input is read and the table written here, and the options above apply there
 Scores are propagated up the ontology: a term scores at least as much as its more specific terms.";
 
 pub(crate) struct Args {
@@ -93,6 +98,8 @@ pub(crate) struct Args {
     batch_tokens: usize,
     format: Option<Format>, // --format, else from the -o name
     json: bool,             // --json (for `finch info --json`)
+    on: Option<String>,     // --on NAME: run on that remote (remote.rs)
+    threads_set: bool,      // --threads was given (with --on it is the remote's)
 }
 
 /// The output format: tab- or comma-separated, a JSON array, JSON Lines (one protein per line), or GAF 2.2.
@@ -214,7 +221,7 @@ fn written(r: std::io::Result<()>) {
 
 fn parse(argv: &[String]) -> Args {
     let mut a = Args { input: None, literal_input: false, more: Vec::new(), out: None, top: None, min_score: None, no_parents: false, model: None,
-                       device: "auto".into(), gpus: "auto".into(), threads: 0, isa: "auto".into(), batch_tokens: 0, format: None, json: false };
+                       device: "auto".into(), gpus: "auto".into(), threads: 0, isa: "auto".into(), batch_tokens: 0, format: None, json: false, on: None, threads_set: false };
     let mut it = argv.iter();
     let mut after_dashdash = false;
     while let Some(arg) = it.next() {
@@ -248,7 +255,11 @@ fn parse(argv: &[String]) -> Args {
             "--model" => a.model = Some(val()),
             "--device" => a.device = val().to_lowercase(),
             "--gpus" => a.gpus = val(),
-            "--threads" => a.threads = num(val(), arg),
+            "--threads" => {
+                a.threads = num(val(), arg);
+                a.threads_set = true;
+            }
+            "--on" => a.on = Some(val()),
             "--isa" => a.isa = val(),
             "--batch-tokens" => a.batch_tokens = num(val(), arg),
             "--format" => a.format = Some(Format::parse(&val()).unwrap_or_else(|| fail("--format: tsv, csv, json, jsonl or gaf"))),
@@ -1250,7 +1261,7 @@ fn read_input_result(inputs: &[String], allow_raw_seq: bool) -> Result<(Vec<Stri
     Ok((ids, seqs))
 }
 
-struct CountingWriter<W> {
+pub(crate) struct CountingWriter<W> {
     inner: W,
     pos: u64,
 }
@@ -1361,51 +1372,71 @@ fn write_table_row(out: &mut dyn Write, csv: bool, fields: &[&str]) {
     written(writeln!(out, "{}", fields.iter().map(|f| quote(f)).collect::<Vec<_>>().join(if csv { "," } else { "\t" })));
 }
 
-type Out = CountingWriter<Box<dyn Write>>;
+pub(crate) type Out = CountingWriter<Box<dyn Write>>;
 
-/// What the output of every protein needs: the model and its ontology, what is reported and in which form.
-struct Emitter<'a> {
-    m: &'a Model,
-    ontology: &'a go::Ontology,
-    report: &'a go::Report,
-    format: Format,
-    to_file: bool,
-    date: String, // of a GAF row
+/// One reported term as it is written: GO id, name, score as printed ({:.3}), score and raw score as in a table
+/// ({:.4}). The same strings for a run here and one on a remote (remote.rs), so the two write the same bytes.
+pub(crate) type Term<'a> = [&'a str; 5];
+
+/// How the proteins are written: the format, a table or the printed terms, the date of a GAF row.
+pub(crate) struct Layout {
+    pub format: Format,
+    pub to_file: bool,
+    pub date: String,
 }
 
-impl Emitter<'_> {
-    /// Protein `p` of the run (`id`, `len` residues) with the scores `s`, written to `out`.
-    fn protein(&self, out: &mut Out, p: usize, id: &str, len: usize, s: Scores) {
-        let (m, format, to_file) = (self.m, self.format, self.to_file);
+impl Layout {
+    /// Protein `p` of the run (`id`, `len` residues) with its reported `terms`, written to `out`.
+    pub(crate) fn protein(&self, out: &mut Out, p: usize, id: &str, len: usize, terms: &[Term]) {
+        let (format, to_file) = (self.format, self.to_file);
         let csv = format == Format::Csv;
         let json = matches!(format, Format::Json | Format::Jsonl);
         let gaf = format == Format::Gaf;
-        let raw = s.raw;
-        let prop = self.ontology.propagate(&raw);
         if !to_file {
             written(writeln!(out, ">{id}  {len} aa"));
         }
-        let chosen = self.report.select(self.ontology, &prop, &raw);
         if json {
-            let jnum = |x: f32| if x.is_finite() { format!("{x:.4}") } else { "null".into() };
-            let terms: Vec<String> = chosen.iter().map(|&j| format!("{{\"go_id\":{},\"go_name\":{},\"score\":{},\"raw_score\":{}}}",
-                json::quote(&m.terms[j]), json::quote(&m.names[j]), jnum(prop[j]), jnum(raw[j]))).collect();
+            // a score that is not a number (NaN, inf) is null in JSON
+            let jnum = |x: &str| if x.parse::<f32>().is_ok_and(f32::is_finite) { x.to_string() } else { "null".into() };
+            let terms: Vec<String> = terms.iter().map(|t| format!("{{\"go_id\":{},\"go_name\":{},\"score\":{},\"raw_score\":{}}}",
+                json::quote(t[0]), json::quote(t[1]), jnum(t[3]), jnum(t[4]))).collect();
             let sep = if format == Format::Json { if p == 0 { "\n" } else { ",\n" } } else { "" };
             written(write!(out, "{sep}{{\"protein_id\":{},\"length\":{len},\"terms\":[{}]}}", json::quote(id), terms.join(",")));
             if format == Format::Jsonl {
                 written(writeln!(out));
             }
         }
-        for j in chosen.into_iter().filter(|_| !json) {
+        for t in terms.iter().filter(|_| !json) {
             if gaf {
-                written(writeln!(out, "{}", gaf_row(id, &m.terms[j], &self.date)));
+                written(writeln!(out, "{}", gaf_row(id, t[0], &self.date)));
             } else if to_file {
-                write_table_row(out, csv, &[id, &m.terms[j], &m.names[j], &format!("{:.4}", prop[j]), &format!("{:.4}", raw[j])]);
+                write_table_row(out, csv, &[id, t[0], t[1], t[3], t[4]]);
             } else {
-                written(writeln!(out, "{:.3}  {}  {}", prop[j], m.terms[j], m.names[j]));
+                written(writeln!(out, "{}  {}  {}", t[2], t[0], t[1]));
             }
         }
         written(out.flush());
+    }
+}
+
+/// What the output of every protein needs: the model and its ontology, what is reported and how it is written.
+struct Emitter<'a> {
+    m: &'a Model,
+    ontology: &'a go::Ontology,
+    report: &'a go::Report,
+    layout: &'a Layout,
+}
+
+impl Emitter<'_> {
+    /// Protein `p` of the run (`id`, `len` residues) with the scores `s`, written to `out`.
+    fn protein(&self, out: &mut Out, p: usize, id: &str, len: usize, s: Scores) {
+        let m = self.m;
+        let raw = s.raw;
+        let prop = self.ontology.propagate(&raw);
+        let chosen = self.report.select(self.ontology, &prop, &raw);
+        let scores: Vec<[String; 3]> = chosen.iter().map(|&j| [format!("{:.3}", prop[j]), format!("{:.4}", prop[j]), format!("{:.4}", raw[j])]).collect();
+        let terms: Vec<Term> = chosen.iter().zip(&scores).map(|(&j, s)| [m.terms[j].as_str(), m.names[j].as_str(), &s[0], &s[1], &s[2]]).collect();
+        self.layout.protein(out, p, id, len, &terms);
     }
 }
 
@@ -1611,15 +1642,18 @@ fn main() {
     if argv.first().map(String::as_str) == Some("gui") || (argv.is_empty() && cfg!(windows)) {
         return gui::main(argv.get(1..).unwrap_or(&[]));
     }
-    if argv.first().map(String::as_str) == Some("download") {
-        return download::download(&argv[1..]);
+    match argv.first().map(String::as_str) {
+        Some("download") => return download::download(&argv[1..]),
+        Some("serve") => return gui::serve_main(&argv[1..]),
+        Some("remote") => return remote::main(&argv[1..]),
+        _ => {}
     }
     let args = parse(&argv);
     let command = args.input.clone().unwrap_or_else(|| {
         println!("{HELP}");
         exit(2)
     });
-    if !args.literal_input && command == "info" {
+    if !args.literal_input && command == "info" && args.on.is_none() {
         if !args.more.is_empty() {
             fail(&format!("unexpected argument {}", args.more[0]));
         }
@@ -1641,11 +1675,12 @@ fn main() {
         fail("--json is for finch info (use --format json for predictions)");
     }
     // the input is read and the table opened before the weights, so that a mistyped name is reported at once
-    let builtin = !args.literal_input && matches!(command.as_str(), "test" | "bench");
+    // with --on, info too is the remote's
+    let builtin = !args.literal_input && (matches!(command.as_str(), "test" | "bench") || (command == "info" && args.on.is_some()));
     if builtin && !args.more.is_empty() {
         fail(&format!("unexpected argument {}", args.more[0]));
     }
-    let streaming_stdin = !builtin && command == "-" && args.more.is_empty();
+    let streaming_stdin = !builtin && command == "-" && args.more.is_empty() && args.on.is_none(); // --on: the input is read whole
     let inputs: Vec<String> = if builtin || streaming_stdin { Vec::new() } else { [&[command.clone()][..], &args.more].concat() };
     let (ids, seqs) = if builtin || streaming_stdin { (Vec::new(), Vec::new()) } else { read_input_result(&inputs, true).unwrap_or_else(|e| fail(&e)) };
     // the table: FILE.partial while the run goes on, FILE when it is over (a run that was stopped leaves no FILE)
@@ -1666,7 +1701,7 @@ fn main() {
             fail(&format!("{} is a folder; give a file name", p.display()));
         }
     }
-    let can_resume = !builtin && !streaming_stdin && !seqs.is_empty() && !inputs.iter().any(|x| x == "-")
+    let can_resume = !builtin && !streaming_stdin && args.on.is_none() && !seqs.is_empty() && !inputs.iter().any(|x| x == "-")
         && file.as_deref().is_some_and(|p| !is_special(p)) && format != Format::Json;
     let model_path = can_resume.then(|| find_model(args.model.as_deref()));
     let fingerprint = model_path.as_ref().map(|path| run_fingerprint(&ids, &seqs, path, format, &report));
@@ -1696,6 +1731,17 @@ fn main() {
             if format == Format::Json {
                 written(writeln!(out, "]"));
             }
+        }
+        written(out.flush());
+        finish_output(file.as_deref(), out, ckpt);
+        exit(0);
+    }
+    let layout = Layout { format, to_file, date: gaf.then(gaf_date).unwrap_or_default() };
+    if let Some(name) = &args.on {
+        remote::remote_main(&args, name, &command, builtin, &ids, &seqs, &report, &layout, &mut out);
+        timer::report();
+        if format == Format::Json && !builtin {
+            written(writeln!(out, "\n]"));
         }
         written(out.flush());
         finish_output(file.as_deref(), out, ckpt);
@@ -1741,7 +1787,7 @@ fn main() {
     }
 
     let ontology = go::Ontology::new(&m).unwrap_or_else(|e| fail(&e));
-    let emitter = Emitter { m: &m, ontology: &ontology, report: &report, format, to_file, date: gaf.then(gaf_date).unwrap_or_default() };
+    let emitter = Emitter { m: &m, ontology: &ontology, report: &report, layout: &layout };
     if streaming_stdin {
         let delim = std::env::var_os("FINCH_STREAM_DELIM").is_some();
         if predict_stream(&emitter, &mut dev, budget, delim, &mut out, &startup) == 0 && !delim {

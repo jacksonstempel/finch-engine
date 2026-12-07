@@ -36,6 +36,22 @@ with finch_engine.Session() as finch:
     results = finch.predict({"p1": "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"})
 ```
 
+## On a cluster or another computer
+
+finch can run on a computer you reach with ssh, such as a cluster's GPU node, while you work on your own: the page,
+the input and the results stay with you. Install finch and its weights there too, then say once how to start it:
+
+```
+finch remote add cluster login.example.edu "srun --gres=gpu:1 --time=2:00:00 finch serve"
+finch remote test cluster
+```
+
+The destination is what you give `ssh` (a host from `~/.ssh/config` works); the command is how that computer starts
+`finch serve`: just `finch serve` on a workstation, through the scheduler on a cluster (give finch's full path if
+it is not on the PATH there). Then `finch proteins.fasta -o results.tsv --on cluster`, `predict(..., on="cluster")`
+from Python, or pick `cluster` under "computer" in `finch gui`. ssh must work without a password (a key). The
+connection, and the cluster job with it, ends when finch closes, after 15 idle minutes, or if finch is killed.
+
 ## Options
 
 | option | what it does |
@@ -46,6 +62,7 @@ with finch_engine.Session() as finch:
 | `--model 650m\|3b\|FILE` | `650m` (default) or `3b` (`finch download 3b`) |
 | `--device auto\|gpu\|cpu` | Metal, CUDA, Vulkan, or CPU |
 | `--gpus`, `--threads` | NVIDIA cards, CPU threads |
+| `--on NAME` | run on a remote: another computer or a cluster over ssh (`finch remote add`) |
 
 See `finch --help` or [GUIDE.md](https://github.com/jacksonstempel/finch-engine/blob/main/GUIDE.md) for streaming, resumable jobs, the GUI, and hardware details.
 

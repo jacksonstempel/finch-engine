@@ -155,33 +155,34 @@ fn have_gpu() -> bool {
 
 struct Info {
     defaults: Spec, // cards and threads as finch gui was started
+    slot: usize,    // the model it was started with
     json: String,   // the answer to /info
     port: u16,
     token: String,
+    remotes: Vec<crate::remote::Remote>,
+    links: std::sync::Mutex<Vec<RemoteWorker>>, // the remotes the page has used, each with its own thread
 }
 
-fn serve(argv: &[String]) -> Result<(), String> {
-    // our options; the rest (--model, --device, --threads, --isa) as the command line reads them
-    let (mut port, mut browser, mut rest) = (0u16, true, Vec::new());
-    let mut it = argv.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--port" => port = it.next().and_then(|v| v.parse().ok()).ok_or("--port needs a number")?,
-            "--no-browser" => browser = false,
-            _ => rest.push(a.clone()),
-        }
-    }
-    let args = crate::parse(&rest);
+/// What `finch gui` and `finch serve` take: the command line's --model, --device, --gpus, --threads, --isa.
+struct Setup {
+    slots: Slots,
+    device: String, // auto, cpu or gpu
+    defaults: Spec,
+    isa: String, // the instruction set for each device opened (--isa)
+    gpu: bool,
+}
+
+fn setup(rest: &[String], what: &str) -> Result<Setup, String> {
+    let args = crate::parse(rest);
     if let Some(x) = &args.input {
-        return Err(format!("gui: unexpected argument {x}"));
+        return Err(format!("{what}: unexpected argument {x}"));
     }
     let device = match args.device.as_str() {
         "auto" | "cpu" => args.device.clone(),
         "gpu" | "cuda" | "metal" | "vulkan" => "gpu".to_string(),
-        d => return Err(format!("gui: --device {d}: the page offers auto, cpu and gpu")),
+        d => return Err(format!("{what}: --device {d}: auto, cpu or gpu")),
     };
     crate::cpu::Isa::select(&args.isa)?;
-    let defaults = Spec { device: String::new(), cards: args.gpus.clone(), threads: args.threads };
     let slots = find_slots(args.model.as_deref())?;
     let gpu = have_gpu();
     let device = if device == "gpu" && !gpu {
@@ -190,33 +191,68 @@ fn serve(argv: &[String]) -> Result<(), String> {
     } else {
         device
     };
-    let missing = slots.files.iter().all(Option::is_none);
+    Ok(Setup { slots, defaults: Spec { device: device.clone(), cards: args.gpus.clone(), threads: args.threads }, device,
+               isa: args.isa.clone(), gpu })
+}
+
+/// The answer to /info (and finch serve's "info"): models, devices, the settings finch was started with.
+fn describe(st: &Setup, remotes: &[crate::remote::Remote], device: &str) -> String {
     // the NVIDIA cards, by index (the page offers a switch per card when there are several)
     let cards: Vec<String> = crate::cuda::order().map(|mut list| {
         list.sort_by_key(|c| c.0);
         list.into_iter().map(|(i, name, _)| format!("{{\"index\":{i},\"name\":{}}}", json_str(&name))).collect()
     }).unwrap_or_default();
-    let models: Vec<String> = MODELS.iter().zip(&slots.files).map(|(name, f)| {
+    let models: Vec<String> = MODELS.iter().zip(&st.slots.files).map(|(name, f)| {
         let file = f.as_ref().map_or("null".to_string(), |p| json_str(&p.file_name().unwrap().to_string_lossy()));
         format!("{{\"name\":\"{name}\",\"file\":{file}}}")
     }).collect();
-    let error = if missing { ",\"error\":\"no weights file found: run finch download (or put finch-650m.safetensors next to finch)\"" } else { "" };
+    let remotes: Vec<String> = remotes.iter().map(|r| json_str(&r.name)).collect();
+    let error = if st.slots.files.iter().all(Option::is_none) { ",\"error\":\"no weights file found: run finch download (or put finch-650m.safetensors next to finch)\"" } else { "" };
+    format!("{{\"models\":[{}],\"gpu\":{},\"model\":\"{}\",\"device\":{},\"cards\":[{}],\"gpus\":{},\"threads\":{},\"cpus\":{},\"max_bytes\":{MAX_BODY},\"remotes\":[{}],\"version\":\"{}\"{error}}}",
+            models.join(","), st.gpu, MODELS[st.slots.chosen], json_str(device), cards.join(","), json_str(&st.defaults.cards), st.defaults.threads,
+            std::thread::available_parallelism().map_or(1, |n| n.get()), remotes.join(","), env!("CARGO_PKG_VERSION"))
+}
+
+fn serve(argv: &[String]) -> Result<(), String> {
+    // our options; the rest (--model, --device, --threads, --isa) as the command line reads them
+    let (mut port, mut browser, mut on, mut rest) = (0u16, true, None, Vec::new());
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--port" => port = it.next().and_then(|v| v.parse().ok()).ok_or("--port needs a number")?,
+            "--no-browser" => browser = false,
+            "--on" => on = Some(it.next().ok_or("--on needs a remote's name (finch remote list)")?.clone()),
+            _ => rest.push(a.clone()),
+        }
+    }
+    let st = setup(&rest, "gui")?;
+    let remotes = crate::remote::load()?;
+    // --on NAME: the page starts on that remote (one of the configured ones: the page offers only those)
+    let device = match &on {
+        Some(n) if remotes.iter().any(|r| &r.name == n) => format!("on:{n}"),
+        Some(n) => return Err(format!("--on {n}: no such remote (finch remote list; finch remote add {n} DESTINATION)")),
+        None => st.device.clone(),
+    };
+    let missing = st.slots.files.iter().all(Option::is_none);
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let info = Arc::new(Info {
-        defaults: defaults.clone(),
-        json: format!("{{\"models\":[{}],\"gpu\":{gpu},\"model\":\"{}\",\"device\":\"{device}\",\"cards\":[{}],\"gpus\":{},\"threads\":{},\"cpus\":{},\"max_bytes\":{MAX_BODY},\"version\":\"{}\"{error}}}",
-                      models.join(","), MODELS[slots.chosen], cards.join(","), json_str(&args.gpus), args.threads,
-                      std::thread::available_parallelism().map_or(1, |n| n.get()), env!("CARGO_PKG_VERSION")),
+        defaults: st.defaults.clone(),
+        slot: st.slots.chosen,
+        json: describe(&st, &remotes, &device),
         port,
         token: token()?,
+        remotes,
+        links: std::sync::Mutex::new(Vec::new()),
     });
 
-    let jobs = start_worker(slots.files.clone(), args.isa);
-    if !missing {
+    let jobs = start_worker(st.slots.files.clone(), st.isa.clone());
+    if on.is_some() {
+        // the remote connects when the page asks for its model (the page's /load): a job starts only for a page
+    } else if !missing {
         // load the model the page starts with while the browser opens
         let (tx, _rx) = sync_channel(1);
-        let _ = jobs.send(Job::Load { slot: slots.chosen, spec: Spec { device, ..defaults.clone() }, reply: tx });
+        let _ = jobs.send(Job::Load { slot: st.slots.chosen, spec: st.defaults.clone(), reply: tx });
     } else {
         eprintln!("no weights file found: run finch download (or put finch-650m.safetensors next to the program, or give --model FILE)");
     }
@@ -640,19 +676,29 @@ fn handle(s: &mut TcpStream, info: &Info, jobs: &Sender<Job>) -> Result<(), Reje
     let (req, body) = read_head(s)?;
     admit(&req, info.port, &info.token)?;
     let length = req.body_length()?;
+    if let Some(name) = req.param("on") {
+        return remote_request(s, &req, body, length, info, name);
+    }
+    if req.path == "/load" {
+        close_remotes(info, None); // the page is back on this computer: the remotes' jobs end
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
             let _ = respond(s, 200, "text/html; charset=utf-8", PAGE);
             Ok(())
         }
         ("GET", "/info") => {
-            let _ = respond(s, 200, "application/json", &info.json);
+            // and the remotes connected now (a page reloaded goes back to the one it was on, without a new job)
+            let links = info.links.lock().unwrap_or_else(|e| e.into_inner());
+            let on: Vec<String> = links.iter().filter(|w| w.open.load(Ordering::SeqCst)).map(|w| json_str(&w.name)).collect();
+            let json = format!("{},\"connected\":[{}]}}", &info.json[..info.json.len() - 1], on.join(","));
+            drop(links);
+            let _ = respond(s, 200, "application/json", &json);
             Ok(())
         }
         ("POST", "/load") => {
-            let (slot, spec) = (choice(&req, "model", &MODELS)?, spec(&req, &info.defaults)?);
-            let (tx, rx) = sync_channel(1);
-            jobs.send(Job::Load { slot, spec, reply: tx }).or_else(|_| reject(500, "finch's worker stopped"))?;
+            let (job, rx, _) = make_job(&req, Vec::new(), None, &info.defaults, info.slot)?;
+            jobs.send(job).or_else(|_| reject(500, "finch's worker stopped"))?;
             match rx.recv() {
                 Ok(Msg::Line(l)) => {
                     let _ = respond(s, 200, "application/json", &l);
@@ -663,31 +709,412 @@ fn handle(s: &mut TcpStream, info: &Info, jobs: &Sender<Job>) -> Result<(), Reje
             }
         }
         ("POST", "/predict") => {
-            let (slot, spec) = (choice(&req, "model", &MODELS)?, spec(&req, &info.defaults)?);
-            let report = report(&req)?;
-            if body.len() > length {
-                return reject(400, "more data than Content-Length says");
-            }
-            let held = Held::claim(length)?;
-            if req.header("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
-                let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-            }
-            let body = receive(s, body, length)?;
-            let (tx, rx) = sync_channel(QUEUED_LINES);
-            let cancel = Arc::new(AtomicBool::new(false));
-            jobs.send(Job::Predict { slot, spec, report, body, held, reply: tx, cancel: cancel.clone() })
-                .or_else(|_| reject(500, "finch's worker stopped"))?;
+            make_job(&req, Vec::new(), None, &info.defaults, info.slot)?; // the settings checked before the body is read
+            let (held, body) = take_body(s, &req, body, length)?;
+            let (job, rx, cancel) = make_job(&req, body, Some(held), &info.defaults, info.slot)?;
+            jobs.send(job).or_else(|_| reject(500, "finch's worker stopped"))?;
             stream(s, &rx, &cancel)
         }
         ("POST", "/tool") => {
-            let (tool, slot, spec) = (choice(&req, "tool", &TOOLS)?, choice(&req, "model", &MODELS)?, spec(&req, &info.defaults)?);
-            let (tx, rx) = sync_channel(QUEUED_LINES);
-            let cancel = Arc::new(AtomicBool::new(false));
-            jobs.send(Job::Tool { tool, slot, spec, reply: tx, cancel: cancel.clone() }).or_else(|_| reject(500, "finch's worker stopped"))?;
+            let (job, rx, cancel) = make_job(&req, Vec::new(), None, &info.defaults, info.slot)?;
+            jobs.send(job).or_else(|_| reject(500, "finch's worker stopped"))?;
             stream(s, &rx, &cancel)
         }
         (_, "/" | "/info" | "/load" | "/predict" | "/tool") => reject(405, "method not allowed"),
         _ => reject(404, "not found"),
+    }
+}
+
+/// A request's body (a FASTA file): its claim on MAX_HELD, and its bytes.
+fn take_body(s: &mut TcpStream, req: &Request, body: Vec<u8>, length: usize) -> Result<(Held, Vec<u8>), Reject> {
+    if body.len() > length {
+        return reject(400, "more data than Content-Length says");
+    }
+    let held = Held::claim(length)?;
+    if req.header("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
+        let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    Ok((held, receive(s, body, length)?))
+}
+
+/// The worker's job for /load, /predict or /tool (the page's, or finch serve's): the job, where its lines come, and
+/// its STOP. Without a model the default one (`slot`); cards and threads by default as in `defaults`.
+fn make_job(req: &Request, body: Vec<u8>, held: Option<Held>, defaults: &Spec, slot: usize) -> Result<(Job, Receiver<Msg>, Arc<AtomicBool>), Reject> {
+    let slot = if req.param("model").is_none() { slot } else { choice(req, "model", &MODELS)? };
+    let spec = spec(req, defaults)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = sync_channel(QUEUED_LINES);
+    let job = match req.path.as_str() {
+        "/load" => Job::Load { slot, spec, reply: tx },
+        "/predict" => Job::Predict { slot, spec, report: report(req)?, detail: detail(req)?, body, held, reply: tx, cancel: cancel.clone() },
+        "/tool" => Job::Tool { tool: choice(req, "tool", &TOOLS)?, slot, spec, reply: tx, cancel: cancel.clone() },
+        _ => return reject(404, "not found"),
+    };
+    Ok((job, rx, cancel))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Remotes (remote.rs): the page's device "on:NAME" sends its requests to finch serve there
+
+/// A remote the page uses: its thread, which keeps the connection between requests (and with it the remote's job and
+/// loaded model), until the page goes back to this computer or to another remote, or the remote's idle minutes pass.
+struct RemoteWorker {
+    name: String,
+    jobs: Sender<RemoteJob>,
+    gone: Arc<AtomicBool>, // the page left it: the thread ends its connection, also one still being made
+    open: Arc<AtomicBool>, // connected now
+}
+
+struct RemoteJob {
+    target: String, // the request as finch serve takes it: /predict?model=..&..
+    body: Vec<u8>,
+    _held: Option<Held>,
+    load: bool, // /load: its answer (a line) is followed by {"done":true}, as the others end
+    reply: SyncSender<Msg>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Ends the connections to remotes other than `keep`.
+fn close_remotes(info: &Info, keep: Option<&str>) {
+    let mut links = info.links.lock().unwrap_or_else(|e| e.into_inner());
+    links.retain(|w| {
+        let k = Some(w.name.as_str()) == keep;
+        if !k {
+            w.gone.store(true, Ordering::SeqCst);
+        }
+        k
+    });
+}
+
+fn remote_request(s: &mut TcpStream, req: &Request, body: Vec<u8>, length: usize, info: &Info, name: &str) -> Result<(), Reject> {
+    if req.method != "POST" || !["/load", "/predict", "/tool"].contains(&req.path.as_str()) {
+        return reject(404, "not found");
+    }
+    let r = info.remotes.iter().find(|r| r.name == name).ok_or_else(|| Reject(400, format!("no remote {name} (finch remote list)")))?;
+    // the settings checked here as for this computer (finch serve checks them again); without cards and threads,
+    // the remote's own (its command's options)
+    let mut target = req.path.clone();
+    for (i, k) in ["model", "tool", "device", "cards", "threads", "specific", "min", "top", "detail"].iter().filter(|k| req.param(k).is_some()).enumerate() {
+        target.push_str(&format!("{}{k}={}", if i == 0 { '?' } else { '&' }, crate::remote::escape(req.param(k).unwrap())));
+    }
+    if req.param("model").is_some() {
+        choice(req, "model", &MODELS)?;
+    }
+    if req.param("device").is_some() {
+        choice(req, "device", &DEVICES)?;
+    }
+    match req.path.as_str() {
+        "/predict" => drop(report(req)?),
+        "/tool" => drop(choice(req, "tool", &TOOLS)?),
+        _ => {}
+    }
+    let (held, body) = if req.path == "/predict" {
+        let (h, b) = take_body(s, req, body, length)?;
+        (Some(h), b)
+    } else {
+        (None, Vec::new())
+    };
+    close_remotes(info, Some(name));
+    let (tx, rx) = sync_channel(QUEUED_LINES);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let load = req.path == "/load";
+    let job = RemoteJob { target, body, _held: held, load, reply: tx, cancel: cancel.clone() };
+    let sent = {
+        let mut links = info.links.lock().unwrap_or_else(|e| e.into_inner());
+        if !links.iter().any(|w| w.name == name) {
+            let (gone, open) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            links.push(RemoteWorker { name: name.to_string(), jobs: start_remote(r.clone(), gone.clone(), open.clone()), gone, open });
+        }
+        links.iter().find(|w| w.name == name).unwrap().jobs.send(job).is_ok()
+    };
+    if !sent {
+        return reject(500, "finch's remote thread stopped");
+    }
+    // streamed, /load too: connecting may take long (a job waiting in a queue), and the page shows what the remote says
+    stream(s, &rx, &cancel)
+}
+
+/// A remote's thread: its jobs, one at a time, over one connection (made for the first, made again after a failure).
+fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<AtomicBool>) -> Sender<RemoteJob> {
+    use crate::remote::{Link, Reply};
+    let (tx, rx) = channel::<RemoteJob>();
+    std::thread::spawn(move || {
+        let mut link: Option<Link> = None;
+        loop {
+            let job = match rx.recv_timeout(Duration::from_secs(r.idle * 60)) {
+                Ok(j) => j,
+                Err(RecvTimeoutError::Timeout) => {
+                    open.store(false, Ordering::SeqCst);
+                    if link.take().is_some() {
+                        eprintln!("[{}] connection closed after {} minute{} without a request", r.name, r.idle, if r.idle == 1 { "" } else { "s" });
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if gone.load(Ordering::SeqCst) {
+                let _ = job.reply.send(Msg::Fail(409, format!("{} was closed: choose it again", r.name)));
+                continue;
+            }
+            let stop = || job.cancel.load(Ordering::SeqCst) || gone.load(Ordering::SeqCst);
+            if link.is_none() {
+                let reply = job.reply.clone();
+                let mut status = |text: &str| {
+                    let _ = reply.try_send(Msg::Line(format!("{{\"wait\":{}}}", json_str(text))));
+                    eprintln!("{text}");
+                };
+                match Link::open(&r, &stop, &mut status) {
+                    Ok(l) => {
+                        eprintln!("[{}] finch {} is running there", r.name, l.version);
+                        link = Some(l);
+                        open.store(true, Ordering::SeqCst);
+                    }
+                    Err(e) => {
+                        let _ = job.reply.send(Msg::Fail(502, e));
+                        continue;
+                    }
+                }
+            }
+            let l = link.as_mut().unwrap();
+            let name = r.name.clone();
+            let result = l.request(&job.target, &job.body, &stop, &mut |reply| match reply {
+                Reply::Line(x) => job.reply.send(Msg::Line(relabel(x, &name))).is_ok(),
+                Reply::Fail(code, e) => job.reply.send(Msg::Fail(code, e)).is_ok(),
+            });
+            match result {
+                Ok(()) if job.load => drop(job.reply.send(Msg::Line("{\"done\":true}".into()))),
+                Ok(()) => {}
+                Err(e) => {
+                    link = None;
+                    open.store(false, Ordering::SeqCst);
+                    let _ = job.reply.send(Msg::Fail(502, e));
+                }
+            }
+        }
+        open.store(false, Ordering::SeqCst);
+        // the page left this remote (or finch ends): the connection ends with `link`
+    });
+    tx
+}
+
+/// A remote's line with the remote's name in what the page shows: "cluster: NVIDIA H100 80GB HBM3 (CUDA)" as the
+/// device, "cluster" for info's "this computer". Protein lines pass as they are.
+pub fn relabel(line: String, name: &str) -> String {
+    if !(line.starts_with("{\"total\"") || line.starts_with("{\"model\"") || line.starts_with("{\"tool\"")) {
+        return line;
+    }
+    let Ok(j) = crate::json::Json::parse(&line) else { return line };
+    let s = |k: &str| j.get(k).and_then(|v| v.str()).map(str::to_string);
+    if let Some(d) = s("device") {
+        return line.replacen(&format!("\"device\":{}", json_str(&d)), &format!("\"device\":{}", json_str(&format!("{name}: {d}"))), 1);
+    }
+    if let Some(sub) = s("subtitle") {
+        let new = if s("tool").as_deref() == Some("info") { name.to_string() } else {
+            match sub.split_once(" on ") {
+                Some((m, d)) => format!("{m} on {name}: {d}"),
+                None => format!("{sub} on {name}"),
+            }
+        };
+        return line.replacen(&format!("\"subtitle\":{}", json_str(&sub)), &format!("\"subtitle\":{}", json_str(&new)), 1);
+    }
+    line
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// finch serve (remote.rs): the worker over the standard input and output
+
+/// One line to the standard output, whole (lines from several threads never mix); a closed output ends finch serve.
+fn put_line(line: &str) {
+    let mut o = std::io::stdout().lock();
+    if o.write_all(line.as_bytes()).and_then(|_| o.write_all(b"\n")).and_then(|_| o.flush()).is_err() {
+        std::process::exit(0);
+    }
+}
+
+/// finch serve's own messages (its standard error, also the device's and the model's) as {"log":TEXT} lines.
+#[cfg(unix)]
+fn capture_stderr() {
+    use std::os::unix::io::FromRawFd;
+    extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn dup2(old: i32, new: i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    let mut fds = [0i32; 2];
+    // SAFETY: plain POSIX calls on descriptors this process owns; the read end is handed to a File once
+    unsafe {
+        if pipe(fds.as_mut_ptr()) != 0 || dup2(fds[1], 2) < 0 {
+            return;
+        }
+        close(fds[1]);
+    }
+    let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(read).lines().map_while(Result::ok) {
+            put_line(&format!("{{\"log\":{}}}", json_str(&line)));
+        }
+    });
+}
+#[cfg(not(unix))]
+fn capture_stderr() {}
+
+/// A scheduler may start finch serve on a terminal of its own (PBS's qsub -I, LSF's bsub -Is, srun --pty), which would
+/// echo the requests and read them as typed lines (^C, ^D, a line's length limit): it is made to pass bytes as they
+/// are, as the connection's own terminal is (remote.rs). Before the first line, so before anything is sent.
+fn raw_terminal() {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        let ok = std::process::Command::new("stty").args(["raw", "-echo", "-iexten"]).stdin(std::process::Stdio::inherit())
+            .status().is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("finch serve: its input is a terminal that stty could not set to pass bytes as they are");
+        }
+    }
+}
+
+/// What arrives on finch serve's standard input.
+enum Input {
+    Request(String, Vec<u8>),
+    Stop,
+    Bad(String),
+    End,
+}
+
+const SERVE_HELP: &str = "\
+finch serve [--idle MINUTES] [--model ..] [--device ..] [--gpus ..] [--threads ..]
+  finch for another computer: requests on the standard input, answers on the standard output (started over ssh by
+  finch --on NAME and finch gui; see finch remote --help). Ends when its input ends or after MINUTES (default 60)
+  without a request.";
+
+/// `finch serve`.
+pub fn serve_main(argv: &[String]) {
+    let (mut idle, mut rest) = (60u64, Vec::new());
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--idle" => idle = it.next().and_then(|v| v.parse().ok()).filter(|&m| m > 0).unwrap_or_else(|| crate::fail("--idle: minutes, a whole number from 1")),
+            "-h" | "--help" => {
+                println!("{SERVE_HELP}");
+                return;
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    let st = match setup(&rest, "serve") {
+        Ok(st) => st,
+        Err(e) => {
+            put_line(&format!("finch: {}", crate::plain(&e))); // before the first line: a message for the person
+            std::process::exit(1);
+        }
+    };
+    capture_stderr();
+    raw_terminal();
+    let jobs = start_worker(st.slots.files.clone(), st.isa.clone());
+    put_line(&format!("{{\"finch\":\"serve\",\"protocol\":{},\"version\":\"{}\",\"info\":{}}}", crate::remote::PROTOCOL, env!("CARGO_PKG_VERSION"),
+                      describe(&st, &[], &st.device)));
+    // a blank line every 20 s: if finch at the other end was killed (its ssh left behind, with nobody reading), ssh
+    // fails to pass it on and ends, and the hang-up ends finch serve and its job
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(20));
+        put_line("");
+    });
+    let (tx, input) = channel();
+    std::thread::spawn(move || {
+        let mut rd = std::io::BufReader::new(std::io::stdin().lock());
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match std::io::BufRead::read_until(&mut rd, b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string();
+            let msg = if text == "stop" {
+                Input::Stop
+            } else if text.is_empty() {
+                continue;
+            } else {
+                match text.rsplit_once(' ').and_then(|(t, n)| n.parse::<usize>().ok().map(|n| (t.to_string(), n))) {
+                    Some((_, n)) if n > MAX_BODY => Input::Bad(format!("the input is over {} MB", MAX_BODY >> 20)),
+                    Some((t, n)) => match crate::remote::read_exactly(&mut rd, n) {
+                        Ok(body) => Input::Request(t, body),
+                        Err(_) => break,
+                    },
+                    None => Input::Bad(format!("not a request: {}", text.chars().take(60).collect::<String>())),
+                }
+            };
+            let bad = matches!(msg, Input::Bad(_));
+            if tx.send(msg).is_err() || bad {
+                break; // after a line that is not a request, the rest cannot be read as requests
+            }
+        }
+        let _ = tx.send(Input::End);
+    });
+    let busy = Arc::new(AtomicUsize::new(0));
+    let last = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let mut current: Option<Arc<AtomicBool>> = None;
+    let end = |e: Option<(u16, &str)>| {
+        if let Some((code, msg)) = e {
+            put_line(&format!("{{\"error\":{},\"status\":{code}}}", json_str(msg)));
+        }
+        put_line("{\"end\":true}");
+    };
+    loop {
+        match input.recv_timeout(Duration::from_secs(1)) {
+            Ok(Input::Request(target, body)) => {
+                // device auto: as finch serve was started (its command's --device, chosen for that computer)
+                let job = parse_head(format!("POST {target} HTTP/1.1\r\n\r\n").as_bytes())
+                    .map(|mut req| {
+                        req.query.retain(|(k, v)| !(k == "device" && v == "auto"));
+                        req
+                    })
+                    .and_then(|req| make_job(&req, body, None, &st.defaults, st.slots.chosen));
+                match job {
+                    Err(Reject(code, msg)) => end(Some((code, &msg))),
+                    Ok((job, rx, cancel)) => {
+                        current = Some(cancel);
+                        busy.fetch_add(1, Ordering::SeqCst);
+                        if jobs.send(job).is_err() {
+                            end(Some((500, "finch's worker stopped")));
+                            std::process::exit(1);
+                        }
+                        let (busy, last) = (busy.clone(), last.clone());
+                        std::thread::spawn(move || {
+                            for msg in rx {
+                                match msg {
+                                    Msg::Line(l) => put_line(&l),
+                                    Msg::Fail(code, e) => put_line(&format!("{{\"error\":{},\"status\":{code}}}", json_str(&e))),
+                                }
+                            }
+                            put_line("{\"end\":true}");
+                            *last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                            busy.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                }
+            }
+            Ok(Input::Stop) => {
+                if let Some(c) = &current {
+                    c.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(Input::Bad(e)) => end(Some((400, &e))),
+            Ok(Input::End) | Err(RecvTimeoutError::Disconnected) => {
+                if let Some(c) = &current {
+                    c.store(true, Ordering::SeqCst);
+                }
+                std::process::exit(0);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let quiet = last.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+                if busy.load(Ordering::SeqCst) == 0 && quiet > Duration::from_secs(idle * 60) {
+                    eprintln!("finch serve: no request for {idle} minutes; ending");
+                    std::thread::sleep(Duration::from_millis(100)); // the message out first
+                    std::process::exit(0);
+                }
+            }
+        }
     }
 }
 
@@ -763,7 +1190,8 @@ fn choice(req: &Request, name: &str, options: &[&str]) -> Result<usize, Reject> 
 /// The device the request asks for: device, cards (--gpus: auto, all, a number, or indices such as 0,2) and threads
 /// (1 to 4096), each by default as finch gui was started. The cards do not matter to the CPU device.
 pub fn spec(req: &Request, defaults: &Spec) -> Result<Spec, Reject> {
-    let device = DEVICES[choice(req, "device", &DEVICES)?].to_string();
+    // no device: the default (finch serve: its own --device; the page always says)
+    let device = if req.param("device").is_none() && !defaults.device.is_empty() { defaults.device.clone() } else { DEVICES[choice(req, "device", &DEVICES)?].to_string() };
     let explicit_cards = req.param("cards");
     let cards = explicit_cards.map_or(defaults.cards.clone(), |c| c.trim().to_lowercase());
     let valid_list = !cards.is_empty()
@@ -787,6 +1215,16 @@ pub fn spec(req: &Request, defaults: &Spec) -> Result<Spec, Reject> {
     Ok(Spec { device, cards, threads })
 }
 
+/// Whether a prediction's lines carry what the page shows besides the terms: each term's lineage, the sequence, the
+/// attention focus (detail=on, the default). finch FASTA --on NAME asks for detail=off: the terms only.
+fn detail(req: &Request) -> Result<bool, Reject> {
+    match req.param("detail").unwrap_or("on") {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => reject(400, "detail: on or off expected"),
+    }
+}
+
 /// The report the settings ask for: as `finch FASTA [--no-parents] --min-score MIN --top TOP`.
 pub fn report(req: &Request) -> Result<go::Report, Reject> {
     let no_parents = match req.param("specific").unwrap_or("on") {
@@ -808,7 +1246,7 @@ pub fn report(req: &Request) -> Result<go::Report, Reject> {
 
 enum Job {
     Load { slot: usize, spec: Spec, reply: SyncSender<Msg> },
-    Predict { slot: usize, spec: Spec, report: go::Report, body: Vec<u8>, held: Held, reply: SyncSender<Msg>, cancel: Arc<AtomicBool> },
+    Predict { slot: usize, spec: Spec, report: go::Report, detail: bool, body: Vec<u8>, held: Option<Held>, reply: SyncSender<Msg>, cancel: Arc<AtomicBool> },
     Tool { tool: usize, slot: usize, spec: Spec, reply: SyncSender<Msg>, cancel: Arc<AtomicBool> },
 }
 
@@ -918,8 +1356,8 @@ impl Worker {
                 };
                 let _ = reply.send(msg);
             }
-            Job::Predict { slot, spec, report, body, held, reply, cancel } => {
-                self.predict(slot, &spec, &report, &body, &reply, &cancel);
+            Job::Predict { slot, spec, report, detail, body, held, reply, cancel } => {
+                self.predict(slot, &spec, &report, detail, &body, &reply, &cancel);
                 drop((body, held)); // the claim on MAX_HELD ends with the body
             }
             Job::Tool { tool, slot, spec, reply, cancel } => {
@@ -952,7 +1390,7 @@ impl Worker {
         Ok(())
     }
 
-    fn predict(&mut self, slot: usize, spec: &Spec, report: &go::Report, body: &[u8], reply: &SyncSender<Msg>, cancel: &Arc<AtomicBool>) {
+    fn predict(&mut self, slot: usize, spec: &Spec, report: &go::Report, detail: bool, body: &[u8], reply: &SyncSender<Msg>, cancel: &Arc<AtomicBool>) {
         if cancel.load(Ordering::SeqCst) {
             return;
         }
@@ -987,12 +1425,12 @@ impl Worker {
         let residues: usize = lengths.iter().sum();
         let works: Vec<f64> = lengths.iter().map(|&len| protein_work(m, len)).collect();
         let work_total: f64 = works.iter().sum();
-        let want_focus = seqs.len() <= MAX_FOCUS_PROTEINS && residues <= MAX_FOCUS_RESIDUES;
-        let want_seq = residues <= MAX_SEQ_RESIDUES;
+        let want_focus = detail && seqs.len() <= MAX_FOCUS_PROTEINS && residues <= MAX_FOCUS_RESIDUES;
+        let want_seq = detail && residues <= MAX_SEQ_RESIDUES;
         let terms_of = |p: usize, raw: &[f32], focus: &[f32], work_done: f64| {
             let prop = ontology.propagate(raw);
             let terms: Vec<TermLineage<'_>> = report.select(ontology, &prop, raw).into_iter().map(|j| {
-                let (chain_idx, extra_idx) = ontology.lineage(j, &prop, report.min_score);
+                let (chain_idx, extra_idx) = if detail { ontology.lineage(j, &prop, report.min_score) } else { (Vec::new(), Vec::new()) };
                 let map_anc = |idx: Vec<usize>| -> Vec<Ancestor<'_>> {
                     idx.into_iter().map(|a| (m.terms[a].as_str(), m.names[a].as_str(), prop[a], raw[a])).collect()
                 };

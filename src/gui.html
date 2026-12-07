@@ -46,6 +46,8 @@ button:hover{background:var(--ink);color:var(--bg)}
 .wrap .pick{min-width:25%;box-sizing:border-box}
 .settings{box-sizing:border-box;border:1px solid var(--ink);padding:14px;display:grid;grid-template-columns:96px minmax(0,1fr);grid-template-rows:repeat(6,28px);align-items:center;align-content:start;gap:8px 14px;font-size:12px;line-height:1}
 .inbox{height:238px;box-sizing:border-box;border:1px solid var(--ink)}
+.remotes .inbox{height:274px}
+.remotes .settings{grid-template-rows:repeat(7,28px)}
 .full{grid-column:1/-1}
 .adv{display:contents}
 .toggle{justify-self:start;padding:0;border:0;background:transparent;color:var(--grey);font-family:inherit;font-size:11px;line-height:1.5;cursor:pointer}
@@ -147,6 +149,7 @@ button:hover{background:var(--ink);color:var(--bg)}
 <div class="setcol" style="flex: 0 0 280px; display: flex; flex-direction: column; gap: 6px">
 <div class="title">settings</div>
 <div class="settings">
+<div id="l-where" style="display: none">computer</div><div id="where-cell" style="display: none"><div id="where" role="radiogroup" aria-labelledby="l-where" class="seg"><label class="pick"><input type="radio" name="where" value="" checked><span>local</span></label></div><select id="where-list" class="num" aria-labelledby="l-where" style="display: none"><option value="">local</option></select></div>
 <div id="l-model">model</div><div role="radiogroup" aria-labelledby="l-model" class="seg"><label class="pick"><input type="radio" name="model" value="650M" checked><span>650M</span></label><label class="pick"><input type="radio" name="model" value="3B"><span>3B</span></label></div>
 <div id="l-device">device</div><div role="radiogroup" aria-labelledby="l-device" class="seg"><label class="pick"><input type="radio" name="device" value="auto" checked><span>auto</span></label><label class="pick"><input type="radio" name="device" value="cpu"><span>cpu</span></label><label class="pick"><input type="radio" name="device" value="gpu"><span>gpu</span></label></div>
 <div id="l-spec">specific only</div><div role="radiogroup" aria-labelledby="l-spec" class="seg"><label class="pick"><input type="radio" name="spec" value="on" checked><span>on</span></label><label class="pick"><input type="radio" name="spec" value="off"><span>off</span></label></div>
@@ -347,6 +350,7 @@ var output = null;       // or a tool's output: {title, subtitle, rows: [[label,
 var savedName = '';      // the file the results on the page came from ('' for typed input)
 var countTimer = 0;
 var cpus = 1;            // the processor's threads (/info)
+var here = null;         // this computer's models and GPU (/info): the switches as they are for it
 var mode = 'predict';    // what RUN runs: predict, info, test or bench. One mode, which the run row shows, a command
                          // typed as the whole input sets, and the line beside RUN names (see setMode)
 
@@ -359,8 +363,39 @@ function radio(name) {
   return r ? r.value : '';
 }
 
+// the computer the model runs on: '' for this one, else a remote's name (finch remote); a switch each for up to two
+// remotes, a list for more
+function where() { return $('where-list').style.display === 'none' ? radio('where') : $('where-list').value; }
+
+// what a run is on, as the line beside RUN says it: " on cluster (gpu)", " on gpu", or nothing for auto here
+function onText() {
+  var d = radio('device'), w = where();
+  if (w) return ' on ' + w + (d === 'auto' ? '' : ' (' + d + ')');
+  return d === 'auto' ? '' : ' on ' + d;
+}
+
+// The switches for the computer chosen: this computer's models and GPU as /info found them; a remote's are its own
+// (a model it lacks, a GPU it has not, are said when it answers). A choice this computer cannot make goes to auto.
+function whereChanged() {
+  if (!here) return;
+  var w = where(), k, el;
+  for (k = 0; k < here.models.length; k++) {
+    el = document.querySelector('input[name="model"][value="' + here.models[k].name + '"]');
+    if (el) el.disabled = !w && !here.models[k].file;
+  }
+  el = document.querySelector('input[name="device"][value="gpu"]');
+  el.disabled = !w && !here.gpu;
+  if (el.disabled && el.checked) document.querySelector('input[name="device"][value="auto"]').checked = true;
+  el = document.querySelector('input[name="model"]:checked');
+  if (el && el.disabled) {
+    for (k = 0; k < here.models.length; k++) if (here.models[k].file) document.querySelector('input[name="model"][value="' + here.models[k].name + '"]').checked = true;
+  }
+}
+
 // the device as finch is asked for it: device, cards and CPU threads (the advanced rows), as a query and as a key
 function deviceQuery() {
+  // on a remote: its own cards and threads (as its finch serve was started)
+  if (where()) return '&device=' + encodeURIComponent(radio('device')) + '&on=' + encodeURIComponent(where());
   var picked = [], el = document.querySelectorAll('input[name="card"]:checked'), i, t = threadsValue($('threads').value, cpus);
   for (i = 0; i < el.length; i++) picked.push(el[i].value);
   return '&device=' + encodeURIComponent(radio('device')) + '&cards=' + encodeURIComponent(cardsValue(picked, radio('cards'))) +
@@ -386,9 +421,8 @@ function modeFromInput() {
 
 // the line beside RUN for a tool: what it runs on, from the moment it is chosen until another mode is
 function modeText(m) {
-  if (m === 'info') return 'info: this computer';
-  var d = radio('device');
-  return TOOL_NAMES[m] + ': ' + radio('model') + (d === 'auto' ? '' : ' on ' + d);
+  if (m === 'info') return 'info: ' + (where() || 'this computer');
+  return TOOL_NAMES[m] + ': ' + radio('model') + onText();
 }
 
 // The one place the page is drawn from the state: status, note, RUN or STOP, the bar, results and their head. Each
@@ -397,8 +431,8 @@ function put(el, value) { if (el.textContent !== value) el.textContent = value; 
 function setDisplay(el, value) { if (el.style.display !== value) el.style.display = value; }
 function refresh() {
   var active = !!running && running.visible, text, pct = 0, bar = false, shown = results.length > 0 || !!output;
-  if (active && running.kind === 'tool') text = modeText(running.mode);
-  else if (active) text = running.total === null ? 'starting' : 'predicting ' + plural(running.total, 'sequence');
+  if (active && running.kind === 'tool') text = running.wait || modeText(running.mode);
+  else if (active) text = running.total === null ? running.wait || 'starting' : 'predicting ' + plural(running.total, 'sequence');
   else if (busy) text = busy;
   else if (error) text = error;
   else if (mode !== 'predict') text = modeText(mode);
@@ -444,9 +478,12 @@ function refresh() {
   // the head (title, time, COPY, SAVE) comes with the results, not with the bar; a tool's name is the title
   setDisplay($('results'), shown || bar || whole !== text ? 'flex' : 'none');
   // CPU threads only when the processor runs the model: device cpu, or auto without a usable GPU
-  var onCpu = radio('device') === 'cpu' || (radio('device') === 'auto' && !gpuHere);
+  var onCpu = !where() && (radio('device') === 'cpu' || (radio('device') === 'auto' && !gpuHere));
   setDisplay($('l-threads'), onCpu ? '' : 'none');
   setDisplay($('threads-row'), onCpu ? 'flex' : 'none');
+  // the cards switch: this computer's cards, when it has several
+  setDisplay($('cards'), cardsHere && !where() ? 'flex' : 'none');
+  setDisplay($('l-cards'), cardsHere && !where() ? 'block' : 'none');
   setDisplay($('rhead'), shown && !active ? 'flex' : 'none');
   put($('rtitle'), output ? output.title : 'results');
   setDisplay($('save'), results.length ? '' : 'none');
@@ -927,7 +964,9 @@ function runTool(tool) {
   refresh();
   request('/tool' + query('&tool=' + tool + '&model=' + encodeURIComponent(radio('model')) + deviceQuery()), null, run, function (o) {
     if (running !== run) return;
+    if (o.wait) { run.wait = o.wait; visible(run); refresh(); }
     if (o.title !== undefined) {
+      run.wait = '';
       run.title = o.title;
       run.subtitle = o.subtitle;
     }
@@ -1035,6 +1074,7 @@ function predict() {
     '&specific=' + encodeURIComponent(settings.spec) + '&min=' + encodeURIComponent(settings.min) + '&top=' + encodeURIComponent(settings.top));
   request(url, body, run, function (o) {
     if (running !== run) return;
+    if (o.wait) { run.wait = o.wait; visible(run); refresh(); }
     if (o.total !== undefined) {
       run.answered = true;
       run.total = o.total;
@@ -1106,13 +1146,16 @@ var preloadSeq = 0, preloadCtrl = null;
 function preload(quiet) {
   if (running) return; // the next run loads what the switches say
   if (preloadCtrl) preloadCtrl.abort();
-  preloadCtrl = new AbortController();
+  preloadCtrl = null;
   var seq = ++preloadSeq;
-  var model = radio('model'), device = radio('device');
-  busy = quiet === true ? '' : 'loading ' + model + (device === 'auto' ? '' : ' on ' + device);
+  var model = radio('model');
+  busy = quiet === true ? '' : 'loading ' + model + onText();
   error = '';
   refresh();
   var mine = busy;
+  // a remote's load is not aborted: closing it would give up the job it may be waiting for in a queue
+  if (where()) return preloadRemote(model, mine, seq);
+  preloadCtrl = new AbortController();
   fetch('/load' + query('&model=' + encodeURIComponent(model) + deviceQuery()), { method: 'POST', signal: preloadCtrl.signal })
     .then(function (r) { return r.json(); })
     .then(function (j) {
@@ -1129,8 +1172,30 @@ function preload(quiet) {
     });
 }
 
+// A remote's model: its answer streams, as connecting may take long (a job waiting in a queue): what the remote says
+// meanwhile shows beside RUN. Another choice, or a run, takes over the line.
+function preloadRemote(model, mine, seq) {
+  var run = { ctrl: new AbortController() }, latest = mine;
+  request('/load' + query('&model=' + encodeURIComponent(model) + deviceQuery()), null, run, function (o) {
+    if (!o.wait || seq !== preloadSeq) return;
+    // a run pressed meanwhile waits behind this: it shows what the remote says too
+    if (running && !running.answered) { running.wait = o.wait; visible(running); refresh(); }
+    else if (busy === latest) { busy = o.wait; latest = busy; refresh(); }
+  }).then(function () {
+    if (seq !== preloadSeq) return;
+    if (busy === latest) busy = '';
+    refresh();
+  }, function (e) {
+    if (seq !== preloadSeq || (e && e.name === 'AbortError')) return;
+    if (busy === latest) busy = '';
+    if (!running) error = e.name === 'TypeError' ? 'cannot reach finch (is it still running?)' : e.message;
+    refresh();
+  });
+}
+
 var copiedTimer = 0;
 var gpuHere = false; // a usable GPU (from /info): auto runs on it, and CPU threads mean nothing there
+var cardsHere = false; // several NVIDIA cards here (from /info): the cards switch
 function copied() {
   var note = $('copied');
   note.style.visibility = 'visible';
@@ -1334,6 +1399,10 @@ $('cards').addEventListener('change', cardsChanged);
 })();
 var i, radios = document.querySelectorAll('input[name="model"], input[name="device"]');
 for (i = 0; i < radios.length; i++) radios[i].addEventListener('change', preload);
+function wherePicked() {
+  document.cookie = 'finch_where=' + encodeURIComponent(where()) + '; path=/; max-age=31536000; SameSite=Strict';
+  whereChanged(); refresh(); preload();
+}
 document.addEventListener('dragover', function (e) {
   e.preventDefault();
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
@@ -1385,24 +1454,68 @@ function pickCards(v) {
 
 // which models and devices this computer has, and the ones finch was started with
 fetch('/info' + query('')).then(function (r) { return r.json(); }).then(function (info) {
-  var k, el;
+  var k, el, label, input, span;
   for (k = 0; k < info.models.length; k++) {
     el = document.querySelector('input[name="model"][value="' + info.models[k].name + '"]');
     if (el) el.disabled = !info.models[k].file;
   }
   document.querySelector('input[name="device"][value="gpu"]').disabled = !info.gpu;
   gpuHere = !!info.gpu;
+  here = { models: info.models, gpu: !!info.gpu };
   el = document.querySelector('input[name="model"][value="' + info.model + '"]');
   if (el) el.checked = true;
   el = document.querySelector('input[name="device"][value="' + info.device + '"]');
   if (el) el.checked = true;
-  if (info.error) error = info.error;
+  // the remotes (finch remote add): the computer row, a switch each if they fit beside "local" (about 18 characters in
+  // its 138 px; a pick does not wrap or shrink below its name), a list otherwise; --on NAME starts on one,
+  // and a page reloaded goes back to the remote it was on if finch is still connected to it (no new job otherwise)
+  var remotes = info.remotes || [], wg = $('where'), wl = $('where-list');
+  var was = /(?:^|; )finch_where=([^;]*)/.exec(document.cookie || '');
+  if (info.device.indexOf('on:') !== 0 && was && (info.connected || []).indexOf(decodeURIComponent(was[1])) >= 0) info.device = 'on:' + decodeURIComponent(was[1]);
+  var list = remotes.length > 2 || ('local' + remotes.join('')).length > 17;
+  for (k = 0; k < remotes.length && list; k++) {
+    el = document.createElement('option');
+    el.value = remotes[k];
+    el.textContent = remotes[k];
+    wl.appendChild(el);
+    if (info.device === 'on:' + remotes[k]) wl.value = remotes[k];
+  }
+  if (list) {
+    setDisplay(wg, 'none');
+    setDisplay(wl, 'block');
+    wl.addEventListener('change', wherePicked);
+  }
+  for (k = 0; k < remotes.length && !list; k++) {
+    label = document.createElement('label');
+    label.className = 'pick';
+    label.title = remotes[k];
+    input = document.createElement('input');
+    input.type = 'radio';
+    input.name = 'where';
+    input.value = remotes[k];
+    input.addEventListener('change', wherePicked);
+    span = document.createElement('span');
+    span.textContent = remotes[k];
+    label.appendChild(input);
+    label.appendChild(span);
+    wg.appendChild(label);
+    if (info.device === 'on:' + remotes[k]) input.checked = true;
+  }
+  document.querySelector('input[name="where"][value=""]').addEventListener('change', wherePicked);
+  if (remotes.length) {
+    document.body.className += ' remotes';
+    setDisplay($('where-cell'), 'block');
+    setDisplay($('l-where'), 'block');
+  }
+  whereChanged();
+  if (info.error && !where()) error = info.error; // no weights here: nothing to say when the page starts on a remote
   cpus = info.cpus || 1;
   $('version').textContent = info.version ? 'finch ' + info.version : '';
   $('threads').max = String(cpus);
   $('threads').value = String(info.threads || cpus);
   $('cpus').textContent = 'of ' + cpus;
-  var cards = info.cards || [], group = $('cards'), label, input, span;
+  var cards = info.cards || [], group = $('cards');
+  cardsHere = cards.length > 1;
   for (k = 0; k < cards.length && cards.length > 1; k++) {
     label = document.createElement('label');
     label.className = 'pick';
@@ -1417,8 +1530,6 @@ fetch('/info' + query('')).then(function (r) { return r.json(); }).then(function
     label.appendChild(span);
     group.appendChild(label);
   }
-  setDisplay(group, cards.length > 1 ? 'flex' : 'none');
-  setDisplay($('l-cards'), cards.length > 1 ? 'block' : 'none');
   if (info.gpus && info.gpus !== 'auto') pickCards(info.gpus);
   var m = /(?:^|; )finch_adv=([01])\|([a-z0-9.]*)\|([0-9]*)/.exec(document.cookie || '');
   if (m) {
@@ -1426,6 +1537,7 @@ fetch('/info' + query('')).then(function (r) { return r.json(); }).then(function
     if (threadsValue(m[3], cpus)) $('threads').value = m[3];
   }
   refresh();
+  if (where()) preload(); // finch gui --on NAME: the remote starts now (this computer's model was loaded as it started)
 }, function () {
   error = 'cannot reach finch (is it still running?)';
   refresh();

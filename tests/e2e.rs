@@ -409,3 +409,134 @@ fn gui_http_auth_predict_and_cancel() {
     drop(_guard);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- remotes (finch remote add, --on NAME, finch serve): ssh replaced by a stand-in that runs the command here
+
+/// A remotes file with `here`: ssh through a stand-in, the command finch serve with the tiny model on the CPU.
+/// `tty`: the stand-in gives the command a terminal of its own, as `ssh -tt` does (needs python3); else `ssh -T`.
+#[cfg(unix)]
+fn remote_here(dir: &std::path::Path, tty: bool) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let ssh = if tty {
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_ssh_tty.py"))
+    } else {
+        // skips ssh's options and the destination, runs the rest with sh (as ssh -T DEST COMMAND)
+        let p = dir.join("ssh");
+        std::fs::write(&p, "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -e|-o|-p|-i|-l|-J|-F) shift 2;; -*) shift;; *) break;; esac; done\nshift\nexec sh -c \"$*\"\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let ini = dir.join("remotes.ini");
+    std::fs::write(&ini, format!("[here]\nssh = nowhere\ncommand = '{}' serve --model '{}' --device cpu\nterminal = {}\n",
+                                 finch_bin(), tiny_model().display(), if tty { "yes" } else { "no" })).unwrap();
+    (ini, ssh)
+}
+
+#[cfg(unix)]
+fn python3() -> bool {
+    Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// Runs finch with the remotes file; returns (success, stdout, stderr).
+#[cfg(unix)]
+fn finch_with(remotes: &(PathBuf, PathBuf), args: &[&str]) -> (bool, Vec<u8>, String) {
+    let o = Command::new(finch_bin()).args(args).env("FINCH_REMOTES", &remotes.0).env("FINCH_SSH", &remotes.1)
+        .stdin(Stdio::null()).output().unwrap();
+    (o.status.success(), o.stdout, String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_on_writes_what_a_run_here_writes() {
+    let dir = temp_dir("remote");
+    let fasta = dir.join("in.fasta");
+    let long = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ".repeat(40); // 1,320 residues: several windows
+    std::fs::write(&fasta, format!(">sp|P1|ONE first, \"quoted\"\nMKTAYIAKQRQISFVKSHFSRQ\n>empty\n\n>two\nMVLSPADKTNVKAAWGKVGAHA\n>long\n{long}\n")).unwrap();
+    let f = fasta.to_str().unwrap();
+    let model = tiny_model();
+    let m = model.to_str().unwrap();
+    let mut kinds = vec![false];
+    if python3() {
+        kinds.push(true);
+    } else {
+        eprintln!("python3 not found: the terminal (ssh -tt) case is skipped");
+    }
+    for tty in kinds {
+        let r = remote_here(&dir, tty);
+        for ext in ["tsv", "csv", "json", "jsonl", "gaf"] {
+            let (here, there) = (dir.join(format!("here.{ext}")), dir.join(format!("there.{ext}")));
+            let (ok, _, err) = finch_with(&r, &[f, "--model", m, "--device", "cpu", "-o", here.to_str().unwrap()]);
+            assert!(ok, "{err}");
+            let (ok, _, err) = finch_with(&r, &[f, "--on", "here", "-o", there.to_str().unwrap()]);
+            assert!(ok, "--on here -o .{ext} (tty {tty}): {err}");
+            assert_eq!(std::fs::read(&here).unwrap(), std::fs::read(&there).unwrap(), ".{ext}, tty {tty}");
+        }
+        // printed, and other report settings
+        for extra in [&[][..], &["--no-parents", "--top", "3"][..], &["--min-score", "0.3", "--format", "jsonl"][..]] {
+            let (ok, here, err) = finch_with(&r, &[&[f, "--model", m, "--device", "cpu"][..], extra].concat());
+            assert!(ok, "{err}");
+            let (ok, there, err) = finch_with(&r, &[&[f, "--on", "here"][..], extra].concat());
+            assert!(ok, "{err}");
+            assert_eq!(String::from_utf8_lossy(&here), String::from_utf8_lossy(&there), "{extra:?}, tty {tty}");
+        }
+        // the remote's tools
+        let (ok, out, err) = finch_with(&r, &["test", "--on", "here"]);
+        assert!(ok && String::from_utf8_lossy(&out).contains("pass"), "test --on: {err}");
+        let (ok, out, err) = finch_with(&r, &["info", "--on", "here"]);
+        assert!(ok && !out.is_empty(), "info --on: {err}");
+    }
+    // refusals: an unknown remote, an ssh that is not there
+    let r = remote_here(&dir, false);
+    let (ok, _, err) = finch_with(&r, &[f, "--on", "nosuch"]);
+    assert!(!ok && err.contains("nosuch"), "{err}");
+    let (ok, _, err) = finch_with(&(r.0.clone(), dir.join("no-ssh-here")), &[f, "--on", "here"]);
+    assert!(!ok && err.contains("ssh"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn gui_on_a_remote() {
+    let dir = temp_dir("gui-remote");
+    std::fs::copy(tiny_model(), dir.join("finch-650m.safetensors")).unwrap();
+    let r = remote_here(&dir, false);
+    let mut child = Command::new(finch_bin())
+        .args(["gui", "--port", "0", "--no-browser"])
+        .env("FINCH_HOME", &dir).env("FINCH_REMOTES", &r.0).env("FINCH_SSH", &r.1)
+        .stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("spawn finch gui");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let _guard = KillOnDrop(child);
+    let mut line = String::new();
+    assert!(stdout.read_line(&mut line).unwrap() > 0, "gui exited before printing URL");
+    let url = line.split("http://127.0.0.1:").nth(1).expect(&line).trim();
+    let (port_str, tok) = url.split_once("/?t=").expect(url);
+    let port: u16 = port_str.parse().unwrap();
+    let host = format!("Host: 127.0.0.1:{port}");
+
+    let (code, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+    assert!(code == 200 && info.contains("\"remotes\":[\"here\"]"), "{info}");
+    // the remote chosen: it connects and loads its model (streamed), and is then connected
+    let (code, load) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=here HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
+    assert!(code == 200 && load.contains("\"device\":\"here: ") && load.contains("\"done\":true"), "{load}");
+    let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+    assert!(info.contains("\"connected\":[\"here\"]"), "{info}");
+    // a prediction there gives the terms (and the page's detail) as here
+    let fasta = b">p1 test\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ\n";
+    let predict = |on: &str| {
+        let req = format!("POST /predict?t={tok}&model=650m&device=cpu{on}&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
+        let (code, body) = http_request(port, &req, fasta);
+        assert_eq!(code, 200, "{body}");
+        body.lines().find(|l| l.contains("\"terms\":[")).expect(&body).to_string()
+    };
+    let there = predict("&on=here");
+    let here = predict("");
+    let terms = |l: &str| l[l.find("\"terms\":").unwrap()..].to_string();
+    assert_eq!(terms(&there), terms(&here));
+    assert!(there.contains("\"focus\":["), "{there}");
+    // a remote that is not configured: refused
+    let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=nosuch HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
+    assert_eq!(code, 400);
+    drop(_guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}

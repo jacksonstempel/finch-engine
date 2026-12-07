@@ -76,9 +76,9 @@ def download(model="650m", to=None):
     return paths if model == "all" else paths[-1]
 
 
-def _cli_args(model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None):
+def _cli_args(model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None, on=None):
     args = ["--format", "jsonl", "--device", str(device)]
-    for flag, value in (("--model", model), ("--top", top), ("--min-score", min_score), ("--threads", threads), ("--gpus", gpus)):
+    for flag, value in (("--model", model), ("--top", top), ("--min-score", min_score), ("--threads", threads), ("--gpus", gpus), ("--on", on)):
         if value is not None:
             args += [flag, str(value)]
     if specific:
@@ -113,7 +113,7 @@ def _format_pairs_fasta(pairs):
     return "".join(chunks)
 
 
-def predict(sequences, model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None):
+def predict(sequences, model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None, on=None):
     """Predicts GO molecular-function terms.
 
     sequences: a sequence, a list of sequences, a dict {id: sequence}, a list of (id, sequence) pairs, or the path of a
@@ -124,12 +124,14 @@ def predict(sequences, model=None, device="auto", top=None, min_score=None, spec
     top, min_score: terms per protein (default all) and the lowest score kept (default 0.01).
     specific: drop a term when one of its more specific terms also reaches min_score.
     threads, gpus: CPU threads, NVIDIA cards (as finch's --threads and --gpus).
+    on: the name of a remote (`finch remote add`): run there, e.g. on a cluster's GPU, over ssh; model is then
+        "650m" or "3b" (the remote's weights).
 
     Returns one dict per protein, in the input's order: {"id", "length", "terms": [{"go_id", "go_name", "score",
     "raw_score"}, ...]}, terms best first (perhaps none). A protein finch could not read (no amino-acid letters) has
     length 0 and no terms; if none can be read, FinchError.
     """
-    args = _cli_args(model=model, device=device, top=top, min_score=min_score, specific=specific, threads=threads, gpus=gpus)
+    args = _cli_args(model=model, device=device, top=top, min_score=min_score, specific=specific, threads=threads, gpus=gpus, on=on)
     file_path, pairs = _normalize_input(sequences)
     if file_path is not None:
         lines = run(*args, "--", file_path).splitlines()
