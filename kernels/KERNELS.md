@@ -41,6 +41,9 @@ Notes for the host:
   wanted) the thread that finishes head j of a step of 4 rows also stores their 4 scores (FP32, 4 bytes each: 16 bytes
   per residue at 4 heads); the step's loop is otherwise the same. The stores raise the kernel's registers from 128 to
   161 on the H100 (sm_90a text; the sm_80 text stays at 128), still one block of 320 threads per multiprocessor.
+  Measured (H100, 650M, 5,000 proteins, `FINCH_TIMERS`): `pool` 46.6 ms in all without the scores, 47.6 ms with;
+  the run with focus 4% slower in all (285,000 -> 275,000 residues/s; before, focus meant downloading the residue
+  states and no pipelining: 93,000).
 - Both PTX sets are the same source; the compilers differ as in `./dev.sh ptx` (sm_80: CUDA 12.4, PTX 8.4; sm_90a:
   CUDA 13.0), and `build.sh` uses the same ones. Both texts pass every check below on the H100 and run at the same
   speed. No RTX card exists here: the sm_80 text was assembled for sm_86 with `ptxas` and its machine code read
