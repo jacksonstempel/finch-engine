@@ -39,18 +39,19 @@ with finch_engine.Session() as finch:
 ## On a cluster or another computer
 
 finch can run on a computer you reach with ssh, such as a cluster's GPU node, while you work on your own: the page,
-the input and the results stay with you. Install finch and its weights there too, then say once how to start it:
+the input and the results stay with you. Say once how to start it there, and let finch install itself:
 
 ```
 finch remote add cluster login.example.edu "srun --gres=gpu:1 --time=2:00:00 finch serve"
-finch remote test cluster
+finch remote setup cluster --dir /project/me/finch
 ```
 
-The destination is what you give `ssh` (a host from `~/.ssh/config` works); the command is how that computer starts
-`finch serve`: just `finch serve` on a workstation, through the scheduler on a cluster (give finch's full path if
-it is not on the PATH there). Then `finch proteins.fasta -o results.tsv --on cluster`, `predict(..., on="cluster")`
-from Python, or pick `cluster` under "computer" in `finch gui`. ssh must work without a password (a key). The
-connection, and the cluster job with it, ends when finch closes, after 15 idle minutes, or if finch is killed.
+`setup` shows its plan, puts finch and its weights into that folder (project storage is better than a small home
+folder) and tests it. The destination is what you give `ssh` (a host from `~/.ssh/config` works; it must work
+without a password); the command is how that computer starts `finch serve`: just `finch serve` on a workstation,
+through the scheduler on a cluster. Then `finch proteins.fasta -o results.tsv --on cluster`,
+`predict(..., on="cluster")` from Python, or pick `cluster` under "computer" in `finch gui`. The connection, and the
+cluster job with it, ends when finch closes, after 15 idle minutes, or if finch is killed.
 
 ## Options
 
