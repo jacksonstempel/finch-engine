@@ -808,6 +808,7 @@ struct RemoteWorker {
     gone: Arc<AtomicBool>, // the page left it: the thread ends its connection, also one still being made
     open: Arc<AtomicBool>, // connected now, or connecting for the page's /load
     pending: Arc<AtomicUsize>, // requests sent to its thread and not yet answered
+    status: Arc<std::sync::Mutex<String>>, // while it connects: what the remote said last ("waiting for NAME (queued)")
 }
 
 /// Counts a remote's request as answered when it goes (before its answer's end reaches the page).
@@ -874,13 +875,17 @@ fn remote_request(s: &mut TcpStream, req: &Request, body: Vec<u8>, length: usize
         let mut links = info.links.lock().unwrap_or_else(|e| e.into_inner());
         if !links.iter().any(|w| w.name == name) {
             let (gone, open, pending) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-            links.push(RemoteWorker { name: name.to_string(), jobs: start_remote(r.clone(), gone.clone(), open.clone(), pending.clone()), gone, open, pending });
+            let status = Arc::new(std::sync::Mutex::new(String::new()));
+            let jobs = start_remote(r.clone(), gone.clone(), open.clone(), pending.clone(), status.clone());
+            links.push(RemoteWorker { name: name.to_string(), jobs, gone, open, pending, status });
         }
         let w = links.iter().find(|w| w.name == name).unwrap();
-        // behind another request there (a run stopped that is still ending, a model loading, another tab's run): the
-        // page says so rather than a bare "starting"
+        // behind another request there (the connection being made, a run stopped that is still ending, a model
+        // loading, another tab's run): the page says so rather than a bare "starting"
         if w.pending.fetch_add(1, Ordering::SeqCst) > 0 {
-            let _ = tx.try_send(Msg::Line(format!("{{\"wait\":{}}}", json_str(&format!("{name}: waiting for an earlier request there to end")))));
+            let status = w.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let text = if status.is_empty() { format!("waiting for {name} (an earlier request there is still ending)") } else { status };
+            let _ = tx.try_send(Msg::Line(format!("{{\"wait\":{}}}", json_str(&text))));
         }
         let job = RemoteJob { target, body, _held: held, load, reply: tx, cancel: cancel.clone() };
         let sent = w.jobs.send(job).is_ok();
@@ -897,7 +902,8 @@ fn remote_request(s: &mut TcpStream, req: &Request, body: Vec<u8>, length: usize
 }
 
 /// A remote's thread: its jobs, one at a time, over one connection (made for the first, made again after a failure).
-fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<AtomicBool>, pending: Arc<AtomicUsize>) -> Sender<RemoteJob> {
+fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<AtomicBool>, pending: Arc<AtomicUsize>,
+                said: Arc<std::sync::Mutex<String>>) -> Sender<RemoteJob> {
     use crate::remote::{Link, Reply};
     let (tx, rx) = channel::<RemoteJob>();
     std::thread::spawn(move || {
@@ -949,6 +955,7 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
                         _ => text,
                     };
                     let _ = reply.try_send(Msg::Line(format!("{{\"wait\":{}}}", json_str(text))));
+                    *said.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
                     eprintln!("{text}");
                 };
                 // a connection made for the page's /load (the remote chosen) goes on when the page goes away (a reload)
@@ -956,7 +963,9 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
                 // the idle minutes end it. Meanwhile it counts as connected: a page reloaded comes back to it.
                 let stop_open = || (!job.load && job.cancel.load(Ordering::SeqCst)) || gone.load(Ordering::SeqCst);
                 open.store(job.load, Ordering::SeqCst);
-                match Link::open(&r, &stop_open, &mut status) {
+                let opened = Link::open(&r, &stop_open, &mut status);
+                said.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                match opened {
                     Ok(l) => {
                         ended = None;
                         eprintln!("[{}] finch {} is running there", r.name, l.version);

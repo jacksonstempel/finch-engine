@@ -1015,7 +1015,7 @@ function request(url, body, run, line) {
 function start(kind) {
   if (running) running.ctrl.abort();
   if (window.finchBird) window.finchBird.onRunStart();
-  var run = { kind: kind, ctrl: new AbortController(), visible: false, begun: Date.now(), started: 0, tick: 0, total: null, fraction: null, line: '' };
+  var run = { kind: kind, where: where(), ctrl: new AbortController(), visible: false, begun: Date.now(), started: 0, tick: 0, total: null, fraction: null, line: '' };
   running = run;
   error = '';
   busy = '';
@@ -1283,7 +1283,7 @@ function preloadRemote(model, mine, seq) {
   request('/load' + query('&model=' + encodeURIComponent(model) + deviceQuery()), null, run, function (o) {
     if (!o.wait || (seq !== preloadSeq && w !== where())) return;
     // a run pressed meanwhile waits behind this: it shows what the remote says too
-    if (running && !running.answered) { running.wait = o.wait; visible(running); refresh(); }
+    if (running && !running.answered && running.where === w) { running.wait = o.wait; visible(running); refresh(); }
     else if (busy === preloadBusy && (busy || seq === preloadSeq)) { busy = o.wait; preloadBusy = busy; refresh(); }
   }).then(function () {
     if (seq !== preloadSeq) return;

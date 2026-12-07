@@ -511,7 +511,7 @@ fn gui_on_a_remote() {
     let r = remote_here(&dir, false);
     // and `slow`: the same, after 3 s (a job waiting in a queue)
     let ini = std::fs::read_to_string(&r.0).unwrap();
-    let slow = ini.replace("[here]", "[slow]").replace("command = ", "command = sleep 3; ");
+    let slow = ini.replace("[here]", "[slow]").replace("command = ", "command = echo queued; sleep 3; ");
     std::fs::write(&r.0, format!("{ini}\n{slow}")).unwrap();
     let mut child = Command::new(finch_bin())
         .args(["gui", "--port", "0", "--no-browser"])
@@ -606,14 +606,15 @@ fn gui_on_a_remote() {
         let mut first = [0u8; 256];
         let n = s.read(&mut first).unwrap();
         assert!(String::from_utf8_lossy(&first[..n]).contains("connecting to slow"));
+        std::thread::sleep(std::time::Duration::from_millis(500)); // the remote's "queued" said meanwhile
     }
     std::thread::sleep(std::time::Duration::from_secs(1));
     let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
     assert!(info.contains("\"connected\":[\"here\",\"slow\"]"), "reloaded while connecting: {info}");
-    // a run then waits for that connection, and says so (not a bare "starting")
+    // a run then waits for that connection, and says what the remote said last (not a bare "starting")
     let req = format!("POST /predict?t={tok}&model=650m&device=cpu&on=slow&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
     let (code, body) = http_request(port, &req, fasta);
-    assert!(code == 200 && body.starts_with("{\"wait\":\"slow: waiting for an earlier request there to end\"}") && !body.contains("connecting")
+    assert!(code == 200 && body.starts_with("{\"wait\":\"waiting for slow (queued)\"}") && !body.contains("connecting")
             && body.contains("\"terms\":["), "connected while the page was away: {body}");
     // a remote that is not configured: refused
     let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=nosuch HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
