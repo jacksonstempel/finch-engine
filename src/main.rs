@@ -1486,7 +1486,7 @@ fn predict_stream(e: &Emitter, dev: &mut Device, budget: usize, delim: bool, out
                 break;
             }
             head_len += n;
-            if head_len == 1 && head[0] != 0x1f {
+            if head_len == 1 && !matches!(head[0], 0x1f | 0xFF | 0xFE) {
                 break;
             }
         }
@@ -1497,6 +1497,13 @@ fn predict_stream(e: &Emitter, dev: &mut Device, budget: usize, delim: bool, out
             .unwrap_or_else(|e| fail(&format!("-: {e}")));
         let plain = gzip::gunzip(&compressed, None).unwrap_or_else(|e| fail(&format!("-: {e}")));
         Box::new(std::io::Cursor::new(plain))
+    } else if head_len == 2 && matches!(head, [0xFF, 0xFE] | [0xFE, 0xFF]) {
+        // UTF-16 with a byte-order mark (what Windows PowerShell's `>` writes): read whole and decoded as a file is;
+        // line by line, its NUL bytes made it "not a text file"
+        let mut bytes = head.to_vec();
+        std::io::Read::read_to_end(&mut raw_stdin, &mut bytes)
+            .unwrap_or_else(|e| fail(&format!("-: {e}")));
+        Box::new(std::io::Cursor::new(seq::decode(&bytes).into_bytes()))
     } else {
         let chained = std::io::Read::chain(std::io::Cursor::new(head[..head_len].to_vec()), raw_stdin);
         Box::new(std::io::BufReader::new(chained))

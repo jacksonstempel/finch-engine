@@ -332,6 +332,21 @@ impl<R: std::io::BufRead> StreamReader<R> {
         StreamEvent::DelimEnd(res)
     }
 
+    /// The end of a request without '>' headers (`FINCH_STREAM_DELIM`: a bare sequence, UniProt or GenBank entries):
+    /// read as a file is, and answered like a FASTA request, its error as its answer.
+    fn finish_delim_text(&mut self, text: &str, window: usize) -> StreamEvent {
+        let records = match read_records(text) {
+            Ok(records) => records,
+            Err(e) => return self.failed_req(e, false),
+        };
+        for r in records {
+            if let Err(e) = self.push_cleaned(r, window) {
+                return self.failed_req(e, false);
+            }
+        }
+        self.finish_delim_req()
+    }
+
     /// Reads the next raw line (handling UTF-8 BOM, Latin-1 fallback, CRLF, and lone CR). Returns `Ok(None)` at EOF.
     fn next_line(&mut self) -> Result<Option<String>, String> {
         if let Some(line) = self.pending.pop_front() {
@@ -389,6 +404,9 @@ impl<R: std::io::BufRead> StreamReader<R> {
                 match std::mem::replace(&mut self.mode, StreamMode::Start) {
                     StreamMode::Start => return Ok(None),
                     StreamMode::NonFasta(text) => {
+                        if self.delim {
+                            return Ok(Some(self.finish_delim_text(&text, window)));
+                        }
                         for r in read_records(&text)? {
                             self.push_cleaned(r, window)?;
                         }
@@ -436,6 +454,12 @@ impl<R: std::io::BufRead> StreamReader<R> {
                     }
                 }
                 StreamMode::NonFasta(text) => {
+                    if self.delim && raw_line.trim().is_empty() {
+                        // its blank line ends this request too: without it the request was answered only at the end
+                        // of the input, and the next request's '>' header made the whole text an error that ended finch
+                        let text = std::mem::take(text);
+                        return Ok(Some(self.finish_delim_text(&text, window)));
+                    }
                     text.push_str(&raw_line);
                     text.push('\n');
                 }
@@ -871,5 +895,22 @@ mod tests {
         assert_eq!((b[0].id.as_str(), b[0].seq.as_str()), ("a", "MK"));
         assert!(StreamReader::new(Cursor::new(b"\x1f\x8b\x08\0")).next_batch(1022, 4096).unwrap_err().contains("gzip"));
         assert!(StreamReader::new(Cursor::new(b">a\nMK\0TA\n")).next_batch(1022, 4096).unwrap_err().contains("not a text file"));
+
+        // FINCH_STREAM_DELIM: a request without '>' headers is answered at its blank line, as a FASTA request is, and
+        // a request that is not a sequence gets its error without ending the stream
+        let input = "mk ta*\n\nLOCUS       NP_1   3 aa\nORIGIN\n        1 gg\n//\n\nprotein_id\tgo_id\n\n>b\nMVLSP\n\nmktay\n";
+        let mut sr = StreamReader::new(Cursor::new(input.as_bytes())).with_delim(true);
+        let mut answers = Vec::new();
+        while let Some(ev) = sr.next_event(1022, 4096).unwrap() {
+            match ev {
+                StreamEvent::DelimEnd(r) => answers.push(r.map(|v| v.into_iter().map(|r| (r.id, r.seq)).collect::<Vec<_>>())),
+                _ => panic!("only request ends expected"),
+            }
+        }
+        let ok = |id: &str, seq: &str| Ok(vec![(id.to_string(), seq.to_string())]);
+        assert_eq!(answers.len(), 5, "{answers:?}");
+        assert_eq!((&answers[0], &answers[1]), (&ok("query", "MKTA"), &ok("NP_1", "GG")));
+        assert!(answers[2].as_ref().unwrap_err().contains("not a FASTA file"));
+        assert_eq!((&answers[3], &answers[4]), (&ok("b", "MVLSP"), &ok("query", "MKTAY")));
     }
 }

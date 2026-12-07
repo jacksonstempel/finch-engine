@@ -123,6 +123,17 @@ fn cli_formats_gzip_and_info_json() {
     assert!(gz_out.status.success(), "stdin gz stderr: {}", String::from_utf8_lossy(&gz_out.stderr));
     assert_eq!(String::from_utf8(gz_out.stdout).unwrap(), tsv, "gzipped stdin output differed");
 
+    // UTF-16 with a byte-order mark (Windows PowerShell's `>`) on stdin, as a file of it reads
+    let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(fasta_text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let mut stdin_16 = Command::new(finch_bin())
+        .args(["-", "--format", "tsv", "--device", "cpu", "--top", "100000", "--model"]).arg(&model)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    stdin_16.stdin.take().unwrap().write_all(&utf16).unwrap();
+    let out_16 = stdin_16.wait_with_output().unwrap();
+    assert!(out_16.status.success(), "stdin UTF-16 stderr: {}", String::from_utf8_lossy(&out_16.stderr));
+    assert_eq!(String::from_utf8(out_16.stdout).unwrap(), tsv, "UTF-16 stdin output differed");
+
     // 3. Built-in self-test (`finch test`)
     let test_res = Command::new(finch_bin())
         .args(["test", "--device", "cpu", "--model"]).arg(&model)
