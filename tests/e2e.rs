@@ -555,6 +555,10 @@ fn gui_on_a_remote() {
     let req = format!("POST /predict?t={tok}&model=650m&device=cpu&threads=1&on=here&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
     let (code, body) = http_request(port, &req, fasta);
     assert!(code == 200 && body.contains("1 thread"), "{body}");
+    // a model the remote lacks: said as the remote's, with what installs it there (not finch download here)
+    let req = format!("POST /predict?t={tok}&model=3b&device=cpu&on=here&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
+    let (_, body) = http_request(port, &req, fasta);
+    assert!(body.contains("here has no 3B weights file (finch remote setup here --model 3b installs it)"), "{body}");
     // the page back on this computer: the remote stays connected (switching back reuses its job)
     let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=cpu HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 200);

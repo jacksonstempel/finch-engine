@@ -959,7 +959,7 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
             let result = l.request(&job.target, &job.body, &stop, &mut |reply| match reply {
                 Reply::Line(x) if x.starts_with("{\"wait\":\"loading ") => job.reply.send(Msg::Line(x.replacen("{\"wait\":\"loading ", &format!("{{\"wait\":\"{name}: loading "), 1))).is_ok(),
                 Reply::Line(x) => job.reply.send(Msg::Line(relabel(x, &name))).is_ok(),
-                Reply::Fail(code, e) => job.reply.send(Msg::Fail(code, e)).is_ok(),
+                Reply::Fail(code, e) => job.reply.send(Msg::Fail(code, crate::remote::theirs(&e, &name))).is_ok(),
             });
             quiet = Instant::now();
             match result {

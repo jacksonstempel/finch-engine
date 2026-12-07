@@ -184,6 +184,20 @@ fn section(r: &Remote) -> String {
             r.home.as_ref().map_or(String::new(), |h| format!("home = {h}\n")))
 }
 
+/// A failure finch serve reported, as said here: it speaks of itself as "this computer" and of finch download, which
+/// would mean this one; the remote's name and finch remote setup instead.
+pub fn theirs(e: &str, name: &str) -> String {
+    for m in ["650M", "3B"] {
+        if e.starts_with(&format!("no {m} weights file: finch download")) {
+            return format!("{name} has no {m} weights file (finch remote setup {name} --model {} installs it)", m.to_lowercase());
+        }
+    }
+    if e.contains("this computer") {
+        return format!("{name}: {}", e.replace("this computer", name));
+    }
+    e.to_string()
+}
+
 /// A query value, %-escaped.
 pub fn escape(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
@@ -748,7 +762,7 @@ pub(crate) fn remote_main(args: &crate::Args, name: &str, command: &str, builtin
     let result = link.request(&target, &body, &never, &mut |reply| {
         let line = match reply {
             Reply::Fail(_, e) => {
-                failure = Some(e);
+                failure = Some(theirs(&e, name));
                 return false;
             }
             Reply::Line(l) => l,
@@ -835,6 +849,12 @@ mod tests {
         // written back with the key
         assert!(section(&l[0]).ends_with("home = /proj/my finch/\n"));
         assert_eq!(parse_config(&section(&l[0])).unwrap()[0], l[0]);
+    }
+    #[test]
+    fn their_failures() {
+        assert_eq!(theirs("no 3B weights file: finch download 3b", "hpc"), "hpc has no 3B weights file (finch remote setup hpc --model 3b installs it)");
+        assert_eq!(theirs("no usable GPU (CUDA: no CUDA device on this computer)", "hpc"), "hpc: no usable GPU (CUDA: no CUDA device on hpc)");
+        assert_eq!(theirs("no protein sequences", "hpc"), "no protein sequences");
     }
     #[test]
     fn escapes() {
