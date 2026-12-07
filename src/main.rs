@@ -950,8 +950,17 @@ pub(crate) fn run_opts(
 }
 
 /// Runs the proteins through the model in input order; `emit(index, scores)` is called once per protein, in order.
+/// FINCH_FOCUS=FILE (hidden, for tests and speed checks): the attention focus is computed as the page asks for it, and
+/// written to FILE, a line per protein in the order of `seqs`: its index, a tab, the values separated by spaces.
 fn run(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, emit: &mut dyn FnMut(usize, Scores)) {
-    run_opts(m, dev, seqs, budget, false, None, emit);
+    let Some(path) = std::env::var_os("FINCH_FOCUS") else { return run_opts(m, dev, seqs, budget, false, None, emit) };
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap_or_else(|e| fail(&format!("FINCH_FOCUS: {e}"))));
+    run_opts(m, dev, seqs, budget, true, None, &mut |p, s| {
+        let values: Vec<String> = s.focus.iter().map(|v| v.to_string()).collect();
+        writeln!(file, "{p}\t{}", values.join(" ")).unwrap_or_else(|e| fail(&format!("FINCH_FOCUS: {e}")));
+        emit(p, s);
+    });
+    file.flush().unwrap_or_else(|e| fail(&format!("FINCH_FOCUS: {e}")));
 }
 
 fn sigmoid(logits: &[f32]) -> Vec<f32> {
