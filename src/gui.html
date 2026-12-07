@@ -1173,7 +1173,9 @@ function predict() {
     '&specific=' + encodeURIComponent(settings.spec) + '&focus=' + encodeURIComponent(settings.focus) + '&min=' + encodeURIComponent(settings.min) + '&top=' + encodeURIComponent(settings.top));
   request(url, body, run, function (o) {
     if (running !== run) return;
-    if (o.wait) { run.wait = o.wait; visible(run); refresh(); }
+    // a run from kept scores stays quiet through a short wait (a remote still ending the run before, whose settings
+    // were changed again at once); a long one shows after 400 ms as any
+    if (o.wait) { run.wait = o.wait; if (!run.rewrite) visible(run); refresh(); }
     if (o.total !== undefined) {
       run.answered = true;
       run.total = o.total;

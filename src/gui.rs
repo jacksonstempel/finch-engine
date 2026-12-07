@@ -807,6 +807,15 @@ struct RemoteWorker {
     jobs: Sender<RemoteJob>,
     gone: Arc<AtomicBool>, // the page left it: the thread ends its connection, also one still being made
     open: Arc<AtomicBool>, // connected now, or connecting for the page's /load
+    pending: Arc<AtomicUsize>, // requests sent to its thread and not yet answered
+}
+
+/// Counts a remote's request as answered when it goes (before its answer's end reaches the page).
+struct Answered(Arc<AtomicUsize>);
+impl Drop for Answered {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct RemoteJob {
@@ -861,14 +870,24 @@ fn remote_request(s: &mut TcpStream, req: &Request, body: Vec<u8>, length: usize
     let (tx, rx) = sync_channel(QUEUED_LINES);
     let cancel = Arc::new(AtomicBool::new(false));
     let load = req.path == "/load";
-    let job = RemoteJob { target, body, _held: held, load, reply: tx, cancel: cancel.clone() };
     let sent = {
         let mut links = info.links.lock().unwrap_or_else(|e| e.into_inner());
         if !links.iter().any(|w| w.name == name) {
-            let (gone, open) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-            links.push(RemoteWorker { name: name.to_string(), jobs: start_remote(r.clone(), gone.clone(), open.clone()), gone, open });
+            let (gone, open, pending) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+            links.push(RemoteWorker { name: name.to_string(), jobs: start_remote(r.clone(), gone.clone(), open.clone(), pending.clone()), gone, open, pending });
         }
-        links.iter().find(|w| w.name == name).unwrap().jobs.send(job).is_ok()
+        let w = links.iter().find(|w| w.name == name).unwrap();
+        // behind another request there (a run stopped that is still ending, a model loading, another tab's run): the
+        // page says so rather than a bare "starting"
+        if w.pending.fetch_add(1, Ordering::SeqCst) > 0 {
+            let _ = tx.try_send(Msg::Line(format!("{{\"wait\":{}}}", json_str(&format!("{name}: waiting for an earlier request there to end")))));
+        }
+        let job = RemoteJob { target, body, _held: held, load, reply: tx, cancel: cancel.clone() };
+        let sent = w.jobs.send(job).is_ok();
+        if !sent {
+            w.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+        sent
     };
     if !sent {
         return reject(500, "finch's remote thread stopped");
@@ -878,7 +897,7 @@ fn remote_request(s: &mut TcpStream, req: &Request, body: Vec<u8>, length: usize
 }
 
 /// A remote's thread: its jobs, one at a time, over one connection (made for the first, made again after a failure).
-fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<AtomicBool>) -> Sender<RemoteJob> {
+fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<AtomicBool>, pending: Arc<AtomicUsize>) -> Sender<RemoteJob> {
     use crate::remote::{Link, Reply};
     let (tx, rx) = channel::<RemoteJob>();
     std::thread::spawn(move || {
@@ -909,6 +928,7 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             };
+            let _answered = Answered(pending.clone()); // dropped before `job`, whose end ends the page's answer
             if gone.load(Ordering::SeqCst) {
                 let _ = job.reply.send(Msg::Fail(409, format!("{} was closed: choose it again", r.name)));
                 continue;

@@ -605,10 +605,11 @@ fn gui_on_a_remote() {
     std::thread::sleep(std::time::Duration::from_secs(1));
     let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
     assert!(info.contains("\"connected\":[\"here\",\"slow\"]"), "reloaded while connecting: {info}");
-    std::thread::sleep(std::time::Duration::from_secs(4));
+    // a run then waits for that connection, and says so (not a bare "starting")
     let req = format!("POST /predict?t={tok}&model=650m&device=cpu&on=slow&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
     let (code, body) = http_request(port, &req, fasta);
-    assert!(code == 200 && !body.contains("connecting") && body.contains("\"terms\":["), "connected while the page was away: {body}");
+    assert!(code == 200 && body.starts_with("{\"wait\":\"slow: waiting for an earlier request there to end\"}") && !body.contains("connecting")
+            && body.contains("\"terms\":["), "connected while the page was away: {body}");
     // a remote that is not configured: refused
     let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=nosuch HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 400);
