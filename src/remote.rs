@@ -753,6 +753,9 @@ pub(crate) fn remote_main(args: &crate::Args, name: &str, command: &str, builtin
     };
     let never = || false;
     let mut link = Link::open(&r, &never, &mut |s| eprintln!("{s}")).unwrap_or_else(|e| fail(&e));
+    if link.version != env!("CARGO_PKG_VERSION") {
+        eprintln!("{name} runs finch {} (finch {} here; finch remote setup {name} installs the same version there)", link.version, env!("CARGO_PKG_VERSION"));
+    }
     let ok = std::cell::Cell::new(true);
     let start = std::time::Instant::now();
     let (total, residues) = (seqs.len(), seqs.iter().map(|s| s.chars().count()).sum::<usize>());
