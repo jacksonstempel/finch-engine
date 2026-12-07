@@ -2,8 +2,10 @@
 #   push a tag v*            -> TestPyPI, and a GitHub release of the tag with the programs (taken out of the tested
 #                               wheels) and their SHA256SUMS: what finch remote setup downloads
 #   Actions > release > "Run workflow", target pypi (on a tag) -> PyPI
+# Linux and Windows publish once their own tests pass; macOS publishes its wheels and programs into the same release
+# when its jobs finish (a wait for a macOS machine never holds the others back; PyPI takes added files for a version).
 # Publishing uses PyPI's trusted publishing (no tokens): environments "testpypi" and "pypi". The GitHub release uses
-# the job's own GITHUB_TOKEN (contents: write for that job only).
+# the job's own GITHUB_TOKEN (contents: write for those jobs only).
 name: release
 
 on:
@@ -81,10 +83,10 @@ jobs:
           path: dist/*.whl
 
   test:
-    needs: [build, build-macos]
+    needs: [build]
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -93,8 +95,39 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          pattern: wheels-*
-          merge-multiple: true
+          name: wheels-linux-windows
+          path: dist
+      - name: install the wheel and use it (the tiny model, CPU)
+        shell: bash
+        run: |
+          pip install --no-index --find-links dist finch-engine
+          finch --version
+          python -m finch_engine --version
+          finch info
+          finch test --model testdata/tiny/finch-tiny.safetensors --device cpu
+          finch MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ --model testdata/tiny/finch-tiny.safetensors --device cpu --format jsonl --top 3
+          python -c "
+          import finch_engine as f
+          r = f.predict({'a': 'MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ', 'b c': 'MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF'}, model='testdata/tiny/finch-tiny.safetensors', device='cpu', top=3)
+          assert [x['id'] for x in r] == ['a', 'b c'] and all(len(x['terms']) == 3 for x in r), r
+          print('python ok', f.__version__)
+          "
+          python -m unittest discover -s tests -p "test_*.py" -v
+
+  test-macos:
+    needs: [build-macos]
+    strategy:
+      matrix:
+        os: [macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-macos
           path: dist
       - name: install the wheel and use it (the tiny model, CPU)
         shell: bash
@@ -123,12 +156,29 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: wheels-*
-          merge-multiple: true
+          name: wheels-linux-windows
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  testpypi-macos:
+    needs: [test, test-macos]
+    if: github.event_name == 'push' || inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-macos
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
 
   pypi:
     needs: test
@@ -140,10 +190,27 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: wheels-*
-          merge-multiple: true
+          name: wheels-linux-windows
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  pypi-macos:
+    needs: [test, test-macos]
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-macos
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
 
   github-release:
     needs: test
@@ -152,37 +219,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: wheels-*
-          merge-multiple: true
+          name: wheels-linux-windows
           path: dist
-      - name: the programs, out of the tested wheels (Linux glibc 2.17, Windows, macOS), and their SHA256SUMS
+      - name: the programs, out of the tested wheels (Linux glibc 2.17, Windows), and their SHA256SUMS
         run: |
-          mkdir programs
-          python3 - <<'EOF'
-          import pathlib, sys, zipfile
-          # wheel platform tag -> the program's name in the release (finch remote setup asks for these names)
-          kinds = [('manylinux', 'x86_64', 'finch-linux-x86_64'), ('win_amd64', '', 'finch-windows-x86_64.exe'),
-                   ('macosx', 'arm64', 'finch-macos-arm64'), ('macosx', 'x86_64', 'finch-macos-x86_64')]
-          wheels = sorted(pathlib.Path('dist').glob('*.whl'))
-          for tag, arch, name in kinds:
-              found = [w for w in wheels if tag in w.name and arch in w.name.split('-')[-1]]
-              if len(found) != 1:
-                  sys.exit(f'{name}: expected one wheel, found {[w.name for w in found]}')
-              with zipfile.ZipFile(found[0]) as z:
-                  inside = [m for m in z.namelist() if m.endswith(('.data/scripts/finch', '.data/scripts/finch.exe'))]
-                  if len(inside) != 1:
-                      sys.exit(f'{found[0].name}: expected one finch program, found {inside}')
-                  out = pathlib.Path('programs') / name
-                  out.write_bytes(z.read(inside[0]))
-                  out.chmod(0o755)
-              print(found[0].name, inside[0], '->', out, out.stat().st_size)
-          EOF
-          cd programs
-          sha256sum finch-* > SHA256SUMS
-          cat SHA256SUMS
-          test "$(./finch-linux-x86_64 --version)" = "finch ${GITHUB_REF_NAME#v}"
+          python3 .github/release_programs.py dist programs linux windows
+          test "$(programs/finch-linux-x86_64 --version)" = "finch ${GITHUB_REF_NAME#v}"
       - name: GitHub release (made, or its files replaced if it exists)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -195,3 +240,28 @@ jobs:
             gh release create "$TAG" programs/* --verify-tag --title "finch ${TAG#v}" \
               --notes "The finch program for each system, and SHA256SUMS. Usually installed with pip install finch-engine; on a remote computer, finch remote setup NAME installs these. Weights: finch download."
           fi
+
+  github-release-macos:
+    needs: [github-release, test-macos]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-macos
+          path: dist
+      - name: the macOS programs added to the release, and to its SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir programs
+          gh release download "$TAG" -p SHA256SUMS -D programs
+          grep -v ' finch-macos-' programs/SHA256SUMS > programs/sums || true
+          mv programs/sums programs/SHA256SUMS
+          python3 .github/release_programs.py dist programs macos
+          gh release upload "$TAG" programs/* --clobber
