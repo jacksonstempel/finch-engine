@@ -424,7 +424,9 @@ fn remote_here(dir: &std::path::Path, tty: bool) -> (PathBuf, PathBuf) {
     } else {
         // skips ssh's options and the destination, runs the rest with sh (as ssh -T DEST COMMAND)
         let p = dir.join("ssh");
-        std::fs::write(&p, "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -e|-o|-p|-i|-l|-J|-F) shift 2;; -*) shift;; *) break;; esac; done\nshift\nexec sh -c \"$*\"\n").unwrap();
+        // (its process id in ssh.pid, for a test that ends the remote as a job's time limit would)
+        std::fs::write(&p, format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -e|-o|-p|-i|-l|-J|-F) shift 2;; -*) shift;; *) break;; esac; done\nshift\necho $$ > '{}'\nexec sh -c \"$*\"\n",
+                                   dir.join("ssh.pid").display())).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
@@ -554,8 +556,18 @@ fn gui_on_a_remote() {
     assert_eq!(code, 200);
     let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
     assert!(info.contains("\"connected\":[\"here\"]"), "still connected after going local: {info}");
-    // the page closed (and not back within the grace): the connection ends
-    let (code, _) = http_request(port, &format!("POST /bye?t={tok} HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
+    // two pages open (each says its id): one closed, the other keeps the remote
+    for p in ["A", "B"] {
+        let (code, _) = http_request(port, &format!("GET /info?t={tok}&p={p} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+        assert_eq!(code, 200);
+    }
+    let (code, _) = http_request(port, &format!("POST /bye?t={tok}&p=A HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
+    assert_eq!(code, 200);
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+    assert!(info.contains("\"connected\":[\"here\"]"), "one of two pages closed: still connected: {info}");
+    // the last page closed (and not back within the grace): the connection ends
+    let (code, _) = http_request(port, &format!("POST /bye?t={tok}&p=B HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 200);
     std::thread::sleep(std::time::Duration::from_secs(12));
     let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
@@ -564,6 +576,15 @@ fn gui_on_a_remote() {
     let req = format!("POST /predict?t={tok}&model=650m&device=cpu&on=here&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
     let (code, body) = http_request(port, &req, fasta);
     assert!(code == 200 && body.contains("{\"wait\":\"connecting to here\"}") && body.contains("{\"wait\":\"here: loading 650M (cpu)\"}") && body.contains("\"terms\":["), "{body}");
+    // the remote ends between runs (a job's time limit): seen, and the next run connects anew, saying why
+    let pid = std::fs::read_to_string(dir.join("ssh.pid")).unwrap().trim().to_string();
+    let _ = Command::new("pkill").args(["-9", "-P", &pid]).status();
+    let _ = Command::new("kill").args(["-9", &pid]).status();
+    std::thread::sleep(std::time::Duration::from_secs(7));
+    let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
+    assert!(info.contains("\"connected\":[]"), "the remote ended: not connected: {info}");
+    let (code, body) = http_request(port, &req, fasta);
+    assert!(code == 200 && body.contains("{\"wait\":\"reconnecting to here (the connection had ended") && body.contains("\"terms\":["), "{body}");
     // a remote that is not configured: refused
     let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=nosuch HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 400);

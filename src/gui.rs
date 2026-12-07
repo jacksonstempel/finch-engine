@@ -161,7 +161,15 @@ struct Info {
     token: String,
     remotes: Vec<crate::remote::Remote>,
     links: std::sync::Mutex<Vec<RemoteWorker>>, // the remotes the page has used, each with its own thread
-    bye: std::sync::Mutex<Option<Instant>>,    // when the page said it was closing (and nothing came since)
+    pages: std::sync::Mutex<Pages>,
+}
+
+/// The pages open (each says its id with /info and /bye), and when the last one said it was closing (and nothing came
+/// since): a tab closed while another stays open leaves the remotes to the other.
+#[derive(Default)]
+struct Pages {
+    open: std::collections::HashSet<String>,
+    bye: Option<Instant>,
 }
 
 /// After the page says it is closing (/bye), this long without a request ends the remotes' connections and jobs; a
@@ -249,16 +257,16 @@ fn serve(argv: &[String]) -> Result<(), String> {
         token: token()?,
         remotes,
         links: std::sync::Mutex::new(Vec::new()),
-        bye: std::sync::Mutex::new(None),
+        pages: std::sync::Mutex::new(Pages::default()),
     });
     // the page closed: once the grace has passed without a request, the remotes' jobs end
     let watch = info.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
-        let mut bye = watch.bye.lock().unwrap_or_else(|e| e.into_inner());
-        if bye.is_some_and(|t| t.elapsed() >= BYE_GRACE) {
-            *bye = None;
-            drop(bye);
+        let mut pages = watch.pages.lock().unwrap_or_else(|e| e.into_inner());
+        if pages.bye.is_some_and(|t| t.elapsed() >= BYE_GRACE) {
+            pages.bye = None;
+            drop(pages);
             close_remotes(&watch, None);
         }
     });
@@ -693,8 +701,24 @@ fn handle(s: &mut TcpStream, info: &Info, jobs: &Sender<Job>) -> Result<(), Reje
     let (req, body) = read_head(s)?;
     admit(&req, info.port, &info.token)?;
     let length = req.body_length()?;
-    // the page is (still or again) open
-    *info.bye.lock().unwrap_or_else(|e| e.into_inner()) = if req.path == "/bye" { Some(Instant::now()) } else { None };
+    // the page is (still or again) open; or it closes, and the remotes' grace starts once no other page is open
+    {
+        let mut pages = info.pages.lock().unwrap_or_else(|e| e.into_inner());
+        let id = req.param("p").filter(|p| !p.is_empty() && p.len() <= 32);
+        if req.path == "/bye" {
+            if let Some(id) = id {
+                pages.open.remove(id);
+            }
+            if pages.open.is_empty() {
+                pages.bye = Some(Instant::now());
+            }
+        } else {
+            if let Some(id) = id.filter(|_| pages.open.len() < 100) {
+                pages.open.insert(id.to_string());
+            }
+            pages.bye = None;
+        }
+    }
     if req.path == "/bye" {
         return respond(s, 200, "text/plain", "").map_err(|e| Reject(500, e.to_string()));
     }
@@ -859,15 +883,27 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
     let (tx, rx) = channel::<RemoteJob>();
     std::thread::spawn(move || {
         let mut link: Option<Link> = None;
-        let mut idled = false; // the last connection ended for idle minutes: the next one says it reconnects
+        // why the last connection ended, when it was not a failure the page was told of: the next one says it
+        // reconnects, and why
+        let mut ended: Option<String> = None;
+        let mut quiet = Instant::now(); // since the last request ended
         loop {
-            let job = match rx.recv_timeout(Duration::from_secs(r.idle * 60)) {
+            // between requests: a connection that ends there (the remote's job reached its time limit, finch serve
+            // there was stopped) is seen within seconds, and the next request makes a new one
+            let job = match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(j) => j,
                 Err(RecvTimeoutError::Timeout) => {
-                    open.store(false, Ordering::SeqCst);
-                    if link.take().is_some() {
-                        idled = true;
+                    if let Some(said) = link.as_mut().and_then(Link::ended) {
+                        link = None;
+                        open.store(false, Ordering::SeqCst);
+                        eprintln!("[{}] the connection ended{}", r.name, if said.is_empty() { String::new() } else { format!(" ({said})") });
+                        ended = Some(format!("the connection had ended{}", if said.is_empty() { String::new() } else { format!(": {said}") }));
+                    }
+                    if link.is_some() && quiet.elapsed() >= Duration::from_secs(r.idle * 60) {
+                        link = None;
+                        open.store(false, Ordering::SeqCst);
                         eprintln!("[{}] connection closed after {} minute{} without a request", r.name, r.idle, if r.idle == 1 { "" } else { "s" });
+                        ended = Some(format!("closed after {} idle minute{}", r.idle, if r.idle == 1 { "" } else { "s" }));
                     }
                     continue;
                 }
@@ -878,17 +914,26 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
                 continue;
             }
             let stop = || job.cancel.load(Ordering::SeqCst) || gone.load(Ordering::SeqCst);
+            // a connection that ended since the last look (just now) is made anew, as one that ended before
+            if let Some(said) = link.as_mut().and_then(Link::ended) {
+                link = None;
+                open.store(false, Ordering::SeqCst);
+                ended = Some(format!("the connection had ended{}", if said.is_empty() { String::new() } else { format!(": {said}") }));
+            }
             if link.is_none() {
                 let reply = job.reply.clone();
-                let again = format!("reconnecting to {} (closed after {} idle minute{}; a new job there)", r.name, r.idle, if r.idle == 1 { "" } else { "s" });
+                let again = ended.as_ref().map(|why| format!("reconnecting to {} ({why}; a new job there)", r.name));
                 let mut status = |text: &str| {
-                    let text = if idled && text.starts_with("connecting to ") { again.as_str() } else { text };
+                    let text = match &again {
+                        Some(a) if text.starts_with("connecting to ") => a.as_str(),
+                        _ => text,
+                    };
                     let _ = reply.try_send(Msg::Line(format!("{{\"wait\":{}}}", json_str(text))));
                     eprintln!("{text}");
                 };
                 match Link::open(&r, &stop, &mut status) {
                     Ok(l) => {
-                        idled = false;
+                        ended = None;
                         eprintln!("[{}] finch {} is running there", r.name, l.version);
                         link = Some(l);
                         open.store(true, Ordering::SeqCst);
@@ -910,6 +955,7 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
                 Reply::Line(x) => job.reply.send(Msg::Line(relabel(x, &name))).is_ok(),
                 Reply::Fail(code, e) => job.reply.send(Msg::Fail(code, e)).is_ok(),
             });
+            quiet = Instant::now();
             match result {
                 Ok(()) if job.load => drop(job.reply.send(Msg::Line("{\"done\":true}".into()))),
                 Ok(()) => {}

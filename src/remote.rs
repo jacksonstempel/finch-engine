@@ -335,6 +335,34 @@ impl Link {
         if last.is_empty() { format!("{}: {what}", self.remote.name) } else { format!("{}: {what} ({last}{hint})", self.remote.name) }
     }
 
+    /// Whether the connection is still there between requests: what came meanwhile is read (the remote's messages
+    /// kept for a failure's message); None if it is, else the last thing the remote or ssh said (perhaps nothing), as
+    /// when the remote's job reached its time limit.
+    pub fn ended(&mut self) -> Option<String> {
+        loop {
+            match self.lines.try_recv() {
+                Ok(Got::Line(l)) => {
+                    let text = l.trim_start_matches('\u{0}');
+                    let text = match text.starts_with('{').then(|| Json::parse(text).ok()).flatten() {
+                        Some(j) => j.get("log").and_then(Json::str).unwrap_or("").to_string(),
+                        None => text.to_string(),
+                    };
+                    if !text.trim().is_empty() {
+                        remember(&self.said, &text);
+                        eprintln!("[{}] {}", self.remote.name, text.trim());
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Ok(Got::Closed) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+        Some(said.iter().rev().find(|l| !l.starts_with("Connection to ") && !l.contains("Warning: Permanently added"))
+            .map_or(String::new(), |l| l.trim_end_matches('.').to_string()))
+    }
+
     /// Sends a request and passes on its answer's lines until it ends. `each` returns false when nobody wants the
     /// rest: the request is stopped. `stop` stops it too.
     pub fn request(&mut self, target: &str, body: &[u8], stop: &dyn Fn() -> bool, each: &mut dyn FnMut(Reply) -> bool) -> Result<(), String> {

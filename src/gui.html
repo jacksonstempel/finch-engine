@@ -389,6 +389,8 @@ var remoteHw = {};       // per remote: what its finch serve said it has ({cpus,
 var threadsAt = '';      // whose CPU threads the box shows: '' this computer, else a remote's name
 var threadsOf = {};      // the box's value for each place, kept when the page switches between them
 var here = null;         // this computer's models and GPU (/info): the switches as they are for it
+var pageId = Math.random().toString(36).slice(2, 12); // this page among others open (/info, /bye): finch ends the
+                         // remotes' jobs when the last page closes, not when one of two tabs does
 var mode = 'predict';    // what RUN runs: predict, info, test or bench. One mode, which the run row shows, a command
                          // typed as the whole input sets, and the line beside RUN names (see setMode)
 
@@ -1478,7 +1480,7 @@ $('find').addEventListener('input', findChanged);
 $('find').addEventListener('keydown', function (e) { if (e.key === 'Escape' && this.value) { this.value = ''; findChanged(); } });
 // the page closing: finch ends the remotes' jobs unless the page is back soon (a reload)
 window.addEventListener('pagehide', function () {
-  if (navigator.sendBeacon) navigator.sendBeacon('/bye' + query(''), '');
+  if (navigator.sendBeacon) navigator.sendBeacon('/bye' + query('&p=' + pageId), '');
 });
 $('more1').addEventListener('click', function () { drawMore(PAGE); });
 $('more2').addEventListener('click', function () { drawMore(10 * PAGE); });
@@ -1554,7 +1556,7 @@ function pickCards(v) {
 }
 
 // which models and devices this computer has, and the ones finch was started with
-fetch('/info' + query('')).then(function (r) { return r.json(); }).then(function (info) {
+fetch('/info' + query('&p=' + pageId)).then(function (r) { return r.json(); }).then(function (info) {
   var k, el, label, input, span;
   for (k = 0; k < info.models.length; k++) {
     el = document.querySelector('input[name="model"][value="' + info.models[k].name + '"]');
