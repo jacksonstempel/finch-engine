@@ -299,13 +299,28 @@ function barWidth(score) {
   return Math.max(0, Math.min(100, Math.round(parseFloat(score) * 100))) + '%';
 }
 
-// a residue's attention weight (times the protein's average) as a shading band: 0 below 1.6x, then 1 to 7 from 1.6, 3,
-// 10, 30, 100, 300 and 1000x (two bands to an order of magnitude, so 10x, 100x and 1000x look different)
-var FOCUS_BANDS = [1.6, 3, 10, 30, 100, 300, 1000];
-function focusBand(fold) {
+// The shading bands of a protein's attention weights (times its average): where each of the seven starts, evenly
+// spaced on a log scale from 1.6x up to the protein's peak. The weights scale with the protein's length (one residue
+// can reach at most the length), so fixed bands would leave a short protein pale; the top is never put below 30x, so
+// a protein with fairly even attention stays pale instead of being stretched to the deepest shade.
+var FOCUS_MIN = 1.6, FOCUS_TOP_FLOOR = 30, FOCUS_BANDS = 7;
+function focusEdges(weights) {
+  var top = FOCUS_TOP_FLOOR, i, edges = [];
+  for (i = 0; i < weights.length; i++) if (weights[i] > top) top = weights[i];
+  for (i = 0; i < FOCUS_BANDS; i++) edges.push(FOCUS_MIN * Math.pow(top / FOCUS_MIN, i / FOCUS_BANDS));
+  return edges;
+}
+
+// a weight's band: 0 below the first edge, else 1 to 7
+function focusBand(fold, edges) {
   var k = 0;
-  while (k < FOCUS_BANDS.length && fold >= FOCUS_BANDS[k]) k++;
+  while (k < edges.length && fold >= edges[k]) k++;
   return k;
+}
+
+// an edge as the key shows it: 1.6, 2.4, 15, 450, 1.4k
+function edgeLabel(x) {
+  return x >= 1000 ? (Math.round(x / 100) / 10) + 'k' : x >= 10 ? String(Math.round(x)) : String(Math.round(x * 10) / 10);
 }
 
 function quickGoUrl(id) {
@@ -575,15 +590,16 @@ function renderProtein(p) {
     foot.className = 'seq-foot';
     var footInfo = document.createElement('span');
     footInfo.textContent = hasFocus ? 'composite per-residue attention weights' : 'sequence';
+    var edges = hasFocus ? focusEdges(p.focus) : null;
     if (hasFocus) {
-      // the key: each band's colour, labelled with where it starts (times the average)
+      // the key: each band's colour, labelled with where it starts (times the average) for this protein
       var key = document.createElement('span'), chip, kb;
       key.className = 'key';
-      key.title = 'times the average weight';
-      for (kb = 0; kb < FOCUS_BANDS.length; kb++) {
+      key.title = 'times the average weight; the bands run from 1.6x to this protein\'s peak (at least 30x)';
+      for (kb = 0; kb < edges.length; kb++) {
         chip = document.createElement('i');
         chip.className = 'f' + (kb + 1);
-        chip.textContent = FOCUS_BANDS[kb] >= 1000 ? '1k\u00d7' : String(FOCUS_BANDS[kb]);
+        chip.textContent = edgeLabel(edges[kb]) + (kb === edges.length - 1 ? '\u00d7' : '');
         key.appendChild(chip);
       }
       footInfo.appendChild(key);
@@ -643,7 +659,7 @@ function renderProtein(p) {
       for (i = start; i < end; i++) {
         sp = document.createElement('span');
         sp.textContent = p.seq.charAt(i);
-        band = hasFocus ? focusBand(p.focus[i]) : 0;
+        band = hasFocus ? focusBand(p.focus[i], edges) : 0;
         sp.className = band ? 'res lit f' + band : 'res dim';
         bindHover(sp, i);
         chars.appendChild(sp);
