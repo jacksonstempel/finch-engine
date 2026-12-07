@@ -95,6 +95,7 @@ fn look_script(dir: &str, url: &str) -> String {
 case $d in "~") d=$HOME ;; "~/"*) d=$HOME/${{d#"~/"}} ;; /*) ;; *) d=$HOME/$d ;; esac
 echo "finch:uname=$(uname -sm)"
 echo "finch:dir=$d"
+echo "finch:home=$HOME"
 if [ -e "$d/finch" ]; then echo "finch:installed=$("$d/finch" --version 2>&1 | head -n 1)"; fi
 for f in "$d"/finch*.safetensors; do if [ -f "$f" ]; then echo "finch:weights=$(wc -c < "$f" | tr -d ' ') ${{f##*/}}"; fi; done
 p=$d; while [ ! -d "$p" ]; do p=$(dirname "$p"); done
@@ -284,6 +285,7 @@ fn send(to: &mut impl Write, path: &Path, bytes: u64) -> std::io::Result<()> {
 struct Look {
     uname: String,
     dir: String,                 // the folder, from /
+    home: String,                // the home folder there
     installed: Option<String>,   // what DIR/finch --version said
     weights: Vec<(u64, String)>, // finch*.safetensors in the folder
     writable: bool,              // the folder, or the nearest one above it that exists
@@ -302,6 +304,7 @@ fn read_look(answers: &[(String, String)]) -> Look {
         match k.as_str() {
             "uname" => l.uname = v.trim().to_string(),
             "dir" => l.dir = v.clone(),
+            "home" => l.home = v.clone(),
             "installed" => l.installed = Some(v.trim().to_string()),
             "weights" => l.weights.extend(v.split_once(' ').and_then(|(n, f)| Some((n.parse().ok()?, f.to_string())))),
             "writable" => l.writable = true,
@@ -362,15 +365,6 @@ fn set_home(text: &str, name: &str, dir: &str) -> String {
     out.join("\n") + "\n"
 }
 
-/// A question at the terminal; the answer, trimmed ("" at the end of the input).
-fn ask(q: &str) -> String {
-    eprint!("{q}");
-    let _ = std::io::stderr().flush();
-    let mut a = String::new();
-    let _ = std::io::stdin().read_line(&mut a);
-    a.trim().to_string()
-}
-
 /// Downloads `url` into `to` on this computer (curl, as finch download does; Windows has curl.exe).
 fn fetch_here(url: &str, to: &Path) -> Result<(), String> {
     let mut curl = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
@@ -392,27 +386,125 @@ fn weights_here(file: &str, bytes: u64) -> Option<PathBuf> {
     crate::download::model_dirs().into_iter().map(|d| d.join(file)).find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == bytes))
 }
 
+/// The end of the input at a question (or a refused plan): nothing was changed.
+fn stopped() -> ! {
+    crate::fail("stopped: nothing changed")
+}
+
+/// A question at the terminal, its default in brackets (Enter takes it); None at the end of the input.
+fn ask(q: &str, default: &str) -> Option<String> {
+    if default.is_empty() { eprint!("{q}: ") } else { eprint!("{q} [{default}]: ") }
+    let _ = std::io::stderr().flush();
+    let mut a = String::new();
+    match std::io::stdin().read_line(&mut a) {
+        Ok(0) | Err(_) => {
+            eprintln!();
+            None
+        }
+        Ok(_) => Some(if a.trim().is_empty() { default.to_string() } else { a.trim().to_string() }),
+    }
+}
+
+/// A yes-or-no question; None at the end of the input.
+fn yes_no(q: &str, default: bool) -> Option<bool> {
+    loop {
+        let a = ask(q, if default { "Y/n" } else { "y/N" })?.to_lowercase();
+        match a.as_str() {
+            "y/n" => return Some(default),
+            "y" | "yes" => return Some(true),
+            "n" | "no" => return Some(false),
+            _ => eprintln!("  y or n, please"),
+        }
+    }
+}
+
+/// A folder as the user may give it: from / or from the home folder (~), and nothing remotes.ini cannot keep.
+fn full_dir(d: &str) -> bool {
+    dir_ok(d) && (d.starts_with('/') || d == "~" || d.starts_with("~/"))
+}
+
+/// What is wrong with the folder the look found, if anything (the user may choose another).
+fn folder_problem(look: &Look) -> Option<String> {
+    if !remote::home_ok(&look.dir) {
+        Some(format!("{}: a folder without ' or \\, please", look.dir))
+    } else if !look.writable {
+        Some(format!("{}: cannot be written (nor made) there", look.dir))
+    } else {
+        None
+    }
+}
+
+/// The folder question, asked until the answer is a folder finch can use; returns its look.
+fn choose_folder(r: &Remote, mut look: Look, url: &str) -> Look {
+    let mut answer = look.dir.clone();
+    loop {
+        let free = look.free.map_or(String::new(), |f| format!(" ({} free)", size(f)));
+        let a = ask(&format!("Folder on {} for finch and its weights{free}", r.name), &look.dir).unwrap_or_else(|| stopped());
+        if !full_dir(&a) {
+            eprintln!("  a full path, please (/... or ~/...), without ' or \\");
+            continue;
+        }
+        if a != answer && a != look.dir {
+            answer = a;
+            look = look_at(r, &answer, url);
+        }
+        if let Some(p) = folder_problem(&look) {
+            eprintln!("  {p}: choose another");
+            continue;
+        }
+        let home = look.home.trim_end_matches('/');
+        let in_home = !home.is_empty() && (look.dir == home || look.dir.starts_with(&format!("{home}/")));
+        if in_home && look.free.is_some_and(|f| f < 10_000_000_000) {
+            eprintln!("  this is in your home folder, with {} free (and home folders often have a small quota)", size(look.free.unwrap()));
+            if !yes_no("  Use it anyway?", false).unwrap_or_else(|| stopped()) {
+                continue;
+            }
+        }
+        return look;
+    }
+}
+
+/// The weights question: a numbered choice, those in the folder already marked.
+fn choose_models(look: &Look) -> Vec<&'static str> {
+    let m = &crate::download::MODELS;
+    let mark = |k: usize| if look.weights.iter().any(|w| w.1 == m[k].1 && w.0 == m[k].2) { "  (installed)" } else { "" };
+    eprintln!("Weights to install there:");
+    eprintln!("  1) 650M  {}{}", size(m[0].2), mark(0));
+    eprintln!("  2) 3B    {}{}", size(m[1].2), mark(1));
+    eprintln!("  3) both  {}", size(m[0].2 + m[1].2));
+    eprintln!("  4) none");
+    loop {
+        match ask("Choice", "1").unwrap_or_else(|| stopped()).to_lowercase().as_str() {
+            "1" | "650m" => return vec!["650m"],
+            "2" | "3b" => return vec!["3b"],
+            "3" | "both" | "all" => return vec!["650m", "3b"],
+            "4" | "none" => return vec![],
+            _ => eprintln!("  1, 2, 3 or 4, please"),
+        }
+    }
+}
+
 pub fn main(argv: &[String]) {
     let fail = |m: &str| -> ! { crate::fail(m) };
-    let (mut name, mut dir, mut yes, mut copy, mut test) = (None::<String>, None::<String>, false, false, true);
-    let mut models: Vec<&str> = vec!["650m"];
+    let (mut name, mut dir, mut yes, mut copy, mut test) = (None::<String>, None::<String>, false, false, None::<bool>);
+    let mut models: Option<Vec<&str>> = None;
     let mut file: Option<PathBuf> = None;
     let mut it = argv.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().unwrap_or_else(|| fail(&format!("{a} needs a value")));
         match a.as_str() {
             "--dir" => dir = Some(value()),
-            "--model" => models = match value().to_lowercase().as_str() {
+            "--model" => models = Some(match value().to_lowercase().as_str() {
                 "650m" => vec!["650m"],
                 "3b" => vec!["3b"],
-                "all" => vec!["650m", "3b"],
+                "all" | "both" => vec!["650m", "3b"],
                 "none" => vec![],
                 m => fail(&format!("--model {m}: 650m, 3b, all or none")),
-            },
+            }),
             "--weights" => file = Some(PathBuf::from(value())),
             "--yes" | "-y" => yes = true,
             "--copy" => copy = true,
-            "--no-test" => test = false,
+            "--no-test" => test = Some(false),
             "-h" | "--help" => {
                 println!("{}", remote::REMOTE_HELP);
                 return;
@@ -426,11 +518,16 @@ pub fn main(argv: &[String]) {
     let path = remote::config_path().unwrap_or_else(|| fail("no folder for remotes.ini: set FINCH_HOME"));
     let r = remote::load().unwrap_or_else(|e| fail(&e)).into_iter().find(|r| r.name == name)
         .unwrap_or_else(|| fail(&format!("no remote {name} (finch remote list); first: finch remote add {name} DESTINATION [COMMAND]")));
-    if let Some(d) = dir.as_deref().filter(|d| !dir_ok(d)) {
-        fail(&format!("--dir {d}: a folder without ' or \\"));
+    if let Some(d) = dir.as_deref().filter(|d| !full_dir(d)) {
+        fail(&format!("--dir {d}: a full path (/... or ~/...) without ' or \\"));
     }
-    if !yes && !std::io::stdin().is_terminal() {
-        fail("finch remote setup asks before it changes anything there: not at a terminal, add --yes");
+    // without a terminal, every answer that has no default must be given
+    let tty = std::io::stdin().is_terminal();
+    if !tty && dir.is_none() && r.home.is_none() {
+        fail("not at a terminal: give the folder on the remote with --dir (e.g. --dir /project/me/finch)");
+    }
+    if !tty && !yes {
+        fail("not at a terminal: add --yes to go ahead without the final question");
     }
     // the weights file to send, if one was given
     let given = file.map(|f| {
@@ -443,42 +540,73 @@ pub fn main(argv: &[String]) {
     });
     let url = release_url();
 
-    // look
+    // the questions: the folder, the weights (again with another folder when that one has too little space)
     eprintln!("looking at {} (ssh {}) ...", r.name, r.ssh);
-    let mut look = look_at(&r, dir.as_deref().or(r.home.as_deref()).unwrap_or(DEFAULT_DIR), &url);
-    if dir.is_none() && r.home.is_none() && !yes {
-        eprintln!("finch's folder on {}: the program ({}) and the weights ({} for 650m, {} for 3b)", r.name, size(PROGRAM_BYTES),
-                  size(crate::download::MODELS[0].2), size(crate::download::MODELS[1].2));
-        eprintln!("(home folders on clusters are often small: project storage is a better place; --dir chooses it next time)");
-        let free = look.free.map_or(String::new(), |f| format!(", {} free", size(f)));
-        let a = ask(&format!("folder there [{}{free}]: ", look.dir));
-        if !a.is_empty() {
-            if !dir_ok(&a) {
-                fail(&format!("{a}: a folder without ' or \\"));
-            }
-            look = look_at(&r, &a, &url);
-        }
-    }
-    let d = look.dir.trim_end_matches('/').to_string();
-    let d = if d.is_empty() { "/".to_string() } else { d };
+    let start = dir.clone().or(r.home.clone()).unwrap_or_else(|| DEFAULT_DIR.to_string());
+    let mut look = look_at(&r, &start, &url);
     let Some(asset) = asset_for(&look.uname) else {
         fail(&format!("{} is {}: finch has programs for Linux x86_64 and macOS (arm64, x86_64) only", r.name, look.uname))
     };
-    if !remote::home_ok(&d) {
-        fail(&format!("{d}: a folder without ' or \\, please (--dir)"));
-    }
-    if !look.writable {
-        fail(&format!("{}: {d} cannot be written there (nor made): choose another folder with --dir", r.name));
-    }
     if !look.sha {
         fail(&format!("{} has neither sha256sum nor shasum, which finch needs to check what it installs", r.name));
     }
+    let ask_dir = dir.is_none() && tty;
     let online = look.offline.is_none() && look.fetch.is_some(); // it has the release
     let reach = online || look.answered; // it can download (the weights from Hugging Face)
-
-    // the plan: the program
     let want = format!("finch {VERSION}");
-    let have_program = look.installed.as_deref() == Some(want.as_str());
+    let (d, have_program, gets) = loop {
+        if ask_dir {
+            look = choose_folder(&r, look, &url);
+        } else if let Some(p) = folder_problem(&look) {
+            fail(&format!("{}: {p}: choose another folder with --dir", r.name));
+        }
+        let d = look.dir.trim_end_matches('/').to_string();
+        let d = if d.is_empty() { "/".to_string() } else { d };
+        let chosen = match (&models, &given) {
+            (Some(m), _) => m.clone(),
+            (None, None) if tty => choose_models(&look),
+            _ => vec!["650m"],
+        };
+        let have_program = look.installed.as_deref() == Some(want.as_str());
+        let mut gets: Vec<(String, u64, Get)> = Vec::new();
+        let there = |file: &str, bytes: u64| look.weights.iter().any(|w| w.1 == file && w.0 == bytes);
+        if let Some((f, n, bytes)) = &given {
+            gets.push((n.clone(), *bytes, if there(n, *bytes) { Get::There } else { Get::Send(f.clone()) }));
+        } else {
+            for m in &chosen {
+                let (_, file, bytes, _) = *crate::download::MODELS.iter().find(|x| x.0 == *m).unwrap();
+                let get = if there(file, bytes) {
+                    Get::There
+                } else {
+                    match (weights_here(file, bytes), reach) {
+                        (Some(p), false) => Get::Send(p),
+                        (Some(p), true) if copy => Get::Send(p),
+                        (_, true) => Get::Download,
+                        (None, false) => Get::Missing,
+                    }
+                };
+                gets.push((file.to_string(), bytes, get));
+            }
+        }
+        let new_bytes: u64 = if have_program { 0 } else { PROGRAM_BYTES }
+            + gets.iter().filter(|g| matches!(g.2, Get::Download | Get::Send(_))).map(|g| g.1).sum::<u64>();
+        match look.free.filter(|&f| new_bytes > 0 && f < new_bytes + 50_000_000) {
+            Some(free) if ask_dir => eprintln!("  {d} has {} free, and that needs {}: choose another folder", size(free), size(new_bytes)),
+            Some(free) => fail(&format!("{}: {d} has {} free, and finch needs {}: choose another folder with --dir", r.name, size(free), size(new_bytes))),
+            None => break (d, have_program, gets),
+        }
+    };
+    let nothing = have_program && gets.iter().all(|g| g.2 == Get::There);
+    // no internet there: send from here instead? (asked only when something would be sent)
+    let sends = !have_program && !online || gets.iter().any(|g| matches!(g.2, Get::Send(_)) && !copy);
+    if !online && !copy && sends && tty {
+        let why = look.offline.as_deref().unwrap_or("no curl or wget");
+        let what = if gets.iter().any(|g| matches!(g.2, Get::Send(_))) { "the program and this computer's weights" } else { "the program" };
+        eprintln!("{} cannot download finch's release ({why}).", r.name);
+        if !yes_no(&format!("Send {what} from this computer over ssh instead?"), true).unwrap_or_else(|| stopped()) {
+            stopped();
+        }
+    }
     let program_there = online && !copy;
     let tmp = std::env::temp_dir().join(format!("finch-setup-{}", std::process::id()));
     let mut sum = String::new();
@@ -501,37 +629,10 @@ pub fn main(argv: &[String]) {
         sum = sums.iter().find(|s| s.1 == asset).map(|s| s.0.clone())
             .unwrap_or_else(|| fail(&format!("{url}/SHA256SUMS lists no {asset}: no program of finch {VERSION} for {}", look.uname)));
     }
-    // the weights
-    let mut gets: Vec<(String, u64, Get)> = Vec::new();
-    let there = |file: &str, bytes: u64| look.weights.iter().any(|w| w.1 == file && w.0 == bytes);
-    if let Some((f, n, bytes)) = &given {
-        gets.push((n.clone(), *bytes, if there(n, *bytes) { Get::There } else { Get::Send(f.clone()) }));
-    } else {
-        for m in &models {
-            let (_, file, bytes, _) = *crate::download::MODELS.iter().find(|x| x.0 == *m).unwrap();
-            let get = if there(file, bytes) {
-                Get::There
-            } else {
-                match (weights_here(file, bytes), reach) {
-                    (Some(p), false) => Get::Send(p),
-                    (Some(p), true) if copy => Get::Send(p),
-                    (_, true) => Get::Download,
-                    (None, false) => Get::Missing,
-                }
-            };
-            gets.push((file.to_string(), bytes, get));
-        }
-    }
-    let new_bytes: u64 = if have_program { 0 } else { PROGRAM_BYTES }
-        + gets.iter().filter(|g| matches!(g.2, Get::Download | Get::Send(_))).map(|g| g.1).sum::<u64>();
-    if let Some(free) = look.free.filter(|&f| new_bytes > 0 && f < new_bytes + 50_000_000) {
-        fail(&format!("{}: {d} has {} free, and finch needs {}: choose another folder with --dir", r.name, size(free), size(new_bytes)));
-    }
-    let nothing = have_program && gets.iter().all(|g| g.2 == Get::There);
 
-    // shown, and asked
+    // the plan, and the last question
     let fetch = look.fetch.as_deref().unwrap_or("no curl or wget");
-    eprintln!("finch remote setup {}:", r.name);
+    eprintln!("The plan for {}:", r.name);
     eprintln!("  computer  {} (ssh {}): {}, {}{}", r.name, r.ssh, look.uname, fetch,
               if online {
                   ", reaches the release".to_string()
@@ -558,20 +659,14 @@ pub fn main(argv: &[String]) {
         eprintln!("  weights   {file} ({}): {how}", size(*bytes));
     }
     if gets.is_empty() {
-        eprintln!("  weights   none (--model none)");
+        eprintln!("  weights   none");
     }
     let mut with = r.clone();
     with.home = Some(d.clone());
     eprintln!("  remote    home = {d} in {}: the command runs {}", path.display(), remote::command_line(&with));
-    if test {
-        eprintln!("  then      finch remote test {} (starts the command)", r.name);
-    }
-    if !yes && !nothing {
-        let a = ask("go ahead? [Y/n] ").to_lowercase();
-        if !(a.is_empty() || a == "y" || a == "yes") {
-            let _ = std::fs::remove_dir_all(&tmp);
-            fail("nothing changed");
-        }
+    if !yes && !nothing && !yes_no("Go ahead?", true).unwrap_or(false) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        stopped();
     }
 
     // the program
@@ -638,6 +733,8 @@ pub fn main(argv: &[String]) {
         fail(&format!("{} cannot download (no internet there?), and {file} is not on this computer: download it here (finch download), then run finch remote setup {} again",
                       r.name, r.name));
     }
+    // the test: asked at a terminal (it starts the command: on a cluster, a job that may wait in the queue)
+    let test = test.unwrap_or_else(|| !tty || yes_no("Run a test now? (it starts the command there; a cluster job may wait in the queue)", true).unwrap_or(false));
     if !test {
         println!("set up; try it: finch remote test {}", r.name);
         return;

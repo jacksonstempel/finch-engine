@@ -43,11 +43,11 @@ the input and the results stay with you. Say once how to start it there, and let
 
 ```
 finch remote add cluster login.example.edu "srun --gres=gpu:1 --time=2:00:00 finch serve"
-finch remote setup cluster --dir /project/me/finch
+finch remote setup cluster
 ```
 
-`setup` shows its plan, puts finch and its weights into that folder (project storage is better than a small home
-folder) and tests it. The destination is what you give `ssh` (a host from `~/.ssh/config` works; it must work
+`setup` asks where to put finch there (project storage is better than a small home folder) and which weights,
+shows its plan, installs them and tests it. The destination is what you give `ssh` (a host from `~/.ssh/config` works; it must work
 without a password); the command is how that computer starts `finch serve`: just `finch serve` on a workstation,
 through the scheduler on a cluster. Then `finch proteins.fasta -o results.tsv --on cluster`,
 `predict(..., on="cluster")` from Python, or pick `cluster` under "computer" in `finch gui`. The connection, and the

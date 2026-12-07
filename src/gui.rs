@@ -1549,7 +1549,9 @@ impl Worker {
         let (seconds, (_, dev, opened)) = (l.seconds, l.device.as_mut().unwrap());
         let (m, startup) = (&l.model, seconds + *opened);
         let title = if tool == "test" { "test" } else { "benchmark" };
-        if reply.send(Msg::Line(head(title, &format!("{} on {}", MODELS[slot], dev.name)))).is_err() {
+        // the model by its slot's name (650M, 3B), or by its own when another file is in that slot (--model FILE)
+        let label = if m.name.to_lowercase().contains(&MODELS[slot].to_lowercase()) { MODELS[slot].to_string() } else { m.name.clone() };
+        if reply.send(Msg::Line(head(title, &format!("{label} on {}", dev.name)))).is_err() {
             return;
         }
         let _stop = StopGuard::new(cancel.clone());

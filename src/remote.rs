@@ -505,19 +505,20 @@ ssh DESTINATION must work without a password (a key). The connection ends when f
 killed), when the page goes back to this computer, or after 15 idle minutes; with a scheduler, the job ends with it,
 also one still queued.
 
-finch remote setup: run it on your computer; the remote needs only ssh and sh (and curl or wget for downloads).
-  --dir DIR           the folder there for the program and the weights (asked, else ~/.local/share/finch; on a
-                      cluster, project storage is the better place: the weights are 0.7 GB, 2.9 GB more for 3b)
+finch remote setup: run it on your computer, at a terminal: it asks for the folder there (on a cluster, project
+storage rather than a small home folder), the weights, and, if the remote has no internet, whether to send the files
+from here; it shows the plan, asks to go ahead, then offers to run finch remote test. The remote needs only ssh and sh
+(and curl or wget for downloads). Each answer can be given instead (for scripts; a given one is not asked):
+  --dir DIR           the folder there (needed when not at a terminal, unless set up before)
   --model M           the weights: 650m (default), 3b, all, or none
-  --copy              download here and send the files over ssh (also what happens when the remote has no internet;
-                      the weights are sent if this computer has them)
-  --weights FILE      send this finch*.safetensors file instead of downloading weights
-  --yes               no questions (the plan is still shown; the folder: --dir, else as before, else the default)
-  --no-test           do not run finch remote test at the end (which starts the command: a job on a cluster)
-It shows its plan first. Running it again finds what is there: it only fills in what is missing, or updates a finch
-of another version. It then writes home = DIR into the remote's section, so a bare finch before serve in the command
-means DIR/finch (on every scheduler: the full path is put in the command). FINCH_RELEASE_URL: a folder with the
-programs and SHA256SUMS to use instead of GitHub's release (a mirror).
+  --copy              download here and send the files over ssh
+  --weights FILE      send this finch*.safetensors file instead of the weights above
+  --yes               go ahead without the last question (it never chooses the folder)
+  --no-test           no test at the end (the test starts the command: on a cluster, a job)
+Running it again finds what is there: it only fills in what is missing, or replaces a finch of another version. It
+writes home = DIR into the remote's section, so a bare finch before serve in the command means DIR/finch (on every
+scheduler: the full path is put in the command). FINCH_RELEASE_URL: a folder with the programs and SHA256SUMS to use
+instead of GitHub's release (a mirror).
 
 In the file (finch remote list shows where), a remote may also say:
   idle = MINUTES      without a request before the connection ends (default 15)

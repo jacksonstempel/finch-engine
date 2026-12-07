@@ -702,3 +702,51 @@ fn remote_setup_installs_updates_and_refuses() {
     assert!(!ok && err.contains("--yes"), "{err}");
     let _ = std::fs::remove_dir_all(&w.dir);
 }
+
+/// finch remote setup at a terminal: each PROMPT=ANSWER typed when PROMPT shows (tests/pty_answers.py); (ok, all it wrote).
+#[cfg(unix)]
+fn setup_asked(w: &SetupWorld, ssh: &str, answers: &[String], args: &[&str]) -> (bool, String) {
+    let o = Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pty_answers.py")).args(answers).arg("--")
+        .arg(finch_bin()).args(["remote", "setup"]).args(args)
+        .env("FINCH_REMOTES", &w.ini).env("FINCH_SSH", w.dir.join(ssh))
+        .env("FINCH_RELEASE_URL", format!("file://{}", w.rel.display())).env("FINCH_HOME", w.dir.join("home"))
+        .stdin(Stdio::null()).output().unwrap();
+    (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_setup_asks() {
+    if !python3() {
+        eprintln!("python3 not found: the questions at a terminal are not tested");
+        return;
+    }
+    let w = setup_world("setup-ask");
+    let ini = std::fs::read_to_string(&w.ini).unwrap();
+    let inst = w.dir.join("asked dir");
+    let i = inst.to_str().unwrap().to_string();
+    let tiny = tiny_model().to_str().unwrap().to_string();
+    let a = |p: &str, x: &str| format!("{p}={x}");
+
+    // not at a terminal, no folder known: refused, naming --dir (--yes does not choose a folder)
+    let (ok, _, err) = finch_in(&w, "ssh", &["remote", "setup", "cl", "--yes"]);
+    assert!(!ok && err.contains("--dir"), "{err}");
+    // the end of the input at a question, or no to the plan: nothing changed
+    let (ok, out) = setup_asked(&w, "ssh", &[a("Folder on", "^D")], &["cl"]);
+    assert!(!ok && out.contains("nothing changed"), "{out}");
+    let (ok, out) = setup_asked(&w, "ssh", &[a("Folder on", "relative"), a("Folder on", &i), a("Choice", "9"), a("Choice", "4"), a("Go ahead", "n")], &["cl"]);
+    assert!(!ok && out.contains("a full path") && out.contains("1, 2, 3 or 4") && out.contains("nothing changed"), "{out}");
+    assert!(!inst.exists());
+    assert_eq!(std::fs::read_to_string(&w.ini).unwrap(), ini);
+
+    // no internet there: asked whether to send from here; then installed, tested, and used
+    let (ok, out) = setup_asked(&w, "ssh-offline", &[a("Folder on", &i), a("Send the program", ""), a("Go ahead", ""), a("Run a test", "y")],
+                                &["cl", "--weights", &tiny]);
+    assert!(ok && out.contains("cannot download") && out.contains("downloaded here and sent") && out.contains("all good"), "{out}");
+    assert_eq!(std::fs::read(inst.join("finch")).unwrap(), std::fs::read(finch_bin()).unwrap());
+    assert!(std::fs::read_to_string(&w.ini).unwrap().contains(&format!("home = {i}\n")));
+    // again: the folder offered is the one set up; nothing to install, so no plan question; no test
+    let (ok, out) = setup_asked(&w, "ssh", &[a("Folder on", ""), a("Run a test", "n")], &["cl", "--weights", &tiny]);
+    assert!(ok && out.contains(&format!("[{i}]")) && out.contains("nothing to install") && out.contains("try it: finch remote test cl"), "{out}");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
