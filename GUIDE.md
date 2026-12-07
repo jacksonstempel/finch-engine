@@ -33,13 +33,13 @@ On Windows, double-clicking the standalone `finch.exe` opens the browser GUI dir
 
 ## Streaming & resumable jobs
 
-**Streaming stdin (`finch -`):** reads and emits lazily in bounded memory instead of buffering the whole input:
+**Streaming stdin (`finch -`):** reads and emits lazily instead of buffering the whole input (memory grows only by the protein ids, to keep them unique):
 
 ```bash
 zcat proteome.faa.gz | finch - --format jsonl > out.jsonl
 ```
 
-Blank lines flush the current batch immediately while stdin stays open (this is what `finch_engine.Session` uses under the hood).
+Blank lines flush the current batch immediately while stdin stays open, so a blank line also ends the record it is in: remove blank lines inside records, or give such a file by name.
 
 **Automatic resume (`-o FILE`):** file output writes to `FILE.partial` with a lightweight `FILE.partial.ckpt` checkpoint and renames atomically on completion. If a long job is killed, re-running the exact same command detects the matching run fingerprint and resumes from the last completed protein. Changing the input, model, format, or report thresholds starts fresh automatically.
 

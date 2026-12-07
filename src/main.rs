@@ -1285,6 +1285,8 @@ fn run_fingerprint(ids: &[String], seqs: &[String], model_path: &Path, format: F
     let model_name = model_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     str_in(&mut h, &model_name);
     u64_in(&mut h, std::fs::metadata(model_path).map_or(0, |m| m.len()));
+    // and its content (header and samples of the weights): new weights of the same name and size start afresh
+    str_in(&mut h, &weights::inspect(model_path).map(|i| i.fingerprint).unwrap_or_default());
     u64_in(&mut h, match format {
         Format::Tsv => 1,
         Format::Csv => 2,

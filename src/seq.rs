@@ -112,22 +112,28 @@ pub fn is_nucleotide(seq: &str) -> bool {
     n >= 20 && count("ACGTUN") * 10 >= n * 9 && bases >= 3
 }
 
-/// Make repeated record ids unique (the second "a" becomes "a_2"), without taking an id already present.
-fn dedup_ids(records: &mut [Record]) {
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+/// The ids given so far, for `dedup_ids`: a whole input's, or a stream's across its batches.
+#[derive(Default)]
+struct Ids {
+    seen: std::collections::HashSet<String>,
+    next_k: std::collections::HashMap<String, usize>, // the next suffix to try for a repeated id
+}
+
+/// Make repeated record ids unique (the second "a" becomes "a_2"), without taking an id already present in `records`
+/// or given before (`ids`, which then holds these too).
+fn dedup_ids(records: &mut [Record], ids: &mut Ids) {
     let taken: std::collections::HashSet<String> = records.iter().map(|r| r.id.clone()).collect();
-    let mut next_k: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for r in records {
-        if !seen.insert(r.id.clone()) {
-            let k = next_k.entry(r.id.clone()).or_insert(2);
+        if !ids.seen.insert(r.id.clone()) {
+            let k = ids.next_k.entry(r.id.clone()).or_insert(2);
             let id = loop {
                 let candidate = format!("{}_{k}", r.id);
                 *k += 1;
-                if !taken.contains(&candidate) && !seen.contains(&candidate) {
+                if !taken.contains(&candidate) && !ids.seen.contains(&candidate) {
                     break candidate;
                 }
             };
-            seen.insert(id.clone());
+            ids.seen.insert(id.clone());
             r.id = id;
         }
     }
@@ -157,7 +163,7 @@ pub fn proteins(records: Vec<Record>) -> Result<(Vec<Record>, Skipped), String> 
         let why = if r.id == "query" && total == 1 { " (a text without '>' headers is read as one sequence)" } else { "" };
         return Err(format!("{} has {} residues; finch takes proteins of at most {MAX_RESIDUES}{why}", r.id, r.seq.chars().count()));
     }
-    dedup_ids(&mut out);
+    dedup_ids(&mut out, &mut Ids::default());
     Ok((out, skipped))
 }
 
@@ -208,6 +214,10 @@ pub struct StreamReader<R> {
     req_valid: usize,
     req_empty: Vec<String>,
     req_nuc: usize,
+    // the ids written so far (the whole stream's; a request's with `delim`): ids stay unique across batches, at the
+    // cost of tens of bytes per protein
+    ids: Ids,
+    blank_ended: Option<String>, // the record a blank line ended, until the next header (for its error message)
     eof: bool,
     pub stats: StreamStats,
 }
@@ -228,6 +238,8 @@ impl<R: std::io::BufRead> StreamReader<R> {
             req_valid: 0,
             req_empty: Vec::new(),
             req_nuc: 0,
+            ids: Ids::default(),
+            blank_ended: None,
             eof: false,
             stats: StreamStats::default(),
         }
@@ -246,6 +258,7 @@ impl<R: std::io::BufRead> StreamReader<R> {
         self.req_valid = 0;
         self.req_empty.clear();
         self.req_nuc = 0;
+        self.ids = Ids::default();
     }
 
     /// A request that cannot be read (`FINCH_STREAM_DELIM`): its error is its answer; `drain`: the rest of it, up to
@@ -313,7 +326,7 @@ impl<R: std::io::BufRead> StreamReader<R> {
     fn take_ready(&mut self) -> Vec<Record> {
         let mut out = std::mem::take(&mut self.ready);
         self.ready_tokens = 0;
-        dedup_ids(&mut out);
+        dedup_ids(&mut out, &mut self.ids);
         out
     }
 
@@ -410,7 +423,6 @@ impl<R: std::io::BufRead> StreamReader<R> {
                         for r in read_records(&text)? {
                             self.push_cleaned(r, window)?;
                         }
-                        dedup_ids(&mut self.ready); // as `proteins` does for the same text read from a file
                         return Ok((!self.ready.is_empty()).then(|| StreamEvent::Batch(self.take_ready())));
                     }
                     StreamMode::Fasta => {
@@ -476,6 +488,7 @@ impl<R: std::io::BufRead> StreamReader<R> {
                         }
                         if self.current.as_ref().is_some_and(|r| !r.seq.is_empty()) {
                             if let Some(r) = self.current.take() {
+                                self.blank_ended = Some(r.id.clone());
                                 self.push_cleaned(r, window)?;
                             }
                         }
@@ -488,6 +501,7 @@ impl<R: std::io::BufRead> StreamReader<R> {
                                 return if self.delim { Ok(Some(self.failed_req(e, true))) } else { Err(e) };
                             }
                         }
+                        self.blank_ended = None;
                         self.current = Some(self.make_record(header));
                         if self.ready_tokens >= budget && !self.ready.is_empty() {
                             return Ok(Some(StreamEvent::Batch(self.take_ready())));
@@ -495,7 +509,13 @@ impl<R: std::io::BufRead> StreamReader<R> {
                     } else if let Some(r) = self.current.as_mut() {
                         r.seq.push_str(trimmed);
                     } else {
-                        let e = "sequence data before the first '>' header".to_string();
+                        // a blank line flushes at once (an interactive input is answered when the user pauses), so
+                        // in a stream it also ends the record it falls in: its first part has been predicted already
+                        let e = match self.blank_ended.take() {
+                            Some(id) => format!("a blank line inside record {id}: in `finch -` a blank line ends a record and \
+                                                 sends it at once (remove blank lines inside records, or give the file by name)"),
+                            None => "sequence data before the first '>' header".to_string(),
+                        };
                         return if self.delim { Ok(Some(self.failed_req(e, true))) } else { Err(e) };
                     }
                 }
@@ -895,6 +915,35 @@ mod tests {
         assert_eq!((b[0].id.as_str(), b[0].seq.as_str()), ("a", "MK"));
         assert!(StreamReader::new(Cursor::new(b"\x1f\x8b\x08\0")).next_batch(1022, 4096).unwrap_err().contains("gzip"));
         assert!(StreamReader::new(Cursor::new(b">a\nMK\0TA\n")).next_batch(1022, 4096).unwrap_err().contains("not a text file"));
+
+        // ids stay unique across batches (a blank line or the token budget ends a batch), as in a file
+        let input = ">x
+MK
+>x
+MK
+
+>x
+MK
+>x_2
+MK
+>x
+MK
+";
+        let mut sr = StreamReader::new(Cursor::new(input.as_bytes()));
+        let mut ids = Vec::new();
+        while let Some(b) = sr.next_batch(1022, 1).unwrap() {
+            ids.extend(b.into_iter().map(|r| r.id));
+        }
+        assert_eq!(ids, ["x", "x_2", "x_3", "x_2_2", "x_4"]);
+
+        // a blank line inside a record ends it (its first part is predicted) and says so at the next sequence line
+        let mut sr = StreamReader::new(Cursor::new(&b">a
+MKTAY
+
+IAKQR
+"[..]));
+        assert_eq!(sr.next_batch(1022, 4096).unwrap().unwrap()[0].seq, "MKTAY");
+        assert!(sr.next_batch(1022, 4096).unwrap_err().contains("blank line inside record a"));
 
         // FINCH_STREAM_DELIM: a request without '>' headers is answered at its blank line, as a FASTA request is, and
         // a request that is not a sequence gets its error without ending the stream

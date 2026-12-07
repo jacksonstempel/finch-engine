@@ -70,6 +70,10 @@ pub fn gunzip(bytes: &[u8], limit: Option<usize>) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(cap);
     let mut pos = 0;
     while pos < bytes.len() {
+        // zero bytes after the last member (padding some tools add) end the data, as for gzip and Python's gzip
+        if pos > 0 && bytes[pos..].iter().all(|&b| b == 0) {
+            break;
+        }
         let body_start = parse_header(bytes, pos)?;
         let member_out = out.len();
         let trailer_pos = inflate_member(bytes, body_start, &mut out, limit)?;
@@ -463,6 +467,11 @@ mod tests {
         let mut multi = hex(VEC_STORED);
         multi.extend_from_slice(&hex(VEC_FIXED));
         assert_eq!(&*maybe_gunzip(&multi, None).unwrap(), FASTA_SHORT.repeat(5).as_slice());
+        // zero padding after the last member ends the data; anything else there is still an error
+        multi.extend_from_slice(&[0; 512]);
+        assert_eq!(&*maybe_gunzip(&multi, None).unwrap(), FASTA_SHORT.repeat(5).as_slice());
+        multi.push(1);
+        assert!(maybe_gunzip(&multi, None).is_err());
 
         // Dynamic Huffman (btype=2) with FEXTRA, FNAME, FCOMMENT, FHCRC
         let mut want_dyn = Vec::new();
