@@ -374,7 +374,9 @@ fn gui_http_auth_predict_and_cancel() {
     assert_eq!(code, 200, "{body}");
     let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
     assert!(lines.len() >= 2, "{body}");
-    assert!(lines[0].contains("\"work_total\":"), "{}", lines[0]);
+    // first, when the model (or device) is loaded for this run, a wait line saying so; then the head
+    let head = lines.iter().position(|l| l.contains("\"work_total\":")).expect(&body);
+    assert!(lines[..head].iter().all(|l| l.starts_with("{\"wait\":\"loading ")), "{body}");
     let prot = lines.iter().find(|l| l.contains("\"terms\":[")).expect(&body);
     assert!(prot.contains("\"id\":\"p1\"") && prot.contains("\"seq\":\"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ\""), "{prot}");
     assert!(prot.contains("\"focus\":["), "{prot}");
@@ -558,6 +560,10 @@ fn gui_on_a_remote() {
     std::thread::sleep(std::time::Duration::from_secs(12));
     let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
     assert!(info.contains("\"connected\":[]"), "closed after the page left: {info}");
+    // used again: it connects anew, and says it loads the model there before the run
+    let req = format!("POST /predict?t={tok}&model=650m&device=cpu&on=here&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
+    let (code, body) = http_request(port, &req, fasta);
+    assert!(code == 200 && body.contains("{\"wait\":\"connecting to here\"}") && body.contains("{\"wait\":\"here: loading 650M (cpu)\"}") && body.contains("\"terms\":["), "{body}");
     // a remote that is not configured: refused
     let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=nosuch HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 400);

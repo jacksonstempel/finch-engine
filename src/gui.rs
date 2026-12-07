@@ -859,12 +859,14 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
     let (tx, rx) = channel::<RemoteJob>();
     std::thread::spawn(move || {
         let mut link: Option<Link> = None;
+        let mut idled = false; // the last connection ended for idle minutes: the next one says it reconnects
         loop {
             let job = match rx.recv_timeout(Duration::from_secs(r.idle * 60)) {
                 Ok(j) => j,
                 Err(RecvTimeoutError::Timeout) => {
                     open.store(false, Ordering::SeqCst);
                     if link.take().is_some() {
+                        idled = true;
                         eprintln!("[{}] connection closed after {} minute{} without a request", r.name, r.idle, if r.idle == 1 { "" } else { "s" });
                     }
                     continue;
@@ -878,12 +880,15 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
             let stop = || job.cancel.load(Ordering::SeqCst) || gone.load(Ordering::SeqCst);
             if link.is_none() {
                 let reply = job.reply.clone();
+                let again = format!("reconnecting to {} (closed after {} idle minute{}; a new job there)", r.name, r.idle, if r.idle == 1 { "" } else { "s" });
                 let mut status = |text: &str| {
+                    let text = if idled && text.starts_with("connecting to ") { again.as_str() } else { text };
                     let _ = reply.try_send(Msg::Line(format!("{{\"wait\":{}}}", json_str(text))));
                     eprintln!("{text}");
                 };
                 match Link::open(&r, &stop, &mut status) {
                     Ok(l) => {
+                        idled = false;
                         eprintln!("[{}] finch {} is running there", r.name, l.version);
                         link = Some(l);
                         open.store(true, Ordering::SeqCst);
@@ -901,6 +906,7 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
             }
             let name = r.name.clone();
             let result = l.request(&job.target, &job.body, &stop, &mut |reply| match reply {
+                Reply::Line(x) if x.starts_with("{\"wait\":\"loading ") => job.reply.send(Msg::Line(x.replacen("{\"wait\":\"loading ", &format!("{{\"wait\":\"{name}: loading "), 1))).is_ok(),
                 Reply::Line(x) => job.reply.send(Msg::Line(relabel(x, &name))).is_ok(),
                 Reply::Fail(code, e) => job.reply.send(Msg::Fail(code, e)).is_ok(),
             });
@@ -1440,6 +1446,11 @@ impl Worker {
         };
         if cancel.load(Ordering::SeqCst) {
             return;
+        }
+        // a model (or device) to load first: the page says so rather than "starting" (3B on a fresh cluster job: seconds)
+        let loading = self.loaded.as_ref().map_or(true, |l| l.slot != slot || l.device.as_ref().map_or(true, |(d, _, _)| d != spec));
+        if loading {
+            let _ = reply.send(Msg::Line(format!("{{\"wait\":{}}}", json_str(&format!("loading {} ({})", MODELS[slot], spec.device)))));
         }
         if let Err(e) = self.ensure(slot, spec) {
             return drop(reply.send(Msg::Fail(500, e)));
