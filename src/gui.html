@@ -304,11 +304,18 @@ function setThreadsHere(v) {
   syncThreads();
 }
 
-// a remote said what it has (on each request there)
-function remoteSeen(info) {
-  var w = where();
+// a remote said what it has (on each request there): w, the remote the request went to (the page may be on another
+// by now). A finch of another version there is said once (beside RUN, once nothing else is): an older one ignores
+// the settings it does not know, such as attention.
+var versionHere = '', versionSaid = {};
+function remoteSeen(info, w) {
   if (!w) return;
   remoteHw[w] = { cpus: info.cpus || 0, threads: info.threads || info.cpus || 0, gpu: !!info.gpu };
+  if (info.version && versionHere && info.version !== versionHere && !versionSaid[w]) {
+    versionSaid[w] = true;
+    error = w + ' runs finch ' + info.version + ' (finch ' + versionHere + ' here; finch remote setup ' + w +
+      ' installs it there: until then, settings it does not know, such as attention, do nothing there)';
+  }
   syncThreads();
   refresh();
 }
@@ -966,7 +973,8 @@ function clearResults() {
 // POSTs to finch and hands each line of the answer to `line` as it arrives; the promise ends when the answer is
 // complete (its "done" line), or fails with finch's message
 function request(url, body, run, line) {
-  var finished = false;
+  var finished = false, on = /[?&]on=([^&]*)/.exec(url);
+  on = on ? decodeURIComponent(on[1]) : '';
   return fetch(url, { method: 'POST', body: body, signal: run.ctrl.signal }).then(function (r) {
     if (!r.ok) {
       return r.text().then(function (t) {
@@ -985,7 +993,7 @@ function request(url, body, run, line) {
           o = JSON.parse(s.lines[i]);
           if (o.error) throw new Error(o.error);
           if (o.done) finished = true;
-          if (o.remote) { remoteSeen(o.remote); continue; }
+          if (o.remote) { remoteSeen(o.remote, on); continue; }
           line(o);
         }
         if (x.done) {
@@ -1233,7 +1241,7 @@ function predictOrStop() {
   if (running.visible) stop(); else go();
 }
 
-var preloadSeq = 0, preloadCtrl = null;
+var preloadSeq = 0, preloadCtrl = null, preloadBusy = ''; // preloadBusy: the line beside RUN a load put there
 function preload(quiet) {
   if (running) return; // the next run loads what the switches say
   if (preloadCtrl) preloadCtrl.abort();
@@ -1244,6 +1252,7 @@ function preload(quiet) {
   error = '';
   refresh();
   var mine = busy;
+  preloadBusy = mine;
   // a remote's load is not aborted: closing it would give up the job it may be waiting for in a queue
   if (where()) return preloadRemote(model, mine, seq);
   preloadCtrl = new AbortController();
@@ -1265,20 +1274,22 @@ function preload(quiet) {
 
 // A remote's model: its answer streams, as connecting may take long (a job waiting in a queue): what the remote says
 // meanwhile shows beside RUN. Another choice, or a run, takes over the line.
+// A load from before (the page went to another computer and back, or chose another model meanwhile) still says what
+// the remote says while it is on that remote: the loads and runs after it wait behind it there.
 function preloadRemote(model, mine, seq) {
-  var run = { ctrl: new AbortController() }, latest = mine;
+  var run = { ctrl: new AbortController() }, w = where();
   request('/load' + query('&model=' + encodeURIComponent(model) + deviceQuery()), null, run, function (o) {
-    if (!o.wait || seq !== preloadSeq) return;
+    if (!o.wait || (seq !== preloadSeq && w !== where())) return;
     // a run pressed meanwhile waits behind this: it shows what the remote says too
     if (running && !running.answered) { running.wait = o.wait; visible(running); refresh(); }
-    else if (busy === latest) { busy = o.wait; latest = busy; refresh(); }
+    else if (busy === preloadBusy && (busy || seq === preloadSeq)) { busy = o.wait; preloadBusy = busy; refresh(); }
   }).then(function () {
     if (seq !== preloadSeq) return;
-    if (busy === latest) busy = '';
+    if (busy === preloadBusy) busy = '';
     refresh();
   }, function (e) {
     if (seq !== preloadSeq || (e && e.name === 'AbortError')) return;
-    if (busy === latest) busy = '';
+    if (busy === preloadBusy) busy = '';
     if (!running) error = e.name === 'TypeError' ? 'cannot reach finch (is it still running?)' : e.message;
     refresh();
   });
@@ -1482,6 +1493,10 @@ $('find').addEventListener('keydown', function (e) { if (e.key === 'Escape' && t
 window.addEventListener('pagehide', function () {
   if (navigator.sendBeacon) navigator.sendBeacon('/bye' + query('&p=' + pageId), '');
 });
+// and back from the browser's back-forward cache (after it said goodbye): open again
+window.addEventListener('pageshow', function (e) {
+  if (e.persisted) fetch('/info' + query('&p=' + pageId)).then(null, function () {});
+});
 $('more1').addEventListener('click', function () { drawMore(PAGE); });
 $('more2').addEventListener('click', function () { drawMore(10 * PAGE); });
 // the attention switch: remembered; it applies from the next RUN
@@ -1613,6 +1628,7 @@ fetch('/info' + query('&p=' + pageId)).then(function (r) { return r.json(); }).t
   whereChanged();
   if (info.error && !where()) error = info.error; // no weights here: nothing to say when the page starts on a remote
   cpus = info.cpus || 1;
+  versionHere = info.version || '';
   $('version').textContent = info.version ? 'finch ' + info.version : '';
   setThreadsHere(String(info.threads || cpus));
   var cards = info.cards || [], group = $('cards');
