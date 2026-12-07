@@ -1,7 +1,9 @@
-# Builds the finch-engine wheels (Linux x86-64, Windows x86-64), tests them on both systems, and publishes them.
-#   push a tag v*            -> TestPyPI
+# Builds the finch-engine wheels (Linux x86-64, Windows x86-64, macOS), tests them on each system, and publishes them.
+#   push a tag v*            -> TestPyPI, and a GitHub release of the tag with the programs (taken out of the tested
+#                               wheels) and their SHA256SUMS: what finch remote setup downloads
 #   Actions > release > "Run workflow", target pypi (on a tag) -> PyPI
-# Publishing uses PyPI's trusted publishing (no tokens): environments "testpypi" and "pypi".
+# Publishing uses PyPI's trusted publishing (no tokens): environments "testpypi" and "pypi". The GitHub release uses
+# the job's own GITHUB_TOKEN (contents: write for that job only).
 name: release
 
 on:
@@ -142,3 +144,54 @@ jobs:
           merge-multiple: true
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+      - name: the programs, out of the tested wheels (Linux glibc 2.17, Windows, macOS), and their SHA256SUMS
+        run: |
+          mkdir programs
+          python3 - <<'EOF'
+          import pathlib, sys, zipfile
+          # wheel platform tag -> the program's name in the release (finch remote setup asks for these names)
+          kinds = [('manylinux', 'x86_64', 'finch-linux-x86_64'), ('win_amd64', '', 'finch-windows-x86_64.exe'),
+                   ('macosx', 'arm64', 'finch-macos-arm64'), ('macosx', 'x86_64', 'finch-macos-x86_64')]
+          wheels = sorted(pathlib.Path('dist').glob('*.whl'))
+          for tag, arch, name in kinds:
+              found = [w for w in wheels if tag in w.name and arch in w.name.split('-')[-1]]
+              if len(found) != 1:
+                  sys.exit(f'{name}: expected one wheel, found {[w.name for w in found]}')
+              with zipfile.ZipFile(found[0]) as z:
+                  inside = [m for m in z.namelist() if m.endswith(('.data/scripts/finch', '.data/scripts/finch.exe'))]
+                  if len(inside) != 1:
+                      sys.exit(f'{found[0].name}: expected one finch program, found {inside}')
+                  out = pathlib.Path('programs') / name
+                  out.write_bytes(z.read(inside[0]))
+                  out.chmod(0o755)
+              print(found[0].name, inside[0], '->', out, out.stat().st_size)
+          EOF
+          cd programs
+          sha256sum finch-* > SHA256SUMS
+          cat SHA256SUMS
+          test "$(./finch-linux-x86_64 --version)" = "finch ${GITHUB_REF_NAME#v}"
+      - name: GitHub release (made, or its files replaced if it exists)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" programs/* --clobber
+          else
+            gh release create "$TAG" programs/* --verify-tag --title "finch ${TAG#v}" \
+              --notes "The finch program for each system, and SHA256SUMS. Usually installed with pip install finch-engine; on a remote computer, finch remote setup NAME installs these. Weights: finch download."
+          fi

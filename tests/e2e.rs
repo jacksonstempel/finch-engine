@@ -540,3 +540,213 @@ fn gui_on_a_remote() {
     drop(_guard);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- finch remote setup: the ssh stand-in, and a "release" folder here (FINCH_RELEASE_URL=file://...) with this
+// finch as its programs; the tiny model stands in for the weights (--weights)
+
+#[cfg(unix)]
+struct SetupWorld {
+    dir: PathBuf,
+    ini: PathBuf,
+    rel: PathBuf,
+}
+
+/// A world for setup: the release folder (SHA256SUMS right or, with `bad_sum`, wrong), the ssh stand-ins (`ssh`;
+/// `ssh-offline`: no curl or wget there; `ssh-arm`: a computer finch has no program for), and a remote `cl`.
+#[cfg(unix)]
+fn setup_world(tag: &str) -> SetupWorld {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir(tag);
+    let rel = dir.join("release");
+    std::fs::create_dir_all(&rel).unwrap();
+    for asset in ["finch-linux-x86_64", "finch-macos-arm64", "finch-macos-x86_64"] {
+        std::fs::copy(finch_bin(), rel.join(asset)).unwrap();
+    }
+    write_sums(&rel, false);
+    let exe = |p: &std::path::Path, text: &str| {
+        std::fs::write(p, text).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let stand_in = |path: &str| format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -e|-o|-p|-i|-l|-J|-F) shift 2;; -*) shift;; *) break;; esac; done\nshift\n{path}exec sh -c \"$*\"\n");
+    exe(&dir.join("ssh"), &stand_in(""));
+    for (kind, tools) in [("offline", &[("curl", "exit 7"), ("wget", "exit 4")][..]), ("arm", &[("uname", "echo Linux aarch64")][..])] {
+        let bin = dir.join(format!("{kind}-bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        for (tool, body) in tools {
+            exe(&bin.join(tool), &format!("#!/bin/sh\n{body}\n"));
+        }
+        exe(&dir.join(format!("ssh-{kind}")), &stand_in(&format!("PATH='{}':\"$PATH\"; export PATH\n", bin.display())));
+    }
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let ini = dir.join("remotes.ini");
+    std::fs::write(&ini, "# mine\n[cl]\nssh = nowhere\ncommand = finch serve --model tiny --device cpu\nterminal = no\n").unwrap();
+    SetupWorld { dir, ini, rel }
+}
+
+#[cfg(unix)]
+fn write_sums(rel: &std::path::Path, bad: bool) {
+    let sum = Command::new("sh").arg("-c").arg("cd \"$1\" && { sha256sum finch-* 2>/dev/null || shasum -a 256 finch-*; }").arg("sh").arg(rel).output().unwrap();
+    assert!(sum.status.success());
+    let mut text = String::from_utf8(sum.stdout).unwrap();
+    if bad {
+        text = text.lines().map(|l| format!("{}{}\n", "0".repeat(64), &l[64..])).collect();
+    }
+    std::fs::write(rel.join("SHA256SUMS"), text).unwrap();
+}
+
+/// finch with the world's remotes, release and stand-in `ssh` (a file name in the world's folder); (ok, stdout, stderr).
+#[cfg(unix)]
+fn finch_in(w: &SetupWorld, ssh: &str, args: &[&str]) -> (bool, Vec<u8>, String) {
+    let o = Command::new(finch_bin()).args(args).env("FINCH_REMOTES", &w.ini).env("FINCH_SSH", w.dir.join(ssh))
+        .env("FINCH_RELEASE_URL", format!("file://{}", w.rel.display())).env("FINCH_HOME", w.dir.join("home"))
+        .stdin(Stdio::null()).output().unwrap();
+    (o.status.success(), o.stdout, String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+#[cfg(unix)]
+fn leftovers(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".finch-setup")).collect()).unwrap_or_default()
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_setup_installs_updates_and_refuses() {
+    use std::os::unix::fs::MetadataExt;
+    let w = setup_world("setup");
+    let inst = w.dir.join("inst dir"); // a space: quoting
+    let (i, tiny) = (inst.to_str().unwrap().to_string(), tiny_model().to_str().unwrap().to_string());
+    let version = format!("finch {}", env!("CARGO_PKG_VERSION"));
+
+    // fresh: downloaded there, checked, the weights sent, home written, tested
+    let (ok, out, err) = finch_in(&w, "ssh", &["remote", "setup", "cl", "--dir", &i, "--weights", &tiny, "--yes"]);
+    let out = String::from_utf8_lossy(&out);
+    assert!(ok && out.contains("all good"), "{out}\n{err}");
+    assert!(err.contains("downloaded there"), "{err}");
+    assert_eq!(std::fs::read(inst.join("finch")).unwrap(), std::fs::read(finch_bin()).unwrap());
+    assert_eq!(std::fs::read(inst.join("finch-tiny.safetensors")).unwrap(), std::fs::read(tiny_model()).unwrap());
+    assert!(leftovers(&inst).is_empty());
+    let ini = std::fs::read_to_string(&w.ini).unwrap();
+    assert!(ini.starts_with("# mine\n") && ini.contains(&format!("terminal = no\nhome = {i}\n")), "{ini}");
+    let (ok, out, _) = finch_in(&w, "ssh", &["remote", "list"]);
+    assert!(ok && String::from_utf8_lossy(&out).contains(&format!("'{i}/finch' serve")));
+
+    // then --on cl gives what a run here gives
+    let fasta = w.dir.join("in.fasta");
+    std::fs::write(&fasta, ">a one\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ\n>b\nMVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF\n").unwrap();
+    let f = fasta.to_str().unwrap();
+    let (ok, here, err) = finch_in(&w, "ssh", &[f, "--model", &tiny, "--device", "cpu", "--format", "tsv"]);
+    assert!(ok, "{err}");
+    let (ok, there, err) = finch_in(&w, "ssh", &[f, "--on", "cl", "--format", "tsv"]);
+    assert!(ok, "{err}");
+    assert!(!here.is_empty());
+    assert_eq!(String::from_utf8_lossy(&here), String::from_utf8_lossy(&there));
+
+    // again: nothing to do (the program is not replaced), no question needed
+    let before = std::fs::metadata(inst.join("finch")).unwrap();
+    let (ok, _, err) = finch_in(&w, "ssh", &["remote", "setup", "cl", "--weights", &tiny, "--yes", "--no-test"]);
+    assert!(ok && err.contains("nothing to install"), "{err}");
+    let after = std::fs::metadata(inst.join("finch")).unwrap();
+    assert_eq!((before.ino(), before.mtime_nsec()), (after.ino(), after.mtime_nsec()));
+    assert_eq!(std::fs::read_to_string(&w.ini).unwrap(), ini);
+
+    // an older finch there (and a half-finished earlier setup's leftover): replaced
+    std::fs::write(inst.join("finch"), "#!/bin/sh\necho 'finch 0.0.1'\n").unwrap();
+    std::fs::write(inst.join(".finch-setup.123"), "half").unwrap();
+    let (ok, _, err) = finch_in(&w, "ssh", &["remote", "setup", "cl", "--weights", &tiny, "--yes", "--no-test"]);
+    assert!(ok && err.contains("replaces finch 0.0.1"), "{err}");
+    let v = Command::new(inst.join("finch")).arg("--version").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), version);
+    assert!(leftovers(&inst).is_empty());
+
+    // a program that does not match SHA256SUMS: refused, there and here (--copy); nothing left behind
+    write_sums(&w.rel, true);
+    for copy in [false, true] {
+        let bad = w.dir.join(format!("bad {copy}"));
+        let b = bad.to_str().unwrap();
+        let args = [&["remote", "setup", "cl", "--dir", b, "--model", "none", "--yes"][..], if copy { &["--copy"][..] } else { &[][..] }].concat();
+        let (ok, _, err) = finch_in(&w, "ssh", &args);
+        assert!(!ok && err.contains("not the expected file"), "copy {copy}: {err}");
+        assert!(!bad.join("finch").exists() && leftovers(&bad).is_empty(), "copy {copy}");
+    }
+    write_sums(&w.rel, false);
+
+    // --copy: downloaded here, sent over ssh, checked there; works the same
+    let two = w.dir.join("two");
+    std::fs::write(&w.ini, "[cl]\nssh = nowhere\ncommand = finch serve --model tiny --device cpu\nterminal = no\n").unwrap();
+    let (ok, out, err) = finch_in(&w, "ssh", &["remote", "setup", "cl", "--dir", two.to_str().unwrap(), "--weights", &tiny, "--copy", "--yes"]);
+    assert!(ok && String::from_utf8_lossy(&out).contains("all good") && err.contains("downloaded here and sent"), "{err}");
+    assert_eq!(std::fs::read(two.join("finch")).unwrap(), std::fs::read(finch_bin()).unwrap());
+    let (ok, there, err) = finch_in(&w, "ssh", &[f, "--on", "cl", "--format", "tsv"]);
+    assert!(ok, "{err}");
+    assert_eq!(String::from_utf8_lossy(&here), String::from_utf8_lossy(&there));
+
+    // no internet there (no curl or wget): sent from here; weights neither there nor here: explained
+    let three = w.dir.join("three");
+    let (ok, _, err) = finch_in(&w, "ssh-offline", &["remote", "setup", "cl", "--dir", three.to_str().unwrap(), "--yes", "--no-test"]);
+    assert!(!ok && err.contains("no internet") && err.contains("finch download"), "{err}");
+    assert_eq!(std::fs::read(three.join("finch")).unwrap(), std::fs::read(finch_bin()).unwrap());
+    // and with a weights file given: sent
+    let (ok, _, err) = finch_in(&w, "ssh-offline", &["remote", "setup", "cl", "--dir", three.to_str().unwrap(), "--weights", &tiny, "--yes", "--no-test"]);
+    assert!(ok && err.contains("sent from this computer"), "{err}");
+
+    // refusals: a computer finch has no program for, an unknown remote, a folder with a quote
+    let (ok, _, err) = finch_in(&w, "ssh-arm", &["remote", "setup", "cl", "--dir", &i, "--yes"]);
+    assert!(!ok && err.contains("Linux aarch64"), "{err}");
+    let (ok, _, err) = finch_in(&w, "ssh", &["remote", "setup", "nosuch", "--yes"]);
+    assert!(!ok && err.contains("finch remote add nosuch"), "{err}");
+    let (ok, _, err) = finch_in(&w, "ssh", &["remote", "setup", "cl", "--dir", "/tmp/it's", "--yes"]);
+    assert!(!ok && err.contains("without '"), "{err}");
+    // not at a terminal, without --yes: asks for it, changes nothing
+    let (ok, _, err) = finch_in(&w, "ssh", &["remote", "setup", "cl"]);
+    assert!(!ok && err.contains("--yes"), "{err}");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// finch remote setup at a terminal: each PROMPT=ANSWER typed when PROMPT shows (tests/pty_answers.py); (ok, all it wrote).
+#[cfg(unix)]
+fn setup_asked(w: &SetupWorld, ssh: &str, answers: &[String], args: &[&str]) -> (bool, String) {
+    let o = Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pty_answers.py")).args(answers).arg("--")
+        .arg(finch_bin()).args(["remote", "setup"]).args(args)
+        .env("FINCH_REMOTES", &w.ini).env("FINCH_SSH", w.dir.join(ssh))
+        .env("FINCH_RELEASE_URL", format!("file://{}", w.rel.display())).env("FINCH_HOME", w.dir.join("home"))
+        .stdin(Stdio::null()).output().unwrap();
+    (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_setup_asks() {
+    if !python3() {
+        eprintln!("python3 not found: the questions at a terminal are not tested");
+        return;
+    }
+    let w = setup_world("setup-ask");
+    let ini = std::fs::read_to_string(&w.ini).unwrap();
+    let inst = w.dir.join("asked dir");
+    let i = inst.to_str().unwrap().to_string();
+    let tiny = tiny_model().to_str().unwrap().to_string();
+    let a = |p: &str, x: &str| format!("{p}={x}");
+
+    // not at a terminal, no folder known: refused, naming --dir (--yes does not choose a folder)
+    let (ok, _, err) = finch_in(&w, "ssh", &["remote", "setup", "cl", "--yes"]);
+    assert!(!ok && err.contains("--dir"), "{err}");
+    // the end of the input at a question, or no to the plan: nothing changed
+    let (ok, out) = setup_asked(&w, "ssh", &[a("Folder on", "^D")], &["cl"]);
+    assert!(!ok && out.contains("nothing changed"), "{out}");
+    let (ok, out) = setup_asked(&w, "ssh", &[a("Folder on", "relative"), a("Folder on", &i), a("Choice", "9"), a("Choice", "4"), a("Go ahead", "n")], &["cl"]);
+    assert!(!ok && out.contains("a full path") && out.contains("1, 2, 3 or 4") && out.contains("nothing changed"), "{out}");
+    assert!(!inst.exists());
+    assert_eq!(std::fs::read_to_string(&w.ini).unwrap(), ini);
+
+    // no internet there: asked whether to send from here; then installed, tested, and used
+    let (ok, out) = setup_asked(&w, "ssh-offline", &[a("Folder on", &i), a("Send the program", ""), a("Go ahead", ""), a("Run a test", "y")],
+                                &["cl", "--weights", &tiny]);
+    assert!(ok && out.contains("cannot download") && out.contains("downloaded here and sent") && out.contains("all good"), "{out}");
+    assert_eq!(std::fs::read(inst.join("finch")).unwrap(), std::fs::read(finch_bin()).unwrap());
+    assert!(std::fs::read_to_string(&w.ini).unwrap().contains(&format!("home = {i}\n")));
+    // again: the folder offered is the one set up; nothing to install, so no plan question; no test
+    let (ok, out) = setup_asked(&w, "ssh", &[a("Folder on", ""), a("Run a test", "n")], &["cl", "--weights", &tiny]);
+    assert!(ok && out.contains(&format!("[{i}]")) && out.contains("nothing to install") && out.contains("try it: finch remote test cl"), "{out}");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}

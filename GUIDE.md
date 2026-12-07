@@ -71,11 +71,11 @@ finch gui [--port N] [--no-browser]
 ## Remotes: a cluster or another computer (`--on NAME`)
 
 finch can do the work on a computer you reach with ssh (a cluster's GPU node, a workstation) while the page, the input
-and the results stay on yours. Install finch and its weights there, then name the remote once:
+and the results stay on yours. Name the remote once, and let finch install itself there:
 
 ```bash
 finch remote add cluster login.example.edu "srun --gres=gpu:1 --time=2:00:00 finch serve"
-finch remote test cluster     # connects, shows what finch sees there, runs its self-test
+finch remote setup cluster    # asks where to put it, which weights, then tests it
 finch remote list             # also shows where the remotes file is
 ```
 
@@ -84,6 +84,15 @@ finch remote list             # also shows where the remotes file is
 - The command starts `finch serve` there: just `finch serve` on a workstation, or through the scheduler on a cluster
   (Slurm `srun`, PBS `qsub -I`, LSF `bsub -Is`; not `sbatch`, which does not stay attached). finch knows no scheduler.
   Options for that computer go in the command (`finch serve --gpus all`); device `auto` means what it says.
+- `finch remote setup` asks a few questions, each with a default in brackets (Enter takes it): the folder there (on
+  a cluster, project storage rather than a small home folder; the 650m weights are 0.7 GB), which weights (650M,
+  3B, both, none), and, if the remote has no internet, whether to send the files from this computer over ssh. It
+  then shows the plan, asks to go ahead, installs this version's program (from the GitHub release, checked against
+  its `SHA256SUMS`) and the weights (`finch download` there) into that folder, and offers to run `finch remote test`.
+  Flags answer the questions for scripts (`--dir`, `--model`, `--copy`, `--yes`, `--no-test`; `finch remote --help`).
+  Run it again after updating finch here: it only replaces what is out of date.
+- It writes `home = FOLDER` into the remote's entry: a bare `finch` before `serve` in the command then runs
+  `FOLDER/finch`, through any scheduler. A command that names its own finch (a full path) is run as written.
 - Use it with `finch proteins.fasta -o out.tsv --on cluster`, `finch test --on cluster`, `predict(..., on="cluster")`,
   or the "computer" row in `finch gui` (`finch gui --on cluster` starts on it). The output is the same, to the byte,
   as a run on that computer.

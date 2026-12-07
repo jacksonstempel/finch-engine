@@ -25,6 +25,7 @@ mod metal;
 mod ops;
 mod pool;
 mod remote;
+mod setup;
 mod seq;
 mod timer;
 mod vk;
@@ -52,8 +53,9 @@ usage: finch FILE.fasta ... | SEQUENCE | -  [options]   (several files: read as 
                                     download weights (default 650m) into finch's folder: FINCH_HOME, else
                                     %LOCALAPPDATA%\\finch (Windows), ~/Library/Application Support/finch (macOS)
                                     or ~/.local/share/finch
-       finch remote [list|add|remove|test]
-                                    computers to run on over ssh (--on NAME), such as a cluster's GPU nodes
+       finch remote [list|add|setup|remove|test]
+                                    computers to run on over ssh (--on NAME), such as a cluster's GPU nodes; setup
+                                    installs finch and its weights there
        finch gui [--port N] [--no-browser] [--on NAME]
                                     the graphical interface: a page in your browser, served by finch on this computer
                                     only (127.0.0.1); also with --model, --device auto|cpu|gpu, --gpus, --threads; on
