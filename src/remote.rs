@@ -495,7 +495,7 @@ finch remote: computers finch can run on over ssh (finch FILE --on NAME, finch g
                                               finch remote add lab me@gpubox.example.org
                                               finch remote add cluster login.example.org \\
                                                   srun --gres=gpu:1 --time=2:00:00 finch serve
-  finch remote setup NAME [--dir DIR] [--model 650m|3b|all|none] [--copy] [--yes]
+  finch remote setup NAME [--dir DIR] [--model 650m|3b|all|none] [--copy] [--weights FILE] [--yes] [--no-test]
                                             install finch and its weights there (this version, from its GitHub
                                             release, checked against the release's SHA256SUMS), then test it
   finch remote remove NAME
@@ -512,7 +512,8 @@ finch remote setup: run it on your computer; the remote needs only ssh and sh (a
   --copy              download here and send the files over ssh (also what happens when the remote has no internet;
                       the weights are sent if this computer has them)
   --weights FILE      send this finch*.safetensors file instead of downloading weights
-  --yes               no questions (the plan is still shown)
+  --yes               no questions (the plan is still shown; the folder: --dir, else as before, else the default)
+  --no-test           do not run finch remote test at the end (which starts the command: a job on a cluster)
 It shows its plan first. Running it again finds what is there: it only fills in what is missing, or updates a finch
 of another version. It then writes home = DIR into the remote's section, so a bare finch before serve in the command
 means DIR/finch (on every scheduler: the full path is put in the command). FINCH_RELEASE_URL: a folder with the

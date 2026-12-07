@@ -104,7 +104,8 @@ if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; th
 if command -v curl >/dev/null 2>&1; then echo "finch:fetch=curl"; s=$(curl -q -fsSL {proto} --connect-timeout 15 --max-time 60 "$u/SHA256SUMS" 2>&1)
 elif command -v wget >/dev/null 2>&1; then echo "finch:fetch=wget"; s=$(wget -q -T 30 -O - "$u/SHA256SUMS" 2>&1)
 else s="no curl or wget there"; false; fi
-if [ $? = 0 ]; then printf '%s\n' "$s" | sed 's/^/finch:sum=/'; else echo "finch:offline=$(printf '%s\n' "$s" | tail -n 1)"; fi
+e=$?
+if [ $e = 0 ]; then printf '%s\n' "$s" | sed 's/^/finch:sum=/'; else echo "finch:offline=$(printf '%s\n' "$s" | tail -n 1)"; echo "finch:status=$e"; fi
 exit 0"#, d = sh_quote(dir), u = sh_quote(url), proto = https_only(url))
 }
 
@@ -291,6 +292,7 @@ struct Look {
     fetch: Option<String>,       // curl or wget
     sums: Vec<(String, String)>, // the release's SHA256SUMS, fetched there
     offline: Option<String>,     // why that failed
+    answered: bool,              // but a server answered (an HTTP error: curl 22, wget 8): it reaches the internet
 }
 
 fn read_look(answers: &[(String, String)]) -> Look {
@@ -307,6 +309,7 @@ fn read_look(answers: &[(String, String)]) -> Look {
             "sha" => l.sha = true,
             "fetch" => l.fetch = Some(v.clone()),
             "sum" => sums.push(v.clone()),
+            "status" => l.answered = matches!((l.fetch.as_deref(), v.trim()), (Some("curl"), "22") | (Some("wget"), "8")),
             "offline" => l.offline = Some(if v.trim().is_empty() { "could not download SHA256SUMS".into() } else { v.trim().to_string() }),
             _ => {}
         }
@@ -419,7 +422,7 @@ pub fn main(argv: &[String]) {
             n => fail(&format!("remote setup: unexpected {n}")),
         }
     }
-    let Some(name) = name else { fail("usage: finch remote setup NAME [--dir DIR] [--model 650m|3b|all|none] [--copy] [--yes]") };
+    let Some(name) = name else { fail("usage: finch remote setup NAME [--dir DIR] [--model 650m|3b|all|none] [--copy] [--weights FILE] [--yes] [--no-test]") };
     let path = remote::config_path().unwrap_or_else(|| fail("no folder for remotes.ini: set FINCH_HOME"));
     let r = remote::load().unwrap_or_else(|e| fail(&e)).into_iter().find(|r| r.name == name)
         .unwrap_or_else(|| fail(&format!("no remote {name} (finch remote list); first: finch remote add {name} DESTINATION [COMMAND]")));
@@ -470,7 +473,8 @@ pub fn main(argv: &[String]) {
     if !look.sha {
         fail(&format!("{} has neither sha256sum nor shasum, which finch needs to check what it installs", r.name));
     }
-    let online = look.offline.is_none() && look.fetch.is_some();
+    let online = look.offline.is_none() && look.fetch.is_some(); // it has the release
+    let reach = online || look.answered; // it can download (the weights from Hugging Face)
 
     // the plan: the program
     let want = format!("finch {VERSION}");
@@ -489,7 +493,8 @@ pub fn main(argv: &[String]) {
                 Ok(t) => parse_sums(&t.lines().map(str::to_string).collect::<Vec<_>>()),
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&tmp);
-                    fail(&format!("{e}{}", look.offline.as_ref().map_or(String::new(), |o| format!("; nor there ({o})"))));
+                    let there = look.offline.as_ref().map_or(String::new(), |o| format!("; nor there: {o}"));
+                    fail(&format!("no programs of finch {VERSION} at {url} ({e}{there}): is this version released? FINCH_RELEASE_URL can name another folder with them"));
                 }
             }
         };
@@ -507,7 +512,7 @@ pub fn main(argv: &[String]) {
             let get = if there(file, bytes) {
                 Get::There
             } else {
-                match (weights_here(file, bytes), online) {
+                match (weights_here(file, bytes), reach) {
                     (Some(p), false) => Get::Send(p),
                     (Some(p), true) if copy => Get::Send(p),
                     (_, true) => Get::Download,
@@ -519,7 +524,7 @@ pub fn main(argv: &[String]) {
     }
     let new_bytes: u64 = if have_program { 0 } else { PROGRAM_BYTES }
         + gets.iter().filter(|g| matches!(g.2, Get::Download | Get::Send(_))).map(|g| g.1).sum::<u64>();
-    if let Some(free) = look.free.filter(|&f| f < new_bytes + 50_000_000) {
+    if let Some(free) = look.free.filter(|&f| new_bytes > 0 && f < new_bytes + 50_000_000) {
         fail(&format!("{}: {d} has {} free, and finch needs {}: choose another folder with --dir", r.name, size(free), size(new_bytes)));
     }
     let nothing = have_program && gets.iter().all(|g| g.2 == Get::There);
@@ -528,7 +533,13 @@ pub fn main(argv: &[String]) {
     let fetch = look.fetch.as_deref().unwrap_or("no curl or wget");
     eprintln!("finch remote setup {}:", r.name);
     eprintln!("  computer  {} (ssh {}): {}, {}{}", r.name, r.ssh, look.uname, fetch,
-              if online { ", reaches the release".to_string() } else { format!(", cannot reach the release ({}): no internet there?", look.offline.as_deref().unwrap_or("no curl or wget")) });
+              if online {
+                  ", reaches the release".to_string()
+              } else if look.answered {
+                  format!(", does not find the release ({})", look.offline.as_deref().unwrap_or(""))
+              } else {
+                  format!(", cannot reach the release ({}): no internet there?", look.offline.as_deref().unwrap_or("no curl or wget"))
+              });
     eprintln!("  folder    {d}{}", look.free.map_or(String::new(), |f| format!(" ({} free)", size(f))));
     if have_program {
         eprintln!("  program   {want}: there already");
@@ -665,7 +676,10 @@ mod tests {
         assert_eq!(l.free, Some(1024 * 1000));
         assert!(l.writable && l.sha && l.offline.is_none());
         assert_eq!(l.sums.len(), 1);
-        assert_eq!(read_look(&[a("offline", "curl: (6) Could not resolve host")]).offline.as_deref(), Some("curl: (6) Could not resolve host"));
+        let l = read_look(&[a("fetch", "curl"), a("offline", "curl: (6) Could not resolve host"), a("status", "6")]);
+        assert_eq!(l.offline.as_deref(), Some("curl: (6) Could not resolve host"));
+        assert!(!l.answered);
+        assert!(read_look(&[a("fetch", "curl"), a("offline", "curl: (22) The requested URL returned error: 404"), a("status", "22")]).answered);
     }
     #[test]
     fn writes_home_into_its_section() {

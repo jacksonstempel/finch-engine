@@ -124,7 +124,7 @@ def predict(sequences, model=None, device="auto", top=None, min_score=None, spec
     top, min_score: terms per protein (default all) and the lowest score kept (default 0.01).
     specific: drop a term when one of its more specific terms also reaches min_score.
     threads, gpus: CPU threads, NVIDIA cards (as finch's --threads and --gpus).
-    on: the name of a remote (`finch remote add`): run there, e.g. on a cluster's GPU, over ssh; model is then
+    on: the name of a remote (`finch remote add`, then `finch remote setup` to install finch there): run there, e.g. on a cluster's GPU, over ssh; model is then
         "650m" or "3b" (the remote's weights).
 
     Returns one dict per protein, in the input's order: {"id", "length", "terms": [{"go_id", "go_name", "score",
