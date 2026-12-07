@@ -12,6 +12,12 @@
 //!   idle = 15                minutes without a request before the connection (and with it the job) ends
 //!   terminal = yes           no: ssh -T and no stty, for an ssh that cannot give a terminal; then a job still waiting
 //!                            in a queue is not given up when the connection ends (it ends as soon as it starts)
+//!   home = /proj/me/finch    the folder there that `finch remote setup` (setup.rs) installed finch and its weights in:
+//!                            a bare word `finch` followed by `serve` in the command then means that folder's finch,
+//!                            given by its full path ('/proj/me/finch/finch' serve). Nothing else changes: the path
+//!                            goes through any scheduler as an argument, and finch looks for weights next to itself
+//!                            first, so no environment variable has to reach the job. Without home, the command is
+//!                            run as written (remotes files of 0.9.0 keep working; 0.9.0 itself refuses the key).
 //!
 //! The connection is `ssh -tt -e none -o BatchMode=yes DESTINATION "stty raw -echo -iexten; COMMAND"`. The terminal
 //! (-tt) is there for its hang-up: when the connection ends (finch closes it, finch is killed, the network drops),
@@ -47,6 +53,7 @@ pub struct Remote {
     pub command: String,
     pub idle: u64,      // minutes
     pub terminal: bool, // ssh -tt (the hang-up ends the remote side), else ssh -T
+    pub home: Option<String>, // the folder finch remote setup installed finch in there (command_line)
 }
 
 /// The remotes file: FINCH_REMOTES, else remotes.ini in finch's folder (download::data_dir).
@@ -67,6 +74,42 @@ fn dest_ok(d: &str) -> bool {
     !d.is_empty() && !d.starts_with('-') && !d.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// A folder on the remote for home: absolute, and nothing a shell's single quotes cannot hold everywhere (sh, csh,
+/// fish): no ' or \\ or control characters.
+pub fn home_ok(d: &str) -> bool {
+    d.starts_with('/') && !d.chars().any(|c| c == '\'' || c == '\\' || c.is_control())
+}
+
+/// The command as the remote's shell gets it: with home, a bare `finch` before `serve` is that folder's finch.
+pub fn command_line(r: &Remote) -> String {
+    let Some(home) = &r.home else { return r.command.clone() };
+    let finch = format!("'{}/finch'", home.trim_end_matches('/'));
+    // the words and where they are, so the rest of the command stays as it was written
+    let mut words: Vec<(usize, &str)> = Vec::new();
+    let mut start = None;
+    for (i, c) in r.command.char_indices().chain(std::iter::once((r.command.len(), ' '))) {
+        match (c.is_whitespace(), start) {
+            (true, Some(s)) => {
+                words.push((s, &r.command[s..i]));
+                start = None;
+            }
+            (false, None) => start = Some(i),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    for (k, &(s, w)) in words.iter().enumerate() {
+        if w == "finch" && words.get(k + 1).is_some_and(|n| n.1 == "serve") {
+            out.push_str(&r.command[at..s]);
+            out.push_str(&finch);
+            at = s + w.len();
+        }
+    }
+    out.push_str(&r.command[at..]);
+    out
+}
+
 /// remotes.ini: [name] sections of key = value lines; # starts a comment line.
 pub fn parse_config(text: &str) -> Result<Vec<Remote>, String> {
     let mut list: Vec<Remote> = Vec::new();
@@ -84,7 +127,7 @@ pub fn parse_config(text: &str) -> Result<Vec<Remote>, String> {
             if list.iter().any(|r| r.name == n) {
                 return Err(at(&format!("[{n}] twice")));
             }
-            list.push(Remote { name: n.to_string(), ssh: String::new(), command: DEFAULT_COMMAND.into(), idle: DEFAULT_IDLE, terminal: true });
+            list.push(Remote { name: n.to_string(), ssh: String::new(), command: DEFAULT_COMMAND.into(), idle: DEFAULT_IDLE, terminal: true, home: None });
             continue;
         }
         let (k, v) = line.split_once('=').ok_or_else(|| at("key = value expected"))?;
@@ -99,7 +142,9 @@ pub fn parse_config(text: &str) -> Result<Vec<Remote>, String> {
                 "no" | "false" | "off" => false,
                 _ => return Err(at("terminal: yes or no")),
             },
-            k => return Err(at(&format!("unknown key {k} (ssh, command, idle, terminal)"))),
+            "home" if home_ok(&v) => r.home = Some(v),
+            "home" => return Err(at("home: the folder there finch is in, from /, without ' or \\")),
+            k => return Err(at(&format!("unknown key {k} (ssh, command, idle, terminal, home)"))),
         }
     }
     for r in &list {
@@ -131,11 +176,12 @@ pub fn find(name: &str) -> Result<Remote, String> {
     if !dest_ok(name) {
         return Err(format!("--on {name}: not a remote (finch remote list) nor an ssh destination"));
     }
-    Ok(Remote { name: name.to_string(), ssh: name.to_string(), command: DEFAULT_COMMAND.into(), idle: DEFAULT_IDLE, terminal: true })
+    Ok(Remote { name: name.to_string(), ssh: name.to_string(), command: DEFAULT_COMMAND.into(), idle: DEFAULT_IDLE, terminal: true, home: None })
 }
 
 fn section(r: &Remote) -> String {
-    format!("[{}]\nssh = {}\ncommand = {}\nidle = {}\n{}", r.name, r.ssh, r.command, r.idle, if r.terminal { "" } else { "terminal = no\n" })
+    format!("[{}]\nssh = {}\ncommand = {}\nidle = {}\n{}{}", r.name, r.ssh, r.command, r.idle, if r.terminal { "" } else { "terminal = no\n" },
+            r.home.as_ref().map_or(String::new(), |h| format!("home = {h}\n")))
 }
 
 /// A query value, %-escaped.
@@ -181,18 +227,22 @@ fn remember(said: &Mutex<VecDeque<String>>, line: &str) {
 }
 
 /// The program that runs ssh: FINCH_SSH, else ssh (Windows 10 and 11 have it; Linux and macOS too).
-fn ssh_program() -> String {
+pub(crate) fn ssh_program() -> String {
     std::env::var("FINCH_SSH").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "ssh".into())
 }
+
+/// ssh's options for finch's connections: no escapes (~.) in the data, never wait for a password, notice a dead network.
+pub(crate) const SSH_OPTIONS: [&str; 10] =
+    ["-e", "none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"];
 
 impl Link {
     /// Connects and waits for finch serve's first line: as long as the remote takes (a job waiting in a queue), until
     /// `stop` says so. `status` hears what the remote says meanwhile (its scheduler's "queued", a login message).
     pub fn open(r: &Remote, stop: &dyn Fn() -> bool, status: &mut dyn FnMut(&str)) -> Result<Link, String> {
         let mut cmd = Command::new(ssh_program());
-        cmd.arg(if r.terminal { "-tt" } else { "-T" })
-            .args(["-e", "none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"])
-            .arg(&r.ssh).arg(if r.terminal { format!("stty raw -echo -iexten; {}", r.command) } else { r.command.clone() })
+        let command = command_line(r);
+        cmd.arg(if r.terminal { "-tt" } else { "-T" }).args(SSH_OPTIONS)
+            .arg(&r.ssh).arg(if r.terminal { format!("stty raw -echo -iexten; {command}") } else { command })
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         die_with_us(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e} (finch needs an ssh client)", ssh_program()))?;
@@ -242,8 +292,8 @@ impl Link {
                         let protocol = j.get("protocol").and_then(Json::num).unwrap_or(0.0) as u32;
                         link.version = j.get("version").and_then(Json::str).unwrap_or("?").to_string();
                         if protocol != PROTOCOL {
-                            return Err(format!("{} runs finch {}, which does not fit finch {} here: use the same version on both",
-                                               r.name, link.version, env!("CARGO_PKG_VERSION")));
+                            return Err(format!("{} runs finch {}, which does not fit finch {} here: use the same version on both (finch remote setup {} installs it there)",
+                                               r.name, link.version, env!("CARGO_PKG_VERSION"), r.name));
                         }
                         link.info = info_text(text);
                         return Ok(link);
@@ -272,12 +322,13 @@ impl Link {
         let said: Vec<String> = self.said.lock().unwrap_or_else(|e| e.into_inner()).iter()
             .filter(|l| !l.starts_with("Connection to ") && !l.contains("Warning: Permanently added")).cloned().collect();
         let last = said.last().map_or(String::new(), |l| l.trim_end_matches('.').to_string());
+        let name = &self.remote.name;
         let hint = if last.contains("serve: no such file") || last.contains("unknown option --idle") {
-            format!("; finch there is older than {}: update it", env!("CARGO_PKG_VERSION"))
+            format!("; finch there is older than {}: finch remote setup {name} updates it", env!("CARGO_PKG_VERSION"))
         } else if last.contains("ermission denied") || last.contains("Host key verification failed") {
             format!("; check that ssh {} works without a password", self.remote.ssh)
         } else if last.contains("not found") || last.contains("No such file") {
-            "; is finch on the command's PATH? give its full path in the command".to_string()
+            format!("; is finch installed there? finch remote setup {name} installs it (or give its full path in the command)")
         } else {
             String::new()
         };
@@ -346,7 +397,7 @@ impl Drop for Link {
 // a job waiting in a queue, which nothing would ever give up. Linux: the parent's death signal; Windows: a job object
 // that kills its processes when finch's handle to it closes (as finch ends, however it ends).
 #[cfg(target_os = "linux")]
-fn die_with_us(cmd: &mut Command) {
+pub(crate) fn die_with_us(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     extern "C" {
         fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
@@ -362,10 +413,10 @@ fn die_with_us(cmd: &mut Command) {
     }
 }
 #[cfg(not(target_os = "linux"))]
-fn die_with_us(_: &mut Command) {}
+pub(crate) fn die_with_us(_: &mut Command) {}
 
 #[cfg(windows)]
-fn die_with_us_child(child: &Child) {
+pub(crate) fn die_with_us_child(child: &Child) {
     use std::os::windows::io::AsRawHandle;
     type Handle = *mut std::ffi::c_void;
     #[repr(C)]
@@ -418,7 +469,7 @@ fn die_with_us_child(child: &Child) {
     }
 }
 #[cfg(not(windows))]
-fn die_with_us_child(_: &Child) {}
+pub(crate) fn die_with_us_child(_: &Child) {}
 
 /// The "info" object of finch serve's first line, as text.
 fn info_text(line: &str) -> String {
@@ -434,7 +485,7 @@ fn info_text(line: &str) -> String {
 // ---------------------------------------------------------------------------------------------------------------
 // finch remote
 
-const REMOTE_HELP: &str = "\
+pub(crate) const REMOTE_HELP: &str = "\
 finch remote: computers finch can run on over ssh (finch FILE --on NAME, finch gui --on NAME, or the page's device)
 
   finch remote list                         the remotes, and the file they are kept in
@@ -443,18 +494,35 @@ finch remote: computers finch can run on over ssh (finch FILE --on NAME, finch g
                                             COMMAND: how to start finch serve there (default: finch serve), e.g.
                                               finch remote add lab me@gpubox.example.org
                                               finch remote add cluster login.example.org \\
-                                                  srun --gres=gpu:1 --time=2:00:00 ~/venv/bin/finch serve
+                                                  srun --gres=gpu:1 --time=2:00:00 finch serve
+  finch remote setup NAME [--dir DIR] [--model 650m|3b|all|none] [--copy] [--yes]
+                                            install finch and its weights there (this version, from its GitHub
+                                            release, checked against the release's SHA256SUMS), then test it
   finch remote remove NAME
   finch remote test NAME                    connect, show what finch sees there, run finch test there
 
-The remote needs finch and its weights (pip install finch-engine; finch download), and ssh DESTINATION must work
-without a password (a key). The connection ends when finch here ends (also if it is killed), when the page goes
-back to this computer, or after 15 idle minutes; with a scheduler, the job ends with it, also one still queued.
+ssh DESTINATION must work without a password (a key). The connection ends when finch here ends (also if it is
+killed), when the page goes back to this computer, or after 15 idle minutes; with a scheduler, the job ends with it,
+also one still queued.
+
+finch remote setup: run it on your computer; the remote needs only ssh and sh (and curl or wget for downloads).
+  --dir DIR           the folder there for the program and the weights (asked, else ~/.local/share/finch; on a
+                      cluster, project storage is the better place: the weights are 0.7 GB, 2.9 GB more for 3b)
+  --model M           the weights: 650m (default), 3b, all, or none
+  --copy              download here and send the files over ssh (also what happens when the remote has no internet;
+                      the weights are sent if this computer has them)
+  --weights FILE      send this finch*.safetensors file instead of downloading weights
+  --yes               no questions (the plan is still shown)
+It shows its plan first. Running it again finds what is there: it only fills in what is missing, or updates a finch
+of another version. It then writes home = DIR into the remote's section, so a bare finch before serve in the command
+means DIR/finch (on every scheduler: the full path is put in the command). FINCH_RELEASE_URL: a folder with the
+programs and SHA256SUMS to use instead of GitHub's release (a mirror).
 
 In the file (finch remote list shows where), a remote may also say:
   idle = MINUTES      without a request before the connection ends (default 15)
   terminal = no       for an ssh that cannot give a terminal (ssh -T): a job still queued is then not given up
                       when the connection ends, only once it starts
+  home = DIR          finch's folder there (finch remote setup writes it)
 The command's options are finch serve's: e.g. finch serve --gpus all to use every card there. On the page and with
 --on, device auto means as the command says.";
 
@@ -468,7 +536,10 @@ pub fn main(argv: &[String]) {
                 println!("no remotes yet (finch remote add NAME DESTINATION [COMMAND]); they are kept in {}", path.display());
             }
             for r in &list {
-                println!("{:12}  ssh {}  then  {}   (idle {} min)", r.name, r.ssh, r.command, r.idle);
+                println!("{:12}  ssh {}  then  {}   (idle {} min)", r.name, r.ssh, command_line(r), r.idle);
+                if let Some(h) = &r.home {
+                    println!("{:12}  finch there: {h}/finch (home = {h}; finch remote setup {} updates it)", "", r.name);
+                }
             }
             if !list.is_empty() {
                 println!("(kept in {})", path.display());
@@ -486,7 +557,7 @@ pub fn main(argv: &[String]) {
                 fail(&format!("{name} is there already (finch remote remove {name} first)"));
             }
             let command = if argv.len() > 3 { argv[3..].join(" ") } else { DEFAULT_COMMAND.to_string() };
-            let r = Remote { name: name.clone(), ssh: dest.clone(), command, idle: DEFAULT_IDLE, terminal: true };
+            let r = Remote { name: name.clone(), ssh: dest.clone(), command, idle: DEFAULT_IDLE, terminal: true, home: None };
             let mut text = std::fs::read_to_string(&path).unwrap_or_default();
             if text.is_empty() {
                 text.push_str("# finch remotes (finch remote --help): ssh destination, the command that starts finch serve there,\n# minutes without a request before the connection ends\n");
@@ -500,7 +571,8 @@ pub fn main(argv: &[String]) {
                 let _ = std::fs::create_dir_all(d);
             }
             std::fs::write(&path, text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-            println!("added {name} (in {}); try it: finch remote test {name}", path.display());
+            println!("added {name} (in {})", path.display());
+            println!("to install finch there (or update it): finch remote setup {name}; if it is there already, try it: finch remote test {name}");
         }
         Some("remove") => {
             let Some(name) = argv.get(1) else { fail("usage: finch remote remove NAME") };
@@ -527,31 +599,39 @@ pub fn main(argv: &[String]) {
         Some("test") => {
             let Some(name) = argv.get(1) else { fail("usage: finch remote test NAME") };
             let r = find(name).unwrap_or_else(|e| fail(&e));
-            println!("ssh {}  then  {}", r.ssh, r.command);
-            let never = || false;
-            let start = std::time::Instant::now();
-            let mut link = Link::open(&r, &never, &mut |s| eprintln!("{s}")).unwrap_or_else(|e| fail(&e));
-            println!("finch {} is running on {} ({:.1} s to start)", link.version, r.name, start.elapsed().as_secs_f64());
-            let ok = std::cell::Cell::new(true);
-            for target in ["/tool?tool=info", "/tool?tool=test"] {
-                link.request(target, b"", &never, &mut |reply| {
-                    match reply {
-                        Reply::Fail(_, e) => {
-                            ok.set(false);
-                            println!("  error: {e}");
-                        }
-                        Reply::Line(l) => print_tool_line(&l, &ok),
-                    }
-                    true
-                }).unwrap_or_else(|e| fail(&e));
-            }
-            println!("{}", if ok.get() { "all good" } else { "something failed (above)" });
-            drop(link);
-            std::process::exit(if ok.get() { 0 } else { 1 });
+            std::process::exit(if test(&r) { 0 } else { 1 });
         }
+        Some("setup") => crate::setup::main(&argv[1..]),
         Some("-h" | "--help" | "help") => println!("{REMOTE_HELP}"),
         Some(x) => fail(&format!("remote: unknown command {x} (finch remote --help)")),
     }
+}
+
+/// `finch remote test`: connects, shows what finch sees there, runs its self-test; true if all went well.
+pub fn test(r: &Remote) -> bool {
+    println!("ssh {}  then  {}", r.ssh, command_line(r));
+    let never = || false;
+    let start = std::time::Instant::now();
+    let mut link = Link::open(r, &never, &mut |s| eprintln!("{s}")).unwrap_or_else(|e| crate::fail(&e));
+    println!("finch {} is running on {} ({:.1} s to start)", link.version, r.name, start.elapsed().as_secs_f64());
+    if link.version != env!("CARGO_PKG_VERSION") {
+        println!("  (finch {} here: finch remote setup {} installs the same version there)", env!("CARGO_PKG_VERSION"), r.name);
+    }
+    let ok = std::cell::Cell::new(true);
+    for target in ["/tool?tool=info", "/tool?tool=test"] {
+        link.request(target, b"", &never, &mut |reply| {
+            match reply {
+                Reply::Fail(_, e) => {
+                    ok.set(false);
+                    println!("  error: {e}");
+                }
+                Reply::Line(l) => print_tool_line(&l, &ok),
+            }
+            true
+        }).unwrap_or_else(|e| crate::fail(&e));
+    }
+    println!("{}", if ok.get() { "all good" } else { "something failed (above)" });
+    ok.get()
 }
 
 /// A tool's line (/tool's answer) as the command line shows it: the head, rows, the result.
@@ -693,7 +773,7 @@ mod tests {
         let t = "# c\n[lab]\nssh = me@box\n\n[hpc]\nssh = login\ncommand = srun --gres=gpu:1 finch serve\nidle = 5\n";
         let l = parse_config(t).unwrap();
         assert_eq!(l.len(), 2);
-        assert_eq!(l[0], Remote { name: "lab".into(), ssh: "me@box".into(), command: "finch serve".into(), idle: 15, terminal: true });
+        assert_eq!(l[0], Remote { name: "lab".into(), ssh: "me@box".into(), command: "finch serve".into(), idle: 15, terminal: true, home: None });
         assert!(!parse_config("[a]\nssh = x\nterminal = no\n").unwrap()[0].terminal);
         assert!(parse_config("[a]\nssh = x\nterminal = maybe\n").is_err());
         assert_eq!(l[1].command, "srun --gres=gpu:1 finch serve");
@@ -704,6 +784,26 @@ mod tests {
         assert!(parse_config("[a]\n").is_err());
         assert!(parse_config("[a]\nssh = x\nport = 2\n").is_err());
         assert!(parse_config("[a]\nssh=x\n[a]\nssh=y\n").is_err());
+    }
+    #[test]
+    fn home_and_the_command() {
+        let l = parse_config("[c]\nssh = login\ncommand = srun -J finch --gres=gpu:1  finch serve --device cpu\nhome = /proj/my finch/\n").unwrap();
+        assert_eq!(l[0].home.as_deref(), Some("/proj/my finch/"));
+        // only the finch before serve (not the job's name), the rest as written
+        assert_eq!(command_line(&l[0]), "srun -J finch --gres=gpu:1  '/proj/my finch/finch' serve --device cpu");
+        let mut r = l[0].clone();
+        r.home = None;
+        assert_eq!(command_line(&r), r.command); // without home: as 0.9.0 sent it
+        r.home = Some("/a".into());
+        r.command = "finch serve".into();
+        assert_eq!(command_line(&r), "'/a/finch' serve");
+        r.command = "/opt/finch serve; finch".into();
+        assert_eq!(command_line(&r), r.command);
+        assert!(parse_config("[c]\nssh = x\nhome = relative/dir\n").is_err());
+        assert!(parse_config("[c]\nssh = x\nhome = /it's\n").is_err());
+        // written back with the key
+        assert!(section(&l[0]).ends_with("home = /proj/my finch/\n"));
+        assert_eq!(parse_config(&section(&l[0])).unwrap()[0], l[0]);
     }
     #[test]
     fn escapes() {

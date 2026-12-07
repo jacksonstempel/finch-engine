@@ -8,7 +8,7 @@ use std::process::Command;
 const REPO: &str = "https://huggingface.co/ut-ornl-cmb/finch-engine/resolve/5ac8eec782ddfb716bb1459b4edf118bba27a814";
 
 /// name, file, bytes, SHA-256
-const MODELS: [(&str, &str, u64, &str); 2] = [
+pub(crate) const MODELS: [(&str, &str, u64, &str); 2] = [
     ("650m", "finch-650m.safetensors", 685_046_712, "bc37198a88d63c9166011339b8b507dd2b6aafbb069de8e14ddd7420ec98fcfc"),
     ("3b", "finch-3b.safetensors", 2_885_151_176, "71fe564b198fb18216fb13cb072bc3340d7abc6260ef18fce310f769058b6280"),
 ];
@@ -96,6 +96,7 @@ pub fn download(args: &[String]) {
             curl.args(["-q", "-fL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--retry", "3", "-C", "-", "-o"]).arg(&partial);
             curl.arg(if std::io::stderr().is_terminal() { "-#" } else { "-sS" });
             curl.arg("--").arg(&url);
+            crate::remote::die_with_us(&mut curl); // killed with finch (finch remote setup stops a download there so)
             match curl.status() {
                 Err(_) => crate::fail(&format!("download: curl not found; download {url} with a browser into {}", dir.display())),
                 Ok(s) if !s.success() => crate::fail(&format!("download: curl failed for {url} ({s}); run finch download again to resume")),
@@ -125,7 +126,7 @@ pub fn download(args: &[String]) {
 }
 
 /// The SHA-256 of a file, in hex.
-fn sha256_file(path: &Path) -> std::io::Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();
