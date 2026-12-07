@@ -80,6 +80,8 @@ button:hover{background:var(--ink);color:var(--bg)}
 .res{display:inline-flex;align-items:center;justify-content:center;width:11px;height:18px;padding:0;border-radius:0;cursor:default;flex:none}
 .res.dim:hover{background:var(--track)}
 .res.lit{background:rgba(var(--hi-rgb),var(--a))}
+.res-tip{position:fixed;z-index:50;display:none;padding:2px 6px;font-family:Consolas,Menlo,'SF Mono','DejaVu Sans Mono','Liberation Mono',ui-monospace,monospace;font-variant-numeric:slashed-zero;font-feature-settings:'zero' 1;border:1px solid var(--ink);background:var(--bg);color:var(--ink);font-size:11px;line-height:1.5;white-space:nowrap;pointer-events:none}
+.res-tip b{font-weight:bold}
 .res.lit:hover{background:rgba(var(--hi-rgb),calc(var(--a) + 0.18))}
 .res.hot{color:#fff}
 .res.hot:hover{background:rgb(var(--hi-deep))}
@@ -472,6 +474,27 @@ function takeFile(f) {
   refresh();
 }
 
+// the tooltip by the residue under the pointer in a sequence drawer (one for the page): above the residue, or below
+// it at the top of the window; it goes when the pointer leaves the sequence or anything scrolls
+var tip = null;
+function showTip(el, fill, idx) {
+  if (!tip) {
+    tip = document.createElement('div');
+    tip.className = 'res-tip';
+    document.body.appendChild(tip);
+  }
+  fill(tip, idx);
+  var r = el.getBoundingClientRect(), below = r.top < 32;
+  tip.style.left = Math.round(r.left + r.width / 2) + 'px';
+  tip.style.top = Math.round(below ? r.bottom + 4 : r.top - 4) + 'px';
+  tip.style.transform = below ? 'translate(-50%, 0)' : 'translate(-50%, -100%)';
+  tip.style.display = 'block';
+}
+function hideTip() {
+  if (tip) tip.style.display = 'none';
+}
+window.addEventListener('scroll', hideTip, true);
+
 // renders one protein card with collapsible sequence/focus drawer and clickable specific -> broader GO lineage
 function renderProtein(p) {
   var card = document.createElement('div');
@@ -569,25 +592,29 @@ function renderProtein(p) {
     foot.appendChild(footInfo);
     foot.appendChild(footRight);
 
-    function showPos(idx) {
-      posSpan.textContent = '';
+    // a residue and, with attention weights, its weight: in the footer for the peak, and in a tooltip by the residue
+    // under the pointer (a long sequence puts the footer off the screen)
+    function describe(el, idx) {
+      el.textContent = '';
       var b = document.createElement('b');
       b.textContent = p.seq.charAt(idx) + String(idx + 1);
-      posSpan.appendChild(b);
+      el.appendChild(b);
       if (hasFocus) {
-        posSpan.appendChild(document.createTextNode(' \u00b7 ' + Number(p.focus[idx]).toFixed(1) + '\u00d7 baseline'));
+        el.appendChild(document.createTextNode(' \u00b7 ' + Number(p.focus[idx]).toFixed(1) + '\u00d7 baseline'));
       }
     }
     if (hasFocus) {
       var topI = 0, k;
       for (k = 1; k < p.focus.length; k++) if (p.focus[k] > p.focus[topI]) topI = k;
-      showPos(topI);
+      describe(posSpan, topI);
+      posSpan.insertBefore(document.createTextNode('peak '), posSpan.firstChild);
     }
 
     var start, i, end, line, idxEl, chars, sp, a;
     function bindHover(el, pos) {
-      el.addEventListener('mouseenter', function () { showPos(pos); });
+      el.addEventListener('mouseenter', function () { showTip(el, describe, pos); });
     }
+    seqWrap.addEventListener('mouseleave', hideTip);
     for (start = 0; start < p.seq.length; start += 60) {
       line = document.createElement('div');
       line.className = 'seq-line';
