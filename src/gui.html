@@ -1154,12 +1154,12 @@ function save() {
   setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 1000);
 }
 
-// advanced: the run row, the cards and the CPU threads, under the settings in the same box; whether it is open and
-// the cards and threads are remembered as the theme is (a cookie)
+// advanced: the run row, the cards and the CPU threads, under the settings in the same box. It always starts closed;
+// the cards and threads are remembered as the theme is (a cookie, whose first field once said whether it was open)
 function remember() {
   var picked = [], el = document.querySelectorAll('input[name="card"]:checked'), i;
   for (i = 0; i < el.length; i++) picked.push(el[i].value);
-  var v = ($('adv').style.display === 'none' ? '0' : '1') + '|' + cardsValue(picked, radio('cards')).replace(/,/g, '.') + '|' + $('threads').value.trim().replace(/[^0-9]/g, '');
+  var v = '0|' + cardsValue(picked, radio('cards')).replace(/,/g, '.') + '|' + $('threads').value.trim().replace(/[^0-9]/g, '');
   document.cookie = 'finch_adv=' + v + '; path=/; max-age=31536000; SameSite=Strict';
 }
 
@@ -1369,7 +1369,6 @@ fetch('/info' + query('')).then(function (r) { return r.json(); }).then(function
   if (info.gpus && info.gpus !== 'auto') pickCards(info.gpus);
   var m = /(?:^|; )finch_adv=([01])\|([a-z0-9.]*)\|([0-9]*)/.exec(document.cookie || '');
   if (m) {
-    showAdvanced(m[1] === '1');
     if (m[2]) pickCards(m[2].replace(/\./g, ','));
     if (threadsValue(m[3], cpus)) $('threads').value = m[3];
   }
