@@ -2,6 +2,8 @@
 //! - Tier 1 (`CoopMat`): hardware 16x16x16 cooperative matrix (`VK_KHR_cooperative_matrix`), FP16 -> FP32.
 //! - Tier 2 (`F16`): 64x64x32 shared-memory tiled GEMM with FP16 SRAM tiles and FP32 accumulation.
 //! - Tier 3 (`Fp32`): universal Vulkan 1.1 FP32 fallback (no optional feature or extension).
+//! The first tier the device supports is used; where that is the cooperative matrices, they are timed against the
+//! next tier when the device is opened, and the faster of the two is used (`open_with`).
 //! Override via `FINCH_VK_TIER=coopmat|f16|fp32` (or `auto`).
 //!
 //! Five shaders (shaders/*.comp): embed, layernorm, linear[_f16|_coopmat], rotary, attention. The activations are
@@ -28,6 +30,8 @@ const SUBMIT_SECONDS: f64 = 0.2; // aimed duration of one submit
 const BATCH_SECONDS: f64 = 4.0; // aimed duration of one batch at most (batch_tokens)
 const MIN_BUDGET: f64 = 1e8; // floating-point operations per submit at least
 const ATTENTION_COST: f64 = 3.0; // an attention operation costs about this many linear-layer operations
+const TRIAL_ROWS: usize = 128; // rows of the first layer's MLP input that a trial of a tier runs (open_with)
+const TRIAL_MARGIN: f64 = 1.1; // the tier after the cooperative matrices is taken when its trial is this much faster
 const QUERIES: u32 = 256; // timestamp queries per submit (two per dispatch), with FINCH_TIMERS
 
 const LINEAR_FP32_GROUP: (usize, usize) = (32, 32); // token rows and outputs per workgroup of linear.comp
@@ -773,70 +777,94 @@ impl Gpu {
             Err(_) => None,
         };
         let debug = std::env::var_os("FINCH_DEBUG").is_some();
+        // SAFETY: Vulkan is called as its specification asks
+        let candidates: Vec<Tier> = unsafe {
+            let (f, inst) = instance()?;
+            let res = (|| -> Result<(String, Caps), String> {
+                let p = Dev::select_device(&f, inst, pick)?;
+                let caps = probe(&f, &p);
+                Ok((p.name, caps))
+            })();
+            (f.vkDestroyInstance)(inst, null());
+            let (pname, caps) = res?;
+            match forced {
+                Some(t) => {
+                    if !caps.supports(t) {
+                        return Err(format!("{pname}: FINCH_VK_TIER={} requested, but this device lacks its requirements", t.label()));
+                    }
+                    vec![t]
+                }
+                None => Tier::ALL.into_iter().filter(|&t| caps.supports(t)).collect(),
+            }
+        };
+        // The tiers in the order to try them: the best on paper first, the next one if it does not open. The
+        // cooperative matrices are not always the fastest (on an RTX 3050 Ti they run at 0.6 of the tiled FP16
+        // shader's speed), so that tier is timed against the next one in a trial of each (the first layer alone); the
+        // next one has to win by TRIAL_MARGIN, so that the choice, and with it the last digits of the scores, does
+        // not change from run to run.
+        let mut order = candidates;
+        if order.len() > 1 && order[0] == Tier::CoopMat {
+            let trial = |tier: Tier| {
+                let speed = Gpu::open_tier(m, pick, false, tier, true).map(|g| g.speed());
+                if debug {
+                    match &speed {
+                        Ok(s) => eprintln!("Vulkan {} tier: trial at {:.0} GFLOP/s", tier.label(), s / 1e9),
+                        Err(e) => eprintln!("Vulkan {} tier failed ({e})", tier.label()),
+                    }
+                }
+                speed
+            };
+            match (trial(order[0]), trial(order[1])) {
+                (Ok(first), Ok(next)) if next > TRIAL_MARGIN * first => order.swap(0, 1),
+                (Err(_), Ok(_)) => order.rotate_left(1),
+                _ => {}
+            }
+        }
+        let mut last_err = String::new();
+        for (i, &tier) in order.iter().enumerate() {
+            match Gpu::open_tier(m, pick, timers, tier, false) {
+                Ok(g) => return Ok(g),
+                Err(e) if i + 1 < order.len() => {
+                    if debug {
+                        eprintln!("Vulkan {} tier failed ({e}); falling back", tier.label());
+                    }
+                    last_err = e;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err)
+    }
+
+    /// The device opened with `tier` and the weights uploaded. `trial`: the first layer only and a small pass, for
+    /// `open_with` to measure the tier's speed.
+    fn open_tier(m: &Model, pick: Option<&str>, timers: bool, tier: Tier, trial: bool) -> Result<Gpu, String> {
+        let (w, ffn, hd, vocab) = (m.width, m.ffn, m.head_dim, m.embed.len() / m.width.max(1));
+        let debug = std::env::var_os("FINCH_DEBUG").is_some() && !trial;
+        let model_layers = if trial { &m.layers[..m.layers.len().min(1)] } else { &m.layers[..] };
         // SAFETY: Vulkan is called as its specification asks; `d` owns every object and outlives its use
         unsafe {
-            let candidates: Vec<Tier> = {
-                let (f, inst) = instance()?;
-                let res = (|| -> Result<(String, Caps), String> {
-                    let p = Dev::select_device(&f, inst, pick)?;
-                    let caps = probe(&f, &p);
-                    Ok((p.name, caps))
-                })();
-                (f.vkDestroyInstance)(inst, null());
-                let (pname, caps) = res?;
-                match forced {
-                    Some(t) => {
-                        if !caps.supports(t) {
-                            return Err(format!("{pname}: FINCH_VK_TIER={} requested, but this device lacks its requirements", t.label()));
-                        }
-                        vec![t]
-                    }
-                    None => Tier::ALL.into_iter().filter(|&t| caps.supports(t)).collect(),
-                }
-            };
-
-            let mut opened = None;
-            let mut last_err = String::new();
-            for (idx, &tier) in candidates.iter().enumerate() {
-                let attempt = (|| -> Result<(Dev, String, Caps), String> {
-                    let (mut d, name, caps) = Dev::open(pick, timers, tier)?;
-                    for (i, &(base_spv, bindings, _)) in SHADERS.iter().enumerate() {
-                        let (spirv, constant) = match i {
-                            2 => (tier.linear_spirv(), (tier == Tier::CoopMat).then_some(caps.coop_wg_size)),
-                            4 => (base_spv, Some((hd / 4) as u32)),
-                            _ => (base_spv, None),
-                        };
-                        d.pipeline(spirv, bindings, constant).map_err(|e| format!("{name}: shader {}: {e}", KIND_NAMES[i]))?;
-                    }
-                    Ok((d, name, caps))
-                })();
-                match attempt {
-                    Ok(ok) => {
-                        opened = Some((tier, ok.0, ok.1));
-                        break;
-                    }
-                    Err(e) if forced.is_none() && idx + 1 < candidates.len() => {
-                        if debug {
-                            eprintln!("Vulkan {} tier failed ({e}); falling back", tier.label());
-                        }
-                        last_err = e;
-                    }
-                    Err(e) => return Err(e),
-                }
+            let (mut d, name, caps) = Dev::open(pick, timers, tier)?;
+            for (i, &(base_spv, bindings, _)) in SHADERS.iter().enumerate() {
+                let (spirv, constant) = match i {
+                    2 => (tier.linear_spirv(), (tier == Tier::CoopMat).then_some(caps.coop_wg_size)),
+                    4 => (base_spv, Some((hd / 4) as u32)),
+                    _ => (base_spv, None),
+                };
+                d.pipeline(spirv, bindings, constant).map_err(|e| format!("{name}: shader {}: {e}", KIND_NAMES[i]))?;
             }
-            let (tier, mut d, name) = opened.ok_or(last_err)?;
             let linear_group = tier.group();
 
             // memory: the int8 weights, and per token the five activation buffers (x, h, ctx: width; qkv: 3 width; f: ffn)
-            let weights: u64 = m.layers.iter().map(|l| [&l.qkv, &l.out, &l.fc1, &l.fc2].map(|x| x.w.len() as u64).iter().sum::<u64>()).sum();
+            let weights: u64 = model_layers.iter().map(|l| [&l.qkv, &l.out, &l.fc1, &l.fc2].map(|x| x.w.len() as u64).iter().sum::<u64>()).sum();
             let (per_token, widest) = (((6 * w + ffn) * 4 + 12) as u64, (3 * w).max(ffn) as u64 * 4);
             let cap = ((d.heap / 2).saturating_sub(weights) / per_token).min(d.max_range.min(1 << 30) / widest).clamp(1024, MAX_TOKENS as u64);
             if cap * widest > d.max_range || (weights + cap * per_token) as f64 > 0.9 * d.heap as f64 {
                 return Err(format!("{name}: too little memory for this model ({:.1} GB needed, {:.1} GB there)",
                                    (weights + cap * per_token) as f64 / 1e9, d.heap as f64 / 1e9));
             }
-            let cap = cap as usize;
-            d.set_pool(4 + 6 * m.layers.len() as u32)?;
+            let cap = if trial { 1024 } else { cap as usize };
+            d.set_pool(4 + 6 * model_layers.len() as u32)?;
             let mut bufs = [0; 7];
             for (i, floats) in [1, 2, w, w, 3 * w, w, ffn].into_iter().enumerate() {
                 bufs[i] = d.buffer((cap * floats * 4) as u64, false)?.0;
@@ -865,7 +893,7 @@ impl Gpu {
 
             // one buffer per layer: the four int8 matrices, their scale | bias, the two LayerNorms' gain | bias
             let mut layers = Vec::new();
-            for l in &m.layers {
+            for l in model_layers {
                 let mut blob = Blob::new(d.align as usize);
                 let mats = [&l.qkv, &l.out, &l.fc1, &l.fc2].map(|lin| (blob.add(&[&lin.w[..]]), blob.add(&[&lin.scale[..], &lin.bias[..]])));
                 let norms = [&l.ln1, &l.ln2].map(|n| blob.add(&[&n.gain[..], &n.bias[..]]));
@@ -895,12 +923,21 @@ impl Gpu {
                               budget: MIN_BUDGET, adapt: true, used: 0.0, stamps: Vec::new(), times: [0.0; 5], submits: (0, 0.0, 0.0) };
             // the first budget: the speed of the first layer's MLP input on a few rows of zeros, measured on the second
             // run (the first one lets the driver finish preparing the shader)
+            // (a trial, which compares tiers: more rows, and the better of two runs after the first)
             if let Some(op) = g.layers.first().map(|l| l[6]) {
-                g.d.upload(g.bufs[H], 0, &vec![0f32; 64 * w])?;
-                for _ in 0..2 {
+                let (rows, runs) = if trial { (TRIAL_ROWS, 3) } else { (64, 2) };
+                g.d.upload(g.bufs[H], 0, &vec![0f32; rows * w])?;
+                let mut fastest = MIN_BUDGET;
+                for i in 0..runs {
                     g.budget = f64::INFINITY;
-                    g.run(op, 0, 64, None)?;
-                    g.budget = (64.0 * op.cost / g.flush()?.max(1e-6) * SUBMIT_SECONDS).max(MIN_BUDGET);
+                    g.run(op, 0, rows, None)?;
+                    g.budget = (rows as f64 * op.cost / g.flush()?.max(1e-6) * SUBMIT_SECONDS).max(MIN_BUDGET);
+                    if i > 0 {
+                        fastest = fastest.max(g.budget);
+                    }
+                }
+                if trial {
+                    g.budget = fastest;
                 }
                 g.times = [0.0; 5];
                 g.submits = (0, 0.0, 0.0);

@@ -83,7 +83,7 @@ With `--device auto` (default), finch selects the best working backend in order:
 
 1. **Apple Metal** (macOS) — `simdgroup_matrix` FP16 GEMM + tiled FlashAttention on Apple Silicon, FP32 fallback on Intel/AMD Macs.
 2. **NVIDIA CUDA** — Hopper (`sm_90`) or Ampere+ (`sm_80+`) tensor-core kernels with dual-stream H2D / compute / D2H overlap and multi-GPU work-stealing (`--gpus auto|all|N|0,2`, respects `CUDA_VISIBLE_DEVICES`).
-3. **Vulkan** — tiered kernels: `VK_KHR_cooperative_matrix` (`CoopMat`) → tiled SRAM FP16 → FP32 fallback.
+3. **Vulkan** — tiered kernels: `VK_KHR_cooperative_matrix` (`CoopMat`) → tiled SRAM FP16 → FP32 fallback. Where cooperative matrices exist, finch times them against the tiled tier at start-up and uses the faster.
 4. **CPU** — exact `int16 × int8` SIMD kernels: AVX-512+VNNI, AVX2+VNNI, AVX2, ARM64 `i8mm` / `dotprod` / NEON, and scalar fallback.
 
 Rough throughput with the 650M model: ~650 proteins/s on an NVIDIA H100, a few proteins/s on a laptop CPU.
