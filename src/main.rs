@@ -1565,6 +1565,47 @@ fn predict_stream(e: &Emitter, dev: &mut Device, budget: usize, delim: bool, out
     emitted
 }
 
+/// The progress lines of a run from a file, one every 2 s at most. Results come back a batch at a time (and in input
+/// order), so a speed measured at a batch's first result would count the whole batch's time but one protein of it:
+/// the time left comes from the speed up to the end of the last batch (a result after a pause of 50 ms or more
+/// starts a new one), and is left out until a batch has ended.
+struct Progress {
+    start: Instant,
+    total: usize,          // proteins of the run
+    residues: usize,       // residues of the run
+    base: usize,           // residues done before it (by an earlier run, when resuming)
+    last: (Instant, usize), // the last result: when, and the residues done then
+    speed: Option<f64>,    // residues per second up to the end of the last batch
+    shown: Option<Instant>,
+}
+
+impl Progress {
+    fn new(start: Instant, total: usize, residues: usize, base: usize) -> Progress {
+        Progress { start, total, residues, base, last: (start, base), speed: None, shown: None }
+    }
+
+    /// A result at `now`, with `done` proteins and `done_residues` residues done in all: the line to show, if due.
+    fn result(&mut self, now: Instant, done: usize, done_residues: usize) -> Option<String> {
+        let (t, r) = self.last;
+        if now.duration_since(t).as_secs_f64() >= 0.05 && r > self.base {
+            self.speed = Some((r - self.base) as f64 / t.duration_since(self.start).as_secs_f64().max(1e-9));
+        }
+        self.last = (now, done_residues);
+        let since = |t: Instant| now.duration_since(t).as_secs_f64();
+        if self.total <= 1 || (since(self.shown.unwrap_or(self.start)) <= 2.0 && done < self.total) {
+            return None;
+        }
+        self.shown = Some(now);
+        let el = since(self.start);
+        Some(match self.speed {
+            Some(v) if done < self.total => {
+                format!("{done} of {} proteins, {el:.0} s, about {:.0} s left", self.total, (self.residues - done_residues) as f64 / v)
+            }
+            _ => format!("{done} of {} proteins, {el:.0} s", self.total),
+        })
+    }
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(String::as_str) == Some("gui") || (argv.is_empty() && cfg!(windows)) {
@@ -1716,7 +1757,8 @@ fn main() {
         let start = Instant::now();
         let (total, residues): (usize, usize) = (seqs.len(), seqs.iter().map(|s| s.chars().count()).sum());
         let resumed_residues: usize = seqs[..resumed_done].iter().map(|s| s.chars().count()).sum();
-        let (mut done, mut done_residues, mut shown) = (resumed_done, resumed_residues, Instant::now());
+        let (mut done, mut done_residues) = (resumed_done, resumed_residues);
+        let mut progress = Progress::new(start, total, residues, resumed_residues);
         run(&m, &mut dev, &seqs[resumed_done..], budget, &mut |local_p, s| {
             let p = resumed_done + local_p;
             let len = seqs[p].chars().count();
@@ -1726,11 +1768,8 @@ fn main() {
             }
             done += 1;
             done_residues += len;
-            if total > 1 && (shown.elapsed().as_secs_f64() > 2.0 || done == total) {
-                let el = start.elapsed().as_secs_f64();
-                let new_residues = done_residues - resumed_residues;
-                eprintln!("{done} of {total} proteins, {:.0} s, about {:.0} s left", el, el * (residues - done_residues) as f64 / new_residues.max(1) as f64);
-                shown = Instant::now();
+            if let Some(line) = progress.result(Instant::now(), done, done_residues) {
+                eprintln!("{line}");
             }
         });
         let s = start.elapsed().as_secs_f64();
@@ -1757,6 +1796,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_estimates_from_whole_batches() {
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + std::time::Duration::from_secs_f64(s);
+        // 400 proteins of 258 residues, resumed after 126; batches of 126 come back at 3 s and 6 s, the last 22 at 6.6 s
+        let mut p = Progress::new(t0, 400, 400 * 258, 126 * 258);
+        assert_eq!(p.result(at(3.0), 127, 127 * 258).as_deref(), Some("127 of 400 proteins, 3 s")); // no batch ended yet
+        for i in 1..126 {
+            assert!(p.result(at(3.0 + i as f64 * 1e-5), 127 + i, (127 + i) * 258).is_none());
+        }
+        // the first batch: 126 proteins in 3 s, so the 147 left take about 3.5 s (the old estimate said 765 s at 3 s)
+        let line = p.result(at(6.0), 253, 253 * 258).unwrap();
+        let left: f64 = line.strip_prefix("253 of 400 proteins, 6 s, about ").and_then(|r| r.strip_suffix(" s left")).unwrap().parse().unwrap();
+        assert!((3.0..=4.0).contains(&left), "{line}");
+        assert!(p.result(at(6.0 + 1e-5), 254, 254 * 258).is_none()); // one line every 2 s at most
+        assert_eq!(p.result(at(6.6), 400, 400 * 258).as_deref(), Some("400 of 400 proteins, 7 s")); // and always the last
+    }
 
     #[test]
     fn civil_date_and_gaf_sanitization() {
