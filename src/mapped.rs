@@ -6,7 +6,18 @@
 //! The file must not change while finch runs (a truncated mapped file is a crash, as with any mapped file).
 use std::fs::File;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Read weights files whole into memory instead of mapping them (`finch serve`): on a cluster a mapped file on
+/// network storage is read page by page while the first proteins run, which stalls them; one sequential read
+/// before any work is quick, and the copy then stays in memory (it is not a cache the system may drop).
+static READ_WHOLE: AtomicBool = AtomicBool::new(false);
+
+/// Weights files opened from now on are read whole into memory (see `READ_WHOLE`).
+pub fn read_whole() {
+    READ_WHOLE.store(true, Ordering::SeqCst);
+}
 
 pub struct Map {
     ptr: *const u8,
@@ -29,7 +40,8 @@ impl Map {
             .ok()
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| "file is too large to map".to_string())?;
-        let map = match os::map(file, len) {
+        let mapped = if READ_WHOLE.load(Ordering::SeqCst) { None } else { os::map(file, len) };
+        let map = match mapped {
             Some(ptr) => Arc::new(Map { ptr, len, owned: None }),
             None => {
                 let mut buf = vec![0u64; len.div_ceil(8)];

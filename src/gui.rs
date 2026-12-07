@@ -1001,6 +1001,7 @@ pub fn serve_main(argv: &[String]) {
             _ => rest.push(a.clone()),
         }
     }
+    crate::mapped::read_whole(); // the weights read before the first proteins, and kept in memory
     let st = match setup(&rest, "serve") {
         Ok(st) => st,
         Err(e) => {
