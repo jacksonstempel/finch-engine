@@ -746,7 +746,7 @@ fn make_job(req: &Request, body: Vec<u8>, held: Option<Held>, defaults: &Spec, s
     let (tx, rx) = sync_channel(QUEUED_LINES);
     let job = match req.path.as_str() {
         "/load" => Job::Load { slot, spec, reply: tx },
-        "/predict" => Job::Predict { slot, spec, report: report(req)?, detail: detail(req)?, body, held, reply: tx, cancel: cancel.clone() },
+        "/predict" => Job::Predict { slot, spec, report: report(req)?, detail: detail(req)?, focus: focus(req)?, body, held, reply: tx, cancel: cancel.clone() },
         "/tool" => Job::Tool { tool: choice(req, "tool", &TOOLS)?, slot, spec, reply: tx, cancel: cancel.clone() },
         _ => return reject(404, "not found"),
     };
@@ -794,7 +794,7 @@ fn remote_request(s: &mut TcpStream, req: &Request, body: Vec<u8>, length: usize
     // the settings checked here as for this computer (finch serve checks them again); without cards and threads,
     // the remote's own (its command's options)
     let mut target = req.path.clone();
-    for (i, k) in ["model", "tool", "device", "cards", "threads", "specific", "min", "top", "detail"].iter().filter(|k| req.param(k).is_some()).enumerate() {
+    for (i, k) in ["model", "tool", "device", "cards", "threads", "specific", "min", "top", "detail", "focus"].iter().filter(|k| req.param(k).is_some()).enumerate() {
         target.push_str(&format!("{}{k}={}", if i == 0 { '?' } else { '&' }, crate::remote::escape(req.param(k).unwrap())));
     }
     if req.param("model").is_some() {
@@ -876,6 +876,10 @@ fn start_remote(r: crate::remote::Remote, gone: Arc<AtomicBool>, open: Arc<Atomi
                 }
             }
             let l = link.as_mut().unwrap();
+            // what the remote has (its processor's threads, a usable GPU), for the page's CPU threads row
+            if l.info.starts_with('{') {
+                let _ = job.reply.send(Msg::Line(format!("{{\"remote\":{}}}", l.info)));
+            }
             let name = r.name.clone();
             let result = l.request(&job.target, &job.body, &stop, &mut |reply| match reply {
                 Reply::Line(x) => job.reply.send(Msg::Line(relabel(x, &name))).is_ok(),
@@ -1226,6 +1230,16 @@ fn detail(req: &Request) -> Result<bool, Reject> {
     }
 }
 
+/// Whether a prediction with detail computes the attention focus (focus=on, the default; the page's "attention"
+/// switch): off leaves the lineage and the sequence, and saves the focus's (small) cost.
+fn focus(req: &Request) -> Result<bool, Reject> {
+    match req.param("focus").unwrap_or("on") {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => reject(400, "focus: on or off expected"),
+    }
+}
+
 /// The report the settings ask for: as `finch FASTA [--no-parents] --min-score MIN --top TOP`.
 pub fn report(req: &Request) -> Result<go::Report, Reject> {
     let no_parents = match req.param("specific").unwrap_or("on") {
@@ -1247,7 +1261,7 @@ pub fn report(req: &Request) -> Result<go::Report, Reject> {
 
 enum Job {
     Load { slot: usize, spec: Spec, reply: SyncSender<Msg> },
-    Predict { slot: usize, spec: Spec, report: go::Report, detail: bool, body: Vec<u8>, held: Option<Held>, reply: SyncSender<Msg>, cancel: Arc<AtomicBool> },
+    Predict { slot: usize, spec: Spec, report: go::Report, detail: bool, focus: bool, body: Vec<u8>, held: Option<Held>, reply: SyncSender<Msg>, cancel: Arc<AtomicBool> },
     Tool { tool: usize, slot: usize, spec: Spec, reply: SyncSender<Msg>, cancel: Arc<AtomicBool> },
 }
 
@@ -1358,8 +1372,8 @@ impl Worker {
                 };
                 let _ = reply.send(msg);
             }
-            Job::Predict { slot, spec, report, detail, body, held, reply, cancel } => {
-                self.predict(slot, &spec, &report, detail, &body, &reply, &cancel);
+            Job::Predict { slot, spec, report, detail, focus, body, held, reply, cancel } => {
+                self.predict(slot, &spec, &report, detail, focus, &body, &reply, &cancel);
                 drop((body, held)); // the claim on MAX_HELD ends with the body
             }
             Job::Tool { tool, slot, spec, reply, cancel } => {
@@ -1392,7 +1406,7 @@ impl Worker {
         Ok(())
     }
 
-    fn predict(&mut self, slot: usize, spec: &Spec, report: &go::Report, detail: bool, body: &[u8], reply: &SyncSender<Msg>, cancel: &Arc<AtomicBool>) {
+    fn predict(&mut self, slot: usize, spec: &Spec, report: &go::Report, detail: bool, focus: bool, body: &[u8], reply: &SyncSender<Msg>, cancel: &Arc<AtomicBool>) {
         if cancel.load(Ordering::SeqCst) {
             return;
         }
@@ -1428,7 +1442,7 @@ impl Worker {
         let works: Vec<f64> = lengths.iter().map(|&len| protein_work(m, len)).collect();
         let work_total: f64 = works.iter().sum();
         let want_seq = detail && residues <= MAX_SEQ_RESIDUES;
-        let want_focus = want_seq && (dev.path() != "metal" || (seqs.len() <= MAX_FOCUS_PROTEINS_METAL && residues <= MAX_FOCUS_RESIDUES_METAL));
+        let want_focus = want_seq && focus && (dev.path() != "metal" || (seqs.len() <= MAX_FOCUS_PROTEINS_METAL && residues <= MAX_FOCUS_RESIDUES_METAL));
         let terms_of = |p: usize, raw: &[f32], focus: &[f32], work_done: f64| {
             let prop = ontology.propagate(raw);
             let terms: Vec<TermLineage<'_>> = report.select(ontology, &prop, raw).into_iter().map(|j| {
@@ -1442,7 +1456,8 @@ impl Worker {
             protein_detail_json(&ids[p], &headers[p], lengths[p], works[p], work_done, &terms, seq_opt, focus)
         };
         let budget = dev.budget();
-        let kept = self.last.as_ref().is_some_and(|c| c.key == key);
+        // kept scores serve again, unless focus is wanted now and they were kept without it
+        let kept = self.last.as_ref().is_some_and(|c| c.key == key && (!want_focus || !c.focus.is_empty()));
         let head = format!(
             "{{\"total\":{},\"residues\":{residues},\"work_total\":{work_total:.6},\"kept\":{kept},\"model\":{},\"device\":{}}}",
             seqs.len(), json_str(&m.name), json_str(&dev.name)
@@ -1457,7 +1472,7 @@ impl Worker {
             let mut work_done = 0.0f64;
             for p in 0..seqs.len() {
                 work_done += works[p];
-                let foc = last.focus.get(p).map(Vec::as_slice).unwrap_or(&[]);
+                let foc = if want_focus { last.focus.get(p).map(Vec::as_slice).unwrap_or(&[]) } else { &[] };
                 if cancel.load(Ordering::SeqCst) || reply.send(Msg::Line(terms_of(p, &last.raw[p * n..(p + 1) * n], foc, work_done))).is_err() {
                     return;
                 }

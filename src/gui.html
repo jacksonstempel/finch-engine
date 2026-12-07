@@ -160,6 +160,7 @@ button:hover{background:var(--ink);color:var(--bg)}
 <div id="l-tool" class="full">run</div><div role="radiogroup" aria-labelledby="l-tool" class="seg full"><label class="pick"><input type="radio" name="tool" value="predict" checked><span>predict</span></label><label class="pick"><input type="radio" name="tool" value="info"><span>info</span></label><label class="pick"><input type="radio" name="tool" value="test"><span>test</span></label><label class="pick"><input type="radio" name="tool" value="bench"><span>bench</span></label></div>
 <div id="l-cards" class="full" style="display: none">cards</div><div id="cards" role="group" aria-labelledby="l-cards" class="seg wrap full" style="display: none"><label class="pick"><input type="radio" name="cards" value="auto" checked><span>auto</span></label><label class="pick"><input type="radio" name="cards" value="all"><span>all</span></label></div>
 <label for="threads" id="l-threads">CPU threads</label><div class="threads" id="threads-row"><span class="spin"><input id="threads" class="num" type="number" min="1" step="1" value=""><button class="up" id="thr-up" type="button" tabindex="-1" aria-label="more threads">&#9650;</button><button class="down" id="thr-down" type="button" tabindex="-1" aria-label="fewer threads">&#9660;</button></span><span id="cpus"></span></div>
+<div id="l-focus">attention</div><div role="radiogroup" aria-labelledby="l-focus" class="seg" title="Color each sequence by where the model looked (on), or show the sequence plain (off)"><label class="pick"><input type="radio" name="focus" value="on" checked><span>on</span></label><label class="pick"><input type="radio" name="focus" value="off"><span>off</span></label></div>
 </div>
 </div>
 </div>
@@ -278,6 +279,38 @@ function cardsValue(picked, choice) {
   return picked.length ? picked.join(',') : choice;
 }
 
+// the processor threads where the model runs: this computer's, or a remote's once it said (else 0: unknown)
+function cpusAt(w) { return w ? (remoteHw[w] ? remoteHw[w].cpus || 0 : 0) : cpus; }
+
+// the box shows the threads of the place chosen: switching keeps each place's own number
+function syncThreads() {
+  var w = where(), n = cpusAt(w);
+  if (threadsAt !== w) {
+    threadsOf[threadsAt] = $('threads').value;
+    threadsAt = w;
+    $('threads').value = threadsOf[w] !== undefined ? threadsOf[w] : (w ? (remoteHw[w] ? String(remoteHw[w].threads || n) : '') : String(cpus));
+  }
+  if (w && n && $('threads').value === '') $('threads').value = String(remoteHw[w].threads || n);
+  $('threads').max = String(n || 1);
+  $('cpus').textContent = n ? 'of ' + n : '';
+}
+
+// this computer's threads (from /info, or remembered): into the box if it shows them, else kept for it
+function setThreadsHere(v) {
+  if (threadsAt === '') $('threads').value = v;
+  else threadsOf[''] = v;
+  syncThreads();
+}
+
+// a remote said what it has (on each request there)
+function remoteSeen(info) {
+  var w = where();
+  if (!w) return;
+  remoteHw[w] = { cpus: info.cpus || 0, threads: info.threads || info.cpus || 0, gpu: !!info.gpu };
+  syncThreads();
+  refresh();
+}
+
 // CPU threads as typed: a whole number from 1 to the processor's threads, else null
 function threadsValue(text, most) {
   var t = text.trim();
@@ -343,13 +376,16 @@ var busy = '';           // a model being loaded
 var note = '';           // a word under RUN for two seconds (see say)
 var noteTimer = 0;
 var running = null;      // {kind, ctrl, visible, ...} while a request runs (see predict, tool)
-var ran = null;          // {body, name, model, dev, spec, min, top} of the predictions on the page
+var ran = null;          // {body, name, model, dev, spec, focus, min, top} of the predictions on the page
 var timeLine = '';       // the time and device of the results on the page (their head line)
 var results = [];        // proteins received: {id, header, length, terms, seq?, focus?}
 var output = null;       // or a tool's output: {title, subtitle, rows: [[label, value], ...]}
 var savedName = '';      // the file the results on the page came from ('' for typed input)
 var countTimer = 0;
 var cpus = 1;            // the processor's threads (/info)
+var remoteHw = {};       // per remote: what its finch serve said it has ({cpus, threads, gpu}), once connected
+var threadsAt = '';      // whose CPU threads the box shows: '' this computer, else a remote's name
+var threadsOf = {};      // the box's value for each place, kept when the page switches between them
 var here = null;         // this computer's models and GPU (/info): the switches as they are for it
 var mode = 'predict';    // what RUN runs: predict, info, test or bench. One mode, which the run row shows, a command
                          // typed as the whole input sets, and the line beside RUN names (see setMode)
@@ -392,10 +428,21 @@ function whereChanged() {
   }
 }
 
+// CPU threads only when the processor runs the model: device cpu, or auto without a usable GPU; on a remote, once
+// it said what it has
+function threadsShown() {
+  var w = where(), d = radio('device');
+  if (w) return !!remoteHw[w] && (d === 'cpu' || (d === 'auto' && !remoteHw[w].gpu));
+  return d === 'cpu' || (d === 'auto' && !gpuHere);
+}
+
 // the device as finch is asked for it: device, cards and CPU threads (the advanced rows), as a query and as a key
 function deviceQuery() {
   // on a remote: its own cards and threads (as its finch serve was started)
-  if (where()) return '&device=' + encodeURIComponent(radio('device')) + '&on=' + encodeURIComponent(where());
+  if (where()) {
+    var rt = threadsShown() ? threadsValue($('threads').value, cpusAt(where())) : null;
+    return '&device=' + encodeURIComponent(radio('device')) + '&on=' + encodeURIComponent(where()) + (rt ? '&threads=' + rt : '');
+  }
   var picked = [], el = document.querySelectorAll('input[name="card"]:checked'), i, t = threadsValue($('threads').value, cpus);
   for (i = 0; i < el.length; i++) picked.push(el[i].value);
   return '&device=' + encodeURIComponent(radio('device')) + '&cards=' + encodeURIComponent(cardsValue(picked, radio('cards'))) +
@@ -478,7 +525,8 @@ function refresh() {
   // the head (title, time, COPY, SAVE) comes with the results, not with the bar; a tool's name is the title
   setDisplay($('results'), shown || bar || whole !== text ? 'flex' : 'none');
   // CPU threads only when the processor runs the model: device cpu, or auto without a usable GPU
-  var onCpu = !where() && (radio('device') === 'cpu' || (radio('device') === 'auto' && !gpuHere));
+  syncThreads();
+  var onCpu = threadsShown();
   setDisplay($('l-threads'), onCpu ? '' : 'none');
   setDisplay($('threads-row'), onCpu ? 'flex' : 'none');
   // the cards switch: this computer's cards, when it has several
@@ -895,6 +943,7 @@ function request(url, body, run, line) {
           o = JSON.parse(s.lines[i]);
           if (o.error) throw new Error(o.error);
           if (o.done) finished = true;
+          if (o.remote) { remoteSeen(o.remote); continue; }
           line(o);
         }
         if (x.done) {
@@ -943,8 +992,8 @@ function failed(run, e) {
 function go() {
   var tool = mode, t = $('threads').value.trim();
   if (window.finchBird) window.finchBird.onWake();
-  if (t !== '' && threadsValue(t, cpus) === null) {
-    error = 'CPU threads: a whole number from 1 to ' + cpus;
+  if (threadsShown() && t !== '' && threadsValue(t, cpusAt(where())) === null) {
+    error = 'CPU threads: a whole number from 1 to ' + cpusAt(where());
     refresh();
     return;
   }
@@ -1027,12 +1076,12 @@ function predict() {
     return;
   }
   var dev = deviceQuery();
-  var settings = { body: body, name: dropped ? dropped.name : '', model: radio('model'), dev: dev, spec: radio('spec'), min: $('min').value, top: $('top').value };
+  var settings = { body: body, name: dropped ? dropped.name : '', model: radio('model'), dev: dev, spec: radio('spec'), focus: radio('focus'), min: $('min').value, top: $('top').value };
   // The same input, model and device as the results on the page: finch selects the terms again from the scores it
   // kept (milliseconds), quietly: RUN stays, no bar, the old results stay until the new ones are complete. With the
   // same settings too there is nothing to do.
   var rewrite = !!ran && ran.body === body && ran.model === settings.model && ran.dev === settings.dev;
-  if (rewrite && ran.spec === settings.spec && ran.min === settings.min && ran.top === settings.top) {
+  if (rewrite && ran.spec === settings.spec && ran.focus === settings.focus && ran.min === settings.min && ran.top === settings.top) {
     if (running) { running.ctrl.abort(); running = null; if (window.finchBird) window.finchBird.onRunEnd(); }
     error = '';
     say(note || 'same input');
@@ -1071,7 +1120,7 @@ function predict() {
     refresh();
   }
   var url = '/predict' + query('&model=' + encodeURIComponent(settings.model) + dev +
-    '&specific=' + encodeURIComponent(settings.spec) + '&min=' + encodeURIComponent(settings.min) + '&top=' + encodeURIComponent(settings.top));
+    '&specific=' + encodeURIComponent(settings.spec) + '&focus=' + encodeURIComponent(settings.focus) + '&min=' + encodeURIComponent(settings.min) + '&top=' + encodeURIComponent(settings.top));
   request(url, body, run, function (o) {
     if (running !== run) return;
     if (o.wait) { run.wait = o.wait; visible(run); refresh(); }
@@ -1277,7 +1326,8 @@ function save() {
 function remember() {
   var picked = [], el = document.querySelectorAll('input[name="card"]:checked'), i;
   for (i = 0; i < el.length; i++) picked.push(el[i].value);
-  var v = '0|' + cardsValue(picked, radio('cards')).replace(/,/g, '.') + '|' + $('threads').value.trim().replace(/[^0-9]/g, '');
+  var here = threadsAt === '' ? $('threads').value : (threadsOf[''] || ''); // this computer's threads only
+  var v = '0|' + cardsValue(picked, radio('cards')).replace(/,/g, '.') + '|' + here.trim().replace(/[^0-9]/g, '') + '|' + radio('focus');
   document.cookie = 'finch_adv=' + v + '; path=/; max-age=31536000; SameSite=Strict';
 }
 
@@ -1354,9 +1404,9 @@ $('threads').addEventListener('change', threadsChanged);
 // the triangles in the box: one thread more or fewer, within 1 to all; held down, they keep going (after 0.4 s, 15 a
 // second), and finch is told the number once they are let go
 function stepThreads(d) {
-  var v = threadsValue($('threads').value.trim(), cpus);
-  if (v === null) v = cpus;
-  $('threads').value = String(Math.max(1, Math.min(cpus, v + d)));
+  var n = cpusAt(where()) || 1, v = threadsValue($('threads').value.trim(), n);
+  if (v === null) v = n;
+  $('threads').value = String(Math.max(1, Math.min(n, v + d)));
 }
 function holdable(button, d) {
   var delay = 0, again = 0;
@@ -1384,6 +1434,9 @@ function holdable(button, d) {
 holdable($('thr-up'), 1);
 holdable($('thr-down'), -1);
 $('cards').addEventListener('change', cardsChanged);
+// the attention switch: remembered; it applies from the next RUN
+var focusRadios = document.querySelectorAll('input[name="focus"]');
+for (var fr = 0; fr < focusRadios.length; fr++) focusRadios[fr].addEventListener('change', remember);
 (function () {
   var el = document.querySelectorAll('input[name="tool"]'), i;
   for (i = 0; i < el.length; i++) el[i].addEventListener('change', function () { error = ''; setMode(this.value); refresh(); });
@@ -1511,9 +1564,7 @@ fetch('/info' + query('')).then(function (r) { return r.json(); }).then(function
   if (info.error && !where()) error = info.error; // no weights here: nothing to say when the page starts on a remote
   cpus = info.cpus || 1;
   $('version').textContent = info.version ? 'finch ' + info.version : '';
-  $('threads').max = String(cpus);
-  $('threads').value = String(info.threads || cpus);
-  $('cpus').textContent = 'of ' + cpus;
+  setThreadsHere(String(info.threads || cpus));
   var cards = info.cards || [], group = $('cards');
   cardsHere = cards.length > 1;
   for (k = 0; k < cards.length && cards.length > 1; k++) {
@@ -1531,10 +1582,11 @@ fetch('/info' + query('')).then(function (r) { return r.json(); }).then(function
     group.appendChild(label);
   }
   if (info.gpus && info.gpus !== 'auto') pickCards(info.gpus);
-  var m = /(?:^|; )finch_adv=([01])\|([a-z0-9.]*)\|([0-9]*)/.exec(document.cookie || '');
+  var m = /(?:^|; )finch_adv=([01])\|([a-z0-9.]*)\|([0-9]*)(?:\|(on|off))?/.exec(document.cookie || '');
   if (m) {
     if (m[2]) pickCards(m[2].replace(/\./g, ','));
-    if (threadsValue(m[3], cpus)) $('threads').value = m[3];
+    if (threadsValue(m[3], cpus)) setThreadsHere(m[3]);
+    if (m[4]) document.querySelector('input[name="focus"][value="' + m[4] + '"]').checked = true;
   }
   refresh();
   if (where()) preload(); // finch gui --on NAME: the remote starts now (this computer's model was loaded as it started)

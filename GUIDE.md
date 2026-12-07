@@ -65,7 +65,8 @@ finch gui [--port N] [--no-browser]
 
 - Drag and drop `.fasta` or `.fasta.gz` files directly into the page.
 - Click any GO term row to expand its specific-to-broader ontology lineage (with QuickGO links and raw pre-propagation scores where they differ).
-- Click a protein's length (`N aa`) to toggle composite per-residue attention weights from the pooling heads across the sequence.
+- Click a protein's length (`N aa`) to toggle composite per-residue attention weights from the pooling heads across the sequence. Under **advanced**, **attention** turns this off (the sequence is then shown plain).
+- **advanced** also has **CPU threads**, shown when the model runs on a processor (device cpu, or auto without a GPU): this computer's, or a remote's once it is connected.
 - Changing `--top`, `--min-score`, or specific-only re-filters cached predictions instantly without re-running the model.
 
 ## Remotes: a cluster or another computer (`--on NAME`)

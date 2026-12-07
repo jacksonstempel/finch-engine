@@ -519,6 +519,8 @@ fn gui_on_a_remote() {
     // the remote chosen: it connects and loads its model (streamed), and is then connected
     let (code, load) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=here HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert!(code == 200 && load.contains("\"device\":\"here: ") && load.contains("\"done\":true"), "{load}");
+    // what the remote has (its processor's threads), for the page's CPU threads row
+    assert!(load.lines().any(|l| l.starts_with("{\"remote\":{") && l.contains("\"cpus\":")), "{load}");
     let (_, info) = http_request(port, &format!("GET /info?t={tok} HTTP/1.1\r\n{host}\r\n\r\n"), b"");
     assert!(info.contains("\"connected\":[\"here\"]"), "{info}");
     // a prediction there gives the terms (and the page's detail) as here
@@ -534,6 +536,17 @@ fn gui_on_a_remote() {
     let terms = |l: &str| l[l.find("\"terms\":").unwrap()..].to_string();
     assert_eq!(terms(&there), terms(&here));
     assert!(there.contains("\"focus\":["), "{there}");
+    // the attention switch off: the sequence without the focus, here and there (and kept scores without focus
+    // are not reused once it is on again)
+    for on in ["&on=here", ""] {
+        let off = predict(&format!("{on}&focus=off"));
+        assert!(off.contains("\"seq\":") && !off.contains("\"focus\":"), "{off}");
+        assert!(predict(on).contains("\"focus\":["), "focus back on{on}");
+    }
+    // CPU threads chosen for the remote reach its finch serve
+    let req = format!("POST /predict?t={tok}&model=650m&device=cpu&threads=1&on=here&specific=on&min=0.01&top=5 HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", fasta.len());
+    let (code, body) = http_request(port, &req, fasta);
+    assert!(code == 200 && body.contains("1 thread"), "{body}");
     // a remote that is not configured: refused
     let (code, _) = http_request(port, &format!("POST /load?t={tok}&model=650m&device=auto&on=nosuch HTTP/1.1\r\n{host}\r\nContent-Length: 0\r\n\r\n"), b"");
     assert_eq!(code, 400);
