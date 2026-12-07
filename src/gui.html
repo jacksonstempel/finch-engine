@@ -6,9 +6,9 @@
 <title>finch</title>
 <link rel="icon" href="data:,">
 <style>
-:root{--bg:#F5F5F5;--ink:#1C1C1C;--grey:#6B6B6B;--track:#D6D6D6;--hi-rgb:217,119,6;--hi-deep:180,83,9;color-scheme:light}
-@media (prefers-color-scheme: dark){:root:not([data-theme=light]){--bg:#1C1C1C;--ink:#F5F5F5;--grey:#9A9A9A;--track:#3C3C3C;--hi-rgb:245,158,11;--hi-deep:251,191,36;color-scheme:dark}}
-:root[data-theme=dark]{--bg:#1C1C1C;--ink:#F5F5F5;--grey:#9A9A9A;--track:#3C3C3C;--hi-rgb:245,158,11;--hi-deep:251,191,36;color-scheme:dark}
+:root{--bg:#F5F5F5;--ink:#1C1C1C;--grey:#6B6B6B;--track:#D6D6D6;--f1:#F4E6B9;--f2:#EFD299;--f3:#ECBD7B;--f4:#EAA75D;--f5:#E78F42;--f6:#E3752A;--f7:#DE5A18;--res-hover:brightness(0.9);color-scheme:light}
+@media (prefers-color-scheme: dark){:root:not([data-theme=light]){--bg:#1C1C1C;--ink:#F5F5F5;--grey:#9A9A9A;--track:#3C3C3C;--f1:#413221;--f2:#543A1F;--f3:#67401D;--f4:#7C461C;--f5:#914A1C;--f6:#A74E20;--f7:#BE5128;--res-hover:brightness(1.12);color-scheme:dark}}
+:root[data-theme=dark]{--bg:#1C1C1C;--ink:#F5F5F5;--grey:#9A9A9A;--track:#3C3C3C;--f1:#413221;--f2:#543A1F;--f3:#67401D;--f4:#7C461C;--f5:#914A1C;--f6:#A74E20;--f7:#BE5128;--res-hover:brightness(1.12);color-scheme:dark}
 html{scrollbar-gutter:stable}
 body{margin:0;background:var(--bg)}
 a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}
@@ -79,14 +79,12 @@ button:hover{background:var(--ink);color:var(--bg)}
 .res-idx{color:var(--grey);font-size:10px;margin-right:10px;user-select:none;min-width:28px;text-align:right;flex:none}
 .res{display:inline-flex;align-items:center;justify-content:center;width:11px;height:18px;padding:0;border-radius:0;cursor:default;flex:none}
 .res.dim:hover{background:var(--track)}
-.res.lit{background:rgba(var(--hi-rgb),var(--a))}
-.res-tip{position:fixed;z-index:50;display:none;padding:2px 6px;font-family:Consolas,Menlo,'SF Mono','DejaVu Sans Mono','Liberation Mono',ui-monospace,monospace;font-variant-numeric:slashed-zero;font-feature-settings:'zero' 1;border:1px solid var(--ink);background:var(--bg);color:var(--ink);font-size:11px;line-height:1.5;white-space:nowrap;pointer-events:none}
-.res-tip b{font-weight:bold}
-.res.lit:hover{background:rgba(var(--hi-rgb),calc(var(--a) + 0.18))}
-.res.hot{color:#fff}
-.res.hot:hover{background:rgb(var(--hi-deep))}
-:root[data-theme=dark] .res.hot{color:#1C1C1C}
-@media (prefers-color-scheme: dark){:root:not([data-theme=light]) .res.hot{color:#1C1C1C}}
+.res.lit:hover{filter:var(--res-hover)}
+.f1{background:var(--f1)}.f2{background:var(--f2)}.f3{background:var(--f3)}.f4{background:var(--f4)}.f5{background:var(--f5)}.f6{background:var(--f6)}.f7{background:var(--f7)}
+.key{display:inline-flex;gap:1px;margin-left:10px;vertical-align:1px}
+.key i{font-style:normal;padding:0 4px;color:var(--ink);font-size:10px;line-height:15px}
+.res-tip{position:fixed;z-index:50;display:none;padding:1px 5px;font-family:Consolas,Menlo,'SF Mono','DejaVu Sans Mono','Liberation Mono',ui-monospace,monospace;font-variant-numeric:slashed-zero;font-feature-settings:'zero' 1;border:1px solid var(--track);background:var(--bg);color:var(--grey);font-size:10px;line-height:1.5;white-space:nowrap;pointer-events:none}
+.res-tip b{font-weight:normal;color:var(--ink)}
 .seq-foot{font-size:11px;color:var(--grey);display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;padding-top:2px}
 .seq-foot b{color:var(--ink)}
 .term-wrap{display:flex;flex-direction:column}
@@ -301,9 +299,13 @@ function barWidth(score) {
   return Math.max(0, Math.min(100, Math.round(parseFloat(score) * 100))) + '%';
 }
 
-function focusIntensity(fold) {
-  if (fold <= 1.6) return 0;
-  return Math.min(0.82, Math.log(1 + (fold - 1.6) * 0.4) / Math.log(1 + 55 * 0.4) * 0.78 + 0.08);
+// a residue's attention weight (times the protein's average) as a shading band: 0 below 1.6x, then 1 to 7 from 1.6, 3,
+// 10, 30, 100, 300 and 1000x (two bands to an order of magnitude, so 10x, 100x and 1000x look different)
+var FOCUS_BANDS = [1.6, 3, 10, 30, 100, 300, 1000];
+function focusBand(fold) {
+  var k = 0;
+  while (k < FOCUS_BANDS.length && fold >= FOCUS_BANDS[k]) k++;
+  return k;
 }
 
 function quickGoUrl(id) {
@@ -573,6 +575,19 @@ function renderProtein(p) {
     foot.className = 'seq-foot';
     var footInfo = document.createElement('span');
     footInfo.textContent = hasFocus ? 'composite per-residue attention weights' : 'sequence';
+    if (hasFocus) {
+      // the key: each band's colour, labelled with where it starts (times the average)
+      var key = document.createElement('span'), chip, kb;
+      key.className = 'key';
+      key.title = 'times the average weight';
+      for (kb = 0; kb < FOCUS_BANDS.length; kb++) {
+        chip = document.createElement('i');
+        chip.className = 'f' + (kb + 1);
+        chip.textContent = FOCUS_BANDS[kb] >= 1000 ? '1k\u00d7' : String(FOCUS_BANDS[kb]);
+        key.appendChild(chip);
+      }
+      footInfo.appendChild(key);
+    }
     var footRight = document.createElement('span');
     footRight.style.cssText = 'display:flex;gap:12px;align-items:baseline';
     var posSpan = document.createElement('span');
@@ -610,7 +625,7 @@ function renderProtein(p) {
       posSpan.insertBefore(document.createTextNode('peak '), posSpan.firstChild);
     }
 
-    var start, i, end, line, idxEl, chars, sp, a;
+    var start, i, end, line, idxEl, chars, sp, band;
     function bindHover(el, pos) {
       el.addEventListener('mouseenter', function () { showTip(el, describe, pos); });
     }
@@ -628,13 +643,8 @@ function renderProtein(p) {
       for (i = start; i < end; i++) {
         sp = document.createElement('span');
         sp.textContent = p.seq.charAt(i);
-        a = hasFocus ? focusIntensity(p.focus[i]) : 0;
-        if (a > 0) {
-          sp.className = a > 0.55 ? 'res lit hot' : 'res lit';
-          sp.style.setProperty('--a', a.toFixed(2));
-        } else {
-          sp.className = 'res dim';
-        }
+        band = hasFocus ? focusBand(p.focus[i]) : 0;
+        sp.className = band ? 'res lit f' + band : 'res dim';
         bindHover(sp, i);
         chars.appendChild(sp);
       }
