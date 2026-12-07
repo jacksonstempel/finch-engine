@@ -115,3 +115,25 @@ fn cuda_pipelined_scores_are_those_of_one_batch_at_a_time() {
         assert!(worst < 0.05, "protein {p}: GPU focus differs from the CPU's by {worst}");
     }
 }
+
+/// On an NVIDIA card (passes without one): the several-cards path (gpus.rs, here two workers on card 0) gives the
+/// one-card path's scores and focus, bit for bit.
+#[test]
+fn cuda_several_cards_focus_is_that_of_one_card() {
+    let m = Arc::new(tiny());
+    let Ok(g) = cuda::Gpu::open_index(&m, 0) else { return };
+    let mut one = Device { name: g.name.clone(), backend: Backend::Cuda(g), threads: 1, isa: cpu::Isa::Scalar, fallback_cpu: None };
+    let lengths: Vec<usize> = (0..300).map(|i| 5 + (i * 37) % 90).collect();
+    let seqs: Vec<String> = lengths.iter().enumerate()
+        .map(|(i, &n)| (0..n).map(|j| b"ACDEFGHIKLMNPQRSTVWY"[(i * 11 + j * 7) % 20] as char).collect())
+        .collect();
+    let mut want = vec![(Vec::new(), Vec::new()); seqs.len()];
+    assert_eq!(run_full_gpu(&m, &mut one, &seqs, 2000, true, true, &mut |p, s| want[p] = (s.raw, s.focus)), seqs.len());
+    let g = gpus::Gpus::open(&m, &[0, 0]).unwrap();
+    let mut two = Device { name: g.name.clone(), backend: Backend::CudaMulti(g), threads: 1, isa: cpu::Isa::Scalar, fallback_cpu: None };
+    let mut got = vec![(Vec::new(), Vec::new()); seqs.len()];
+    assert_eq!(run_gpus(&m, &mut two, &seqs, 2000, true, &mut |p, s| got[p] = (s.raw, s.focus)), seqs.len());
+    for p in 0..seqs.len() {
+        assert!(got[p].1.len() == lengths[p] && got[p] == want[p], "protein {p}: the several-cards path differs");
+    }
+}
