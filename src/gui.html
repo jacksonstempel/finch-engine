@@ -179,7 +179,9 @@ button:hover{background:var(--ink);color:var(--bg)}
 <div id="said" style="display: none; margin: 0 6px; font-size: 12px; overflow-wrap: anywhere"></div>
 <div id="progress" aria-hidden="true" style="display: none; align-items: center; gap: 12px; margin: 0 6px"><div class="bar dither" style="flex: 1 1 auto"><div id="fill" style="width: 0"></div></div><div id="eta" style="flex: 0 0 12ch; text-align: right; font-size: 12px; line-height: 1; color: var(--grey)"></div><div id="pct" style="flex: 0 0 4ch; text-align: right; font-size: 12px; line-height: 1; color: var(--grey)">0%</div></div>
 <div id="live" style="display: none; white-space: nowrap; margin: -4px 6px 0; font-size: 12px; color: var(--grey)"></div>
+<div id="findrow" style="display: none; align-items: center; gap: 12px; margin: 0 6px"><input id="find" class="num" type="search" placeholder="find a protein (name or description)" aria-label="find a protein" style="flex: 1 1 auto; max-width: 420px"></div>
 <div id="list" style="display: flex; flex-direction: column; gap: 22px"></div>
+<div id="more" style="display: none; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 0 6px; font-size: 12px; color: var(--grey)"><span id="shown" aria-live="polite"></span><button type="button" id="more1" class="toggle">show 100 more</button><button type="button" id="more2" class="toggle">show 1,000 more</button></div>
 </section>
 
 </div>
@@ -535,6 +537,15 @@ function refresh() {
   setDisplay($('rhead'), shown && !active ? 'flex' : 'none');
   put($('rtitle'), output ? output.title : 'results');
   setDisplay($('save'), results.length ? '' : 'none');
+  // more than a page: the find box, and how many are drawn with the buttons for more
+  var paged = results.length > PAGE && !active;
+  setDisplay($('findrow'), paged ? 'flex' : 'none');
+  setDisplay($('more'), paged ? 'flex' : 'none');
+  var finding = $('find').value.trim() !== '';
+  put($('shown'), finding && !view.length ? 'no protein matches' :
+    'showing ' + drawn.toLocaleString('en-US') + ' of ' + view.length.toLocaleString('en-US') + (finding ? ' matching' : '') + ' proteins');
+  setDisplay($('more1'), drawn < view.length ? '' : 'none');
+  setDisplay($('more2'), view.length - drawn > PAGE ? '' : 'none');
   put($('time'), timeLine);
 }
 
@@ -889,11 +900,37 @@ function renderProtein(p) {
   return card;
 }
 
+// Proteins are drawn a page at a time: a run of tens of thousands drawn whole would freeze the browser (a card per
+// protein, a row per term). COPY and SAVE still give all of them; the find box picks proteins by name.
+var PAGE = 100;
+var view = [];           // the proteins the list shows from: all results, or those the find box matches
+var drawn = 0;           // how many of them are drawn
 function draw(items) {
-  var list = $('list'), frag = document.createDocumentFragment(), i;
-  for (i = 0; i < items.length; i++) frag.appendChild(renderProtein(items[i]));
-  list.appendChild(frag);
+  view = items;
+  drawn = 0;
+  $('list').textContent = '';
+  drawMore(PAGE);
+}
+function drawMore(n) {
+  var frag = document.createDocumentFragment(), end = Math.min(view.length, drawn + n), i;
+  for (i = drawn; i < end; i++) frag.appendChild(renderProtein(view[i]));
+  drawn = end;
+  $('list').appendChild(frag);
   refresh();
+}
+// the find box: proteins whose name or description contains the text (any case), a page of them
+var findTimer = 0;
+function findChanged() {
+  clearTimeout(findTimer);
+  findTimer = setTimeout(function () {
+    var q = $('find').value.trim().toLowerCase(), out = [], i, p;
+    if (!q) { draw(results); return; }
+    for (i = 0; i < results.length; i++) {
+      p = results[i];
+      if (String(p.id).toLowerCase().indexOf(q) >= 0 || String(p.header || '').toLowerCase().indexOf(q) >= 0) out.push(p);
+    }
+    draw(out);
+  }, results.length > 20000 ? 250 : 120);
 }
 
 // tool output: a header (title, subtitle) and rows (grey label, value), in the proteins' style
@@ -916,6 +953,9 @@ function drawOutput(o) {
 
 function clearResults() {
   results = [];
+  view = [];
+  drawn = 0;
+  $('find').value = '';
   output = null;
   timeLine = '';
   $('list').textContent = '';
@@ -1434,6 +1474,9 @@ function holdable(button, d) {
 holdable($('thr-up'), 1);
 holdable($('thr-down'), -1);
 $('cards').addEventListener('change', cardsChanged);
+$('find').addEventListener('input', findChanged);
+$('more1').addEventListener('click', function () { drawMore(PAGE); });
+$('more2').addEventListener('click', function () { drawMore(10 * PAGE); });
 // the attention switch: remembered; it applies from the next RUN
 var focusRadios = document.querySelectorAll('input[name="focus"]');
 for (var fr = 0; fr < focusRadios.length; fr++) focusRadios[fr].addEventListener('change', remember);

@@ -68,6 +68,7 @@ finch gui [--port N] [--no-browser]
 - Click a protein's length (`N aa`) to toggle composite per-residue attention weights from the pooling heads across the sequence. Under **advanced**, **attention** turns this off (the sequence is then shown plain).
 - **advanced** also has **CPU threads**, shown when the model runs on a processor (device cpu, or auto without a GPU): this computer's, or a remote's once it is connected.
 - Changing `--top`, `--min-score`, or specific-only re-filters cached predictions instantly without re-running the model.
+- Large runs show 100 proteins at a time (**show 100 more**, **show 1,000 more**) with a box to find proteins by name or description; COPY and SAVE always give every protein.
 
 ## Remotes: a cluster or another computer (`--on NAME`)
 
