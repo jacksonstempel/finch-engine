@@ -37,7 +37,13 @@ Notes for the host:
 - `blend` skips tokens of weight 0 and finds a row's tokens by scanning `tok_res` in every block (64 rows per block):
   work grows as T * R / 64. Fine at today's sizes (0.1 ms at T = 32,768); a host-built list of the tokens of each
   row would make it a pure gather.
-- `pool`: one block per protein, limits W <= 2560 and pool_heads <= 4 (the "usable when" above).
+- `pool`: one block per protein, limits W <= 2560 and pool_heads <= 4 (the "usable when" above). With `att` (focus
+  wanted) the thread that finishes head j of a step of 4 rows also stores their 4 scores (FP32, 4 bytes each: 16 bytes
+  per residue at 4 heads); the step's loop is otherwise the same. The stores raise the kernel's registers from 128 to
+  161 on the H100 (sm_90a text; the sm_80 text stays at 128), still one block of 320 threads per multiprocessor.
+  Measured (H100, 650M, 5,000 proteins, `FINCH_TIMERS`): `pool` 46.6 ms in all without the scores, 47.6 ms with;
+  the run with focus 4% slower in all (285,000 -> 275,000 residues/s; before, focus meant downloading the residue
+  states and no pipelining: 93,000).
 - Both PTX sets are the same source; the compilers differ as in `./dev.sh ptx` (sm_80: CUDA 12.4, PTX 8.4; sm_90a:
   CUDA 13.0), and `build.sh` uses the same ones. Both texts pass every check below on the H100 and run at the same
   speed. No RTX card exists here: the sm_80 text was assembled for sm_86 with `ptxas` and its machine code read
@@ -132,7 +138,7 @@ in registers would fix that). At the sizes of a real batch `widen` (15 to 79 MB 
 per batch. Share of a whole pass (64 windows of 300-600 tokens, 650M, 134 ms of kernel time, 217,000 tokens/s):
 `linear` 80%, `attention` 14%, `layernorm` 3.6%, `widen` 2.0%, everything else 0.4% (3B: 87%, 8%, 2.5%, 1.9%).
 
-PTX text and the driver's compile at first load (empty compile cache; later loads take under 10 ms): `rows` 117 KB,
+PTX text and the driver's compile at first load (empty compile cache; later loads take under 10 ms): `rows` 119 KB,
 0.17 s; `linear_mma` 527 KB, 0.56 s; `attention` 87 KB, 0.11 s; per set.
 
 Against PyTorch's goldens (`test_model.py`, limits `TOL['cuda']`): 650M whole model as one mixed batch (17 windows of

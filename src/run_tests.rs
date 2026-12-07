@@ -72,7 +72,8 @@ fn scores_do_not_depend_on_neighbours_order_batches_or_threads() {
 
 /// On an NVIDIA card (passes without one): the pipelined path, which starts a batch before the scores of the one
 /// before are read, gives the scores of the path that runs one batch at a time, bit for bit, also when each batch
-/// holds more proteins than the one before (the card's buffers then grow while scores wait to be read).
+/// holds more proteins than the one before (the card's buffers then grow while scores wait to be read). With focus
+/// asked for, the scores stay the same, both paths give the same focus, and it is the CPU's to FP16 accuracy.
 #[test]
 fn cuda_pipelined_scores_are_those_of_one_batch_at_a_time() {
     let m = tiny();
@@ -84,18 +85,55 @@ fn cuda_pipelined_scores_are_those_of_one_batch_at_a_time() {
     let seqs: Vec<String> = lengths.iter().enumerate()
         .map(|(i, &n)| (0..n).map(|j| b"ACDEFGHIKLMNPQRSTVWY"[(i * 7 + j * 13) % 20] as char).collect())
         .collect();
-    let scores_of = |dev: &mut Device, pipelined: bool| -> Vec<Vec<u32>> {
-        let mut out = vec![Vec::new(); seqs.len()];
+    let run_on = |dev: &mut Device, pipelined: bool, focus: bool| -> (Vec<Vec<u32>>, Vec<Vec<f32>>) {
+        let (mut out, mut foc) = (vec![Vec::new(); seqs.len()], vec![Vec::new(); seqs.len()]);
         let done = {
-            let mut emit = |p: usize, s: Scores| out[p] = s.raw.iter().map(|x| x.to_bits()).collect();
-            run_full_gpu(&m, dev, &seqs, 2000, false, pipelined, &mut emit)
+            let mut emit = |p: usize, s: Scores| {
+                out[p] = s.raw.iter().map(|x| x.to_bits()).collect();
+                foc[p] = s.focus;
+            };
+            run_full_gpu(&m, dev, &seqs, 2000, focus, pipelined, &mut emit)
         };
         assert_eq!(done, seqs.len(), "the card failed during the test");
-        out
+        (out, foc)
     };
-    let pipelined = scores_of(&mut dev, true); // first, on a card whose buffers have not grown yet
-    let one_at_a_time = scores_of(&mut dev, false);
+    let (pipelined, _) = run_on(&mut dev, true, false); // first, on a card whose buffers have not grown yet
+    let (one_at_a_time, _) = run_on(&mut dev, false, false);
     for (p, (a, b)) in pipelined.iter().zip(&one_at_a_time).enumerate() {
         assert!(a == b, "protein {p} ({} residues): the pipelined path scores it differently", lengths[p]);
+    }
+    let (scores_focus, focus_pipelined) = run_on(&mut dev, true, true);
+    let (_, focus_one) = run_on(&mut dev, false, true);
+    assert!(scores_focus == pipelined, "asking for focus changes the scores");
+    let mut cpu = cpu_device(2, cpu::Isa::select("auto").unwrap());
+    for p in 0..seqs.len() {
+        assert_eq!(focus_pipelined[p], focus_one[p], "protein {p}: the pipelined path's focus differs");
+        assert_eq!(focus_pipelined[p].len(), lengths[p], "protein {p}: focus length");
+        let mut on_cpu = Vec::new();
+        run_opts(&m, &mut cpu, std::slice::from_ref(&seqs[p]), 4096, true, None, &mut |_, s| on_cpu = s.focus);
+        let worst = on_cpu.iter().zip(&focus_pipelined[p]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 0.05, "protein {p}: GPU focus differs from the CPU's by {worst}");
+    }
+}
+
+/// On an NVIDIA card (passes without one): the several-cards path (gpus.rs, here two workers on card 0) gives the
+/// one-card path's scores and focus, bit for bit.
+#[test]
+fn cuda_several_cards_focus_is_that_of_one_card() {
+    let m = Arc::new(tiny());
+    let Ok(g) = cuda::Gpu::open_index(&m, 0) else { return };
+    let mut one = Device { name: g.name.clone(), backend: Backend::Cuda(g), threads: 1, isa: cpu::Isa::Scalar, fallback_cpu: None };
+    let lengths: Vec<usize> = (0..300).map(|i| 5 + (i * 37) % 90).collect();
+    let seqs: Vec<String> = lengths.iter().enumerate()
+        .map(|(i, &n)| (0..n).map(|j| b"ACDEFGHIKLMNPQRSTVWY"[(i * 11 + j * 7) % 20] as char).collect())
+        .collect();
+    let mut want = vec![(Vec::new(), Vec::new()); seqs.len()];
+    assert_eq!(run_full_gpu(&m, &mut one, &seqs, 2000, true, true, &mut |p, s| want[p] = (s.raw, s.focus)), seqs.len());
+    let g = gpus::Gpus::open(&m, &[0, 0]).unwrap();
+    let mut two = Device { name: g.name.clone(), backend: Backend::CudaMulti(g), threads: 1, isa: cpu::Isa::Scalar, fallback_cpu: None };
+    let mut got = vec![(Vec::new(), Vec::new()); seqs.len()];
+    assert_eq!(run_gpus(&m, &mut two, &seqs, 2000, true, &mut |p, s| got[p] = (s.raw, s.focus)), seqs.len());
+    for p in 0..seqs.len() {
+        assert!(got[p].1.len() == lengths[p] && got[p] == want[p], "protein {p}: the several-cards path differs");
     }
 }

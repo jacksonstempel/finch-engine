@@ -85,13 +85,15 @@ over to the next across 256 residues; a residue a window holds without contribut
    scores, softmax in FP32, times V. Windows never attend across each other.
 6. `blend(h f16[T x W], tok_res, tok_w) -> hb f16[R x W]`: `hb[tok_res[t]] += tok_w[t] * h[t]` (FP32 sums).
 7. `pool(hb, res, key f32[pool_heads x W]) -> pooled f16[P x (1 + pool_heads) W]`: mean and attention slots, as
-   `ops::pool`, FP32 inside.
+   `ops::pool`, FP32 inside; when the attention focus is wanted also `att f32[R x pool_heads]`, the heads' scores
+   `hb_r . key_j` (16 bytes per residue at 4 heads), which come down with the scores; the host makes the focus of them
+   (`ops::focus_from_scores`, with the CPU path's `ops::Focus`).
 8. Head: `layernorm`, `linear` (GELU erf), `linear`, then `sigmoid -> scores f32`.
 
 Per encoder layer: `layernorm(h) -> x`; `widen` + `linear(x, qkv) -> qkv`; `attention -> ctx`;
 `widen` + `linear(ctx, out, R = h) -> h`; `layernorm(h) -> x`; `widen` + `linear(x, fc1, GELU tanh) -> ff`;
 `widen` + `linear(ff, fc2, R = h) -> h`. Then `layernorm(final) -> h`, `blend`, `pool`, head. The host queues the whole
-batch and synchronises once, when it downloads `scores`.
+batch and synchronises once, when it downloads `scores` (and `att`, with focus).
 
 `widen` per use is the first, simplest way to keep int8 on the card and the multiply core standard; measure its share and
 move the widening into the multiply's load path only if that share is material.
@@ -120,7 +122,7 @@ The contract between the kernels (`kernels/*.cu`) and the host (`src/cuda.rs`). 
 | `linear` | `const half *X, const half *Wt, const float *scale, const float *bias, const half *R, half *Y, u32 n, u32 in, u32 out, u32 act` | `Y[t][o] = act(scale[o] * sum_k X[t][k] Wt[o][k] + bias[o]) + (R ? R[t][o] : 0)`; `X` is [n x in], `Wt` [out x in], `R`, `Y` [n x out]; FP32 sum and epilogue, one rounding to f16 at the end; `act`: 0 none, 1 GELU tanh form, 2 GELU erf form; `R` is null (0) or the residual |
 | `attention` | `const half *qkv, const u16 *pos, const u32 *win, const float *cos, const float *sin, half *ctx, const u32 *tiles, u32 T, u32 S, u32 W, u32 heads` | per window `s` (tokens `win[s] .. win[s+1]`, at most 1024) and head `a` (`hd = W / heads`): `ctx[t][a hd + d] = sum_j softmax_j(q'_t . k'_j) v_j[d]` over the tokens `j` of `t`'s window; row `t` of `qkv` is `[q | k | v]`, each `W` wide; `q'`, `k'` = rotary by `pos[t]`: with `half = hd / 2`, `c = cos[pos half + d]`, `s = sin[pos half + d]`: `x'[d] = x[d] c - x[d + half] s`, `x'[d + half] = x[d + half] c + x[d] s`; `cos`, `sin` are f32[1024 x hd/2]; `win` is u32[S + 1]; softmax in FP32; `tiles`: the host's work list for `attention.cu` (pairs first token, rows; `attention_tiles` in `src/cuda.rs`), ignored by the reference kernel |
 | `blend` | `const half *h, const u32 *tok_res, const float *tok_w, half *hb, u32 T, u32 R, u32 W` | `hb[r][c] = sum over tokens t with tok_res[t] = r of tok_w[t] * h[t][c]`: every one of the `R` rows is written (overwritten, not added to), each sum in FP32 with one rounding; tokens with `tok_w = 0` (cls, eos, residues that another window supplies) contribute nothing; at most 8 tokens with a non-zero weight share a row; several tokens of one row are in different windows, so not adjacent: no data race allowed |
-| `pool` | `const half *hb, const u32 *res, const float *key, half *pooled, u32 P, u32 W, u32 pool_heads` | protein `p` owns rows `res[p] .. res[p+1]` of `hb` (`res` is u32[P + 1], at least one row each); `pooled[p]` is `[mean | slot 0 | .. | slot pool_heads-1]`, each `W` wide: the mean of the rows, and `slot j = sum_i softmax_i(hb_i . key_j) hb_i`; `key` is f32[pool_heads x W]; FP32 inside |
+| `pool` | `const half *hb, const u32 *res, const float *key, half *pooled, float *att, u32 P, u32 W, u32 pool_heads` | protein `p` owns rows `res[p] .. res[p+1]` of `hb` (`res` is u32[P + 1], at least one row each); `pooled[p]` is `[mean | slot 0 | .. | slot pool_heads-1]`, each `W` wide: the mean of the rows, and `slot j = sum_i softmax_i(hb_i . key_j) hb_i`; `key` is f32[pool_heads x W]; FP32 inside; `att` is null (0) or f32[R x pool_heads]: then `att[r][j] = hb_r . key_j` (the FP32 score, before the softmax) for every row `r` |
 | `sigmoid` | `const half *logits, float *scores, u32 n` | `scores[i] = 1 / (1 + exp(-logits[i]))`, f32 out |
 
 **One extension (December 3):** the H100's `linear` (`kernels/linear_sm90.cu`, the first choice in the sm_90a set)

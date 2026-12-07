@@ -217,8 +217,57 @@ pub fn encode(k: &dyn Kernels, m: &Model, ids: &[u32], spans: &[Span]) -> Vec<f3
     h
 }
 
-/// Shared single-pass attention pooling and/or sharpness-weighted per-residue focus from residue states `h`.
-/// Each pooling head `j` is weighted by `max(0.02, 1 - H_j / ln(n))^2` for focus, so mean(focus) == 1.0.
+/// Softmax in place, as a pooling head weighs a protein's residues: `a` holds the scores (residue state . key).
+pub fn softmax(a: &mut [f64]) {
+    let top = a.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    a.iter_mut().for_each(|s| *s = (*s - top).exp());
+    let total: f64 = a.iter().sum();
+    a.iter_mut().for_each(|s| *s /= total);
+}
+
+/// The per-residue attention focus of one protein, from its pooling heads' softmax weights: each head `j` (`add`)
+/// counts with sharpness `max(0.02, 1 - H_j / ln(n))^2` (H_j: the entropy of its weights), and `finish` scales the
+/// mix so that mean(focus) == 1.0. One residue, or no heads: 1.0 everywhere. The CPU path and the GPU paths (which
+/// hand over the heads' scores) both come here.
+pub struct Focus {
+    mix: Vec<f64>,
+    sw_sum: f64,
+}
+
+impl Focus {
+    pub fn new(n: usize) -> Focus {
+        Focus { mix: vec![0.0; n], sw_sum: 0.0 }
+    }
+
+    /// Adds one head's softmax weights over the residues.
+    pub fn add(&mut self, p: &[f64]) {
+        let n = self.mix.len();
+        if n <= 1 {
+            return;
+        }
+        let mut entropy = 0.0f64;
+        for &q in p {
+            if q > 0.0 {
+                entropy -= q * q.ln();
+            }
+        }
+        let sw = (1.0 - (entropy / (n as f64).ln()).clamp(0.0, 1.0)).max(0.02).powi(2);
+        self.sw_sum += sw;
+        let scale = sw * n as f64;
+        for (f, &q) in self.mix.iter_mut().zip(p) {
+            *f += q * scale;
+        }
+    }
+
+    pub fn finish(self) -> Vec<f32> {
+        if self.mix.len() <= 1 || self.sw_sum <= 0.0 {
+            return vec![1.0; self.mix.len()];
+        }
+        self.mix.into_iter().map(|f| (f / self.sw_sum) as f32).collect()
+    }
+}
+
+/// Shared single-pass attention pooling and/or sharpness-weighted per-residue focus (`Focus`) from residue states `h`.
 pub fn pool_and_focus(m: &Model, h: &[f32], want_pool: bool, want_focus: bool) -> (Vec<f32>, Vec<f32>) {
     let w = m.width;
     let n = if w == 0 { 0 } else { h.len() / w };
@@ -228,13 +277,7 @@ pub fn pool_and_focus(m: &Model, h: &[f32], want_pool: bool, want_focus: bool) -
             pooled[..w].iter_mut().zip(row).for_each(|(o, &v)| *o += v as f64 / n as f64);
         }
     }
-    let mut foc = if want_focus {
-        if n <= 1 || m.pool_heads == 0 { vec![1.0f64; n] } else { vec![0.0f64; n] }
-    } else {
-        Vec::new()
-    };
-    let mut sw_sum = 0.0f64;
-    let ln_n = if n > 1 { (n as f64).ln() } else { 1.0 };
+    let mut focus = Focus::new(n);
     let mut a = vec![0f64; n];
     if want_pool || (want_focus && n > 1) {
         for j in 0..m.pool_heads {
@@ -242,45 +285,20 @@ pub fn pool_and_focus(m: &Model, h: &[f32], want_pool: bool, want_focus: bool) -
             for (s, row) in a.iter_mut().zip(h.chunks_exact(w)) {
                 *s = row.iter().zip(key).map(|(&x, &k)| x as f64 * k as f64).sum();
             }
-            let top = a.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            a.iter_mut().for_each(|s| *s = (*s - top).exp());
-            let total: f64 = a.iter().sum();
-            let mut entropy = 0.0f64;
+            softmax(&mut a);
             if want_pool {
                 let slot = &mut pooled[(1 + j) * w..(2 + j) * w];
-                for (s, row) in a.iter_mut().zip(h.chunks_exact(w)) {
-                    let p = *s / total;
-                    if want_focus && p > 0.0 {
-                        entropy -= p * p.ln();
-                    }
+                for (&p, row) in a.iter().zip(h.chunks_exact(w)) {
                     slot.iter_mut().zip(row).for_each(|(o, &v)| *o += p * v as f64);
-                    *s = p;
-                }
-            } else {
-                for s in &mut a {
-                    let p = *s / total;
-                    if p > 0.0 {
-                        entropy -= p * p.ln();
-                    }
-                    *s = p;
                 }
             }
-            if want_focus && n > 1 {
-                let sw = (1.0 - (entropy / ln_n).clamp(0.0, 1.0)).max(0.02).powi(2);
-                sw_sum += sw;
-                let scale = sw * n as f64;
-                for (f, &p) in foc.iter_mut().zip(&a) {
-                    *f += p * scale;
-                }
+            if want_focus {
+                focus.add(&a);
             }
         }
     }
-    if want_focus && n > 1 && sw_sum > 0.0 {
-        for f in &mut foc {
-            *f /= sw_sum;
-        }
-    }
-    (pooled.into_iter().map(|v| v as f32).collect(), foc.into_iter().map(|v| v as f32).collect())
+    let focus = if want_focus { focus.finish() } else { Vec::new() };
+    (pooled.into_iter().map(|v| v as f32).collect(), focus)
 }
 
 #[cfg(test)]
@@ -288,15 +306,37 @@ pub fn pool(m: &Model, h: &[f32]) -> Vec<f32> {
     pool_and_focus(m, h, true, false).0
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub fn focus(m: &Model, h: &[f32]) -> Vec<f32> {
     pool_and_focus(m, h, false, true).1
 }
 
-/// Computes per-protein focus from a GPU batch's concatenated residue states `hb` (`res[p] * width`).
+/// Computes per-protein focus from a GPU batch's concatenated residue states `hb` (`res[p] * width`): Metal, whose
+/// residue states are in memory the processor shares.
+#[cfg(target_os = "macos")]
 pub fn focus_from_batch(m: &Model, hb: &[f32], res: &[u32]) -> Vec<Vec<f32>> {
     let w = m.width;
     (0..res.len().saturating_sub(1)).map(|i| {
         focus(m, &hb[res[i] as usize * w..res[i + 1] as usize * w])
+    }).collect()
+}
+
+/// Per-protein focus from the pooling heads' scores of a GPU batch: `scores[r * heads + j]` = residue row r's state
+/// . key j, the rows of protein p being `res[p] .. res[p + 1]` (the CUDA `pool` kernel writes them as it pools).
+#[cfg(any(test, not(target_os = "macos")))]
+pub fn focus_from_scores(scores: &[f32], heads: usize, res: &[u32]) -> Vec<Vec<f32>> {
+    res.windows(2).map(|span| {
+        let (r0, r1) = (span[0] as usize, span[1] as usize);
+        let mut focus = Focus::new(r1 - r0);
+        let mut a = vec![0f64; r1 - r0];
+        for j in 0..heads {
+            for (s, r) in a.iter_mut().zip(r0..r1) {
+                *s = scores[r * heads + j] as f64;
+            }
+            softmax(&mut a);
+            focus.add(&a);
+        }
+        focus.finish()
     }).collect()
 }
 
@@ -329,6 +369,17 @@ mod tests {
         let mean: f32 = f_both.iter().sum::<f32>() / n as f32;
         assert!((mean - 1.0).abs() < 1e-5, "mean focus {mean}");
         assert!(f_both.iter().all(|&x| x.is_finite() && x >= 0.0));
+
+        // from the heads' scores (as the CUDA pool kernel writes them, FP32), for two proteins: 17 rows, then 1
+        let (heads, key) = (m.pool_heads, &m.pool);
+        let rows: Vec<&[f32]> = h.chunks_exact(w).chain(h1.chunks_exact(w)).collect();
+        let scores: Vec<f32> = rows.iter().flat_map(|row| (0..heads).map(move |j| {
+            row.iter().zip(&key[j * w..(j + 1) * w]).map(|(&x, &k)| x * k).sum::<f32>()
+        })).collect();
+        let got = focus_from_scores(&scores, heads, &[0, n as u32, n as u32 + 1]);
+        assert_eq!(got[1], vec![1.0]);
+        let worst = got[0].iter().zip(&f_both).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(heads > 0 && worst < 1e-4, "focus from scores differs by {worst}");
 
         // Batch::part(a..b) matches adding proteins a..b alone
         let mut all = Batch::new();

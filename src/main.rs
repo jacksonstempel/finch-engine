@@ -629,7 +629,7 @@ pub(crate) fn protein_work(m: &Model, residues: usize) -> f64 {
 }
 
 /// What the model says about one protein: `raw` scores (terms), before the ontology, plus optional per-residue
-/// composite attention `focus` (filled only when requested by the GUI for small inputs).
+/// composite attention `focus` (filled only when asked for: the GUI, FINCH_FOCUS).
 pub(crate) struct Scores {
     pub raw: Vec<f32>,
     pub focus: Vec<f32>,
@@ -679,8 +679,8 @@ fn finish_cuda_pending(dev: &mut Device, pending: Option<(usize, usize, cuda::Pe
     };
     drop(timer);
     match res {
-        Ok(scores) => {
-            emit_batch(pk, pn, terms, &scores, &mut [], emit);
+        Ok((scores, mut focuses)) => {
+            emit_batch(pk, pn, terms, &scores, &mut focuses, emit);
             *k = pk + pn;
             Ok(())
         }
@@ -693,7 +693,7 @@ fn finish_cuda_pending(dev: &mut Device, pending: Option<(usize, usize, cuda::Pe
 }
 
 /// The full-GPU path of `run` on one device (a CUDA card or Metal): batches of whole proteins, everything on the
-/// device. `pipelined` (a CUDA card, no focus): a batch is started before the scores of the one before are read, so
+/// device. `pipelined` (a CUDA card): a batch is started before the scores (and focus) of the one before are read, so
 /// that the CPU's work on batch N+1 and its upload overlap the card's work on batch N. Out of memory: smaller
 /// batches, and a protein that does not fit alone goes to the CPU. Returns how many proteins it did: all of them,
 /// unless the device failed (the device is then the CPU, and the caller finishes there).
@@ -724,8 +724,8 @@ fn run_full_gpu(m: &Model, dev: &mut Device, seqs: &[String], mut budget: usize,
             Err(format!("failure injected at its batch {count} (FINCH_CUDA_FAIL)"))
         } else {
             match &mut dev.backend {
-                Backend::Cuda(g) if pipelined => g.begin(&batch).map(Started::Pending),
-                Backend::Cuda(g) => g.forward(&batch, want_focus.then_some(m)).map(|(s, f)| Started::Done(s, f)),
+                Backend::Cuda(g) if pipelined => g.begin(&batch, want_focus).map(Started::Pending),
+                Backend::Cuda(g) => g.forward(&batch, want_focus).map(|(s, f)| Started::Done(s, f)),
                 Backend::Metal(g) => g.forward(&batch, want_focus.then_some(m)).map(|(s, f)| Started::Done(s, f)),
                 _ => unreachable!(),
             }
@@ -844,7 +844,7 @@ fn run_slice(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, want_f
     let done = match &dev.backend {
         Backend::CudaMulti(_) => run_gpus(m, dev, seqs, budget, want_focus, emit),
         Backend::Cuda(_) | Backend::Metal(_) => {
-            let pipelined = matches!(dev.backend, Backend::Cuda(_)) && !want_focus && std::env::var_os("FINCH_CUDA_SYNC").is_none();
+            let pipelined = matches!(dev.backend, Backend::Cuda(_)) && std::env::var_os("FINCH_CUDA_SYNC").is_none();
             run_full_gpu(m, dev, seqs, budget, want_focus, pipelined, emit)
         }
         Backend::Cpu { .. } | Backend::Vulkan { .. } => 0,
@@ -950,8 +950,17 @@ pub(crate) fn run_opts(
 }
 
 /// Runs the proteins through the model in input order; `emit(index, scores)` is called once per protein, in order.
+/// FINCH_FOCUS=FILE (hidden, for tests and speed checks): the attention focus is computed as the page asks for it, and
+/// written to FILE, a line per protein in the order of `seqs`: its index, a tab, the values separated by spaces.
 fn run(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, emit: &mut dyn FnMut(usize, Scores)) {
-    run_opts(m, dev, seqs, budget, false, None, emit);
+    let Some(path) = std::env::var_os("FINCH_FOCUS") else { return run_opts(m, dev, seqs, budget, false, None, emit) };
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap_or_else(|e| fail(&format!("FINCH_FOCUS: {e}"))));
+    run_opts(m, dev, seqs, budget, true, None, &mut |p, s| {
+        let values: Vec<String> = s.focus.iter().map(|v| v.to_string()).collect();
+        writeln!(file, "{p}\t{}", values.join(" ")).unwrap_or_else(|e| fail(&format!("FINCH_FOCUS: {e}")));
+        emit(p, s);
+    });
+    file.flush().unwrap_or_else(|e| fail(&format!("FINCH_FOCUS: {e}")));
 }
 
 fn sigmoid(logits: &[f32]) -> Vec<f32> {

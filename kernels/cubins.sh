@@ -17,6 +17,7 @@ mkdir -p "$OUT"
 for p in "$ROOT"/kernels/ptx/*_sm90a.ptx; do
     m=$(basename "$p" _sm90a.ptx)
     "$PTXAS90" -arch=sm_90a -O3 "$p" -o "$OUT/${m}_sm90a.cubin"
+    [ -f "$ROOT/kernels/ptx/${m}_sm80.ptx" ] || continue  # linear_sm90: Hopper only
     "$PTXAS80" -arch=sm_80 -O3 "$ROOT/kernels/ptx/${m}_sm80.ptx" -o "$OUT/${m}_sm80.cubin"
 done
 if [ "$1" = check ]; then

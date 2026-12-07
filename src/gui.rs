@@ -1278,11 +1278,12 @@ struct Scores {
     focus: Vec<Vec<f32>>,      // per-protein composite attention focus (empty if not computed)
 }
 
-/// Limits for computing/streaming per-residue attention focus and raw sequences in the GUI, so giant uploads
-/// never bloat browser memory.
-const MAX_FOCUS_PROTEINS: usize = 200;
-const MAX_FOCUS_RESIDUES: usize = 100_000;
+/// Limit for streaming raw sequences in the GUI, so giant uploads never bloat browser memory; the per-residue
+/// attention focus comes with the sequence. On Metal the focus is made on the processor from the residue states
+/// (CUDA and the CPU make it as they pool), so there it keeps a limit of its own.
 const MAX_SEQ_RESIDUES: usize = 5_000_000;
+const MAX_FOCUS_PROTEINS_METAL: usize = 200;
+const MAX_FOCUS_RESIDUES_METAL: usize = 100_000;
 
 /// Raw scores kept at most (1 GB: about 30,000 proteins); a larger run is predicted again.
 const MAX_SCORES: usize = 1 << 30;
@@ -1425,8 +1426,8 @@ impl Worker {
         let residues: usize = lengths.iter().sum();
         let works: Vec<f64> = lengths.iter().map(|&len| protein_work(m, len)).collect();
         let work_total: f64 = works.iter().sum();
-        let want_focus = detail && seqs.len() <= MAX_FOCUS_PROTEINS && residues <= MAX_FOCUS_RESIDUES;
         let want_seq = detail && residues <= MAX_SEQ_RESIDUES;
+        let want_focus = want_seq && (dev.path() != "metal" || (seqs.len() <= MAX_FOCUS_PROTEINS_METAL && residues <= MAX_FOCUS_RESIDUES_METAL));
         let terms_of = |p: usize, raw: &[f32], focus: &[f32], work_done: f64| {
             let prop = ontology.propagate(raw);
             let terms: Vec<TermLineage<'_>> = report.select(ontology, &prop, raw).into_iter().map(|j| {

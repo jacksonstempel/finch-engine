@@ -20,9 +20,9 @@ mod stub {
         pub fn open(_m: &Model, _pick: Option<&str>) -> Result<Gpu, String> { Err("no CUDA device on macOS".into()) }
         pub fn open_index(_m: &Model, _index: usize) -> Result<Gpu, String> { Err("no CUDA device on macOS".into()) }
         pub fn batch_tokens(&self) -> usize { super::BATCH_TOKENS }
-        pub fn begin(&mut self, _b: &Batch) -> Result<Pending, String> { unreachable!() }
-        pub fn finish(&mut self, _p: Pending) -> Result<Vec<f32>, String> { unreachable!() }
-        pub fn forward(&mut self, _b: &Batch, _focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> { unreachable!() }
+        pub fn begin(&mut self, _b: &Batch, _focus: bool) -> Result<Pending, String> { unreachable!() }
+        pub fn finish(&mut self, _p: Pending) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> { unreachable!() }
+        pub fn forward(&mut self, _b: &Batch, _focus: bool) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> { unreachable!() }
     }
 }
 #[cfg(target_os = "macos")]
@@ -211,6 +211,7 @@ pub fn f16_bits(x: f32) -> u16 {
 }
 
 /// The value of FP16 bits.
+#[cfg(test)]
 pub fn f16_value(h: u16) -> f32 {
     let (exp, man) = ((h >> 10) as u32 & 31, h as u32 & 0x3ff);
     let v = match exp {
@@ -300,12 +301,6 @@ impl Ctx {
     }
     unsafe fn upload<T: Copy>(&self, to: DevPtr, data: &[T]) -> Result<(), String> {
         self.f.check((self.f.cuMemcpyHtoD_v2)(to, data.as_ptr() as _, std::mem::size_of_val(data)), "cuMemcpyHtoD")
-    }
-    /// `n` values from the card; waits for the kernels queued before.
-    unsafe fn download<T: Copy + Default>(&self, from: DevPtr, n: usize) -> Result<Vec<T>, String> {
-        let mut out = vec![T::default(); n];
-        self.f.check((self.f.cuMemcpyDtoH_v2)(out.as_mut_ptr() as _, from, n * std::mem::size_of::<T>()), "cuMemcpyDtoH")?;
-        Ok(out)
     }
     /// Makes memory for the blob, zeroed, and copies each of its arrays there straight from where it is (the int8
     /// matrices: from the mapped weights file); the address of the blob.
@@ -416,9 +411,10 @@ const HIDDEN: usize = 14;
 const LOGITS: usize = 15;
 const SCORES: usize = 16;
 const TILES: usize = 17;
+const ATT: usize = 18; // the pooling heads' scores per residue row, for the attention focus (FP32, rows x pool_heads)
 
-/// Per-slot buffers (input metadata + downloaded scores): double-buffered across the two pipeline slots.
-const SLOT_BUFS: [usize; 8] = [IDS, POS, WIN, TOK_RES, TOK_W, RES, SCORES, TILES];
+/// Per-slot buffers (input metadata, downloaded scores and focus scores): double-buffered across the two pipeline slots.
+const SLOT_BUFS: [usize; 9] = [IDS, POS, WIN, TOK_RES, TOK_W, RES, SCORES, TILES, ATT];
 /// Single-buffered compute activation buffers: only one batch executes on `compute_stream` at a time.
 const WORK_BUFS: std::ops::RangeInclusive<usize> = H..=LOGITS;
 
@@ -523,9 +519,10 @@ impl<T> Drop for Pinned<T> {
 }
 
 struct Slot {
-    dev: [DevPtr; 8],
+    dev: [DevPtr; 9],
     h_meta: Pinned<u8>,   // single page-locked staging slab for all 7 H2D metadata arrays
     h_scores: Pinned<f32>, // page-locked output scores buffer
+    h_att: Pinned<f32>,    // page-locked pooling-head scores (residue rows x pool_heads), downloaded for focus only
     h2d_done: Event,
     compute_done: Event,
     d2h_done: Event,
@@ -535,22 +532,24 @@ struct Slot {
 impl Slot {
     unsafe fn new(f: &Fns) -> Result<Self, String> {
         Ok(Self {
-            dev: [0; 8],
+            dev: [0; 9],
             h_meta: Pinned::empty(f.cuMemFreeHost),
             h_scores: Pinned::empty(f.cuMemFreeHost),
+            h_att: Pinned::empty(f.cuMemFreeHost),
             h2d_done: Event::new(f)?,
             compute_done: Event::new(f)?,
             d2h_done: Event::new(f)?,
             in_flight: false,
         })
     }
-    unsafe fn reserve_host(&mut self, f: &Fns, t: usize, p: usize, terms16: usize) -> Result<(), String> {
+    unsafe fn reserve_host(&mut self, f: &Fns, t: usize, p: usize, terms16: usize, pool_heads: usize) -> Result<(), String> {
         // Worst-case 16-byte aligned sum of ids(4t) + pos(2t) + win(4(t+1)) + tok_res(4t) + tok_w(4t) + res(4(p+1)) + tiles(8t)
         let meta_bytes = (4 * t).next_multiple_of(16) + (2 * t).next_multiple_of(16) + (4 * (t + 1)).next_multiple_of(16)
             + (4 * t).next_multiple_of(16) + (4 * t).next_multiple_of(16) + (4 * (p + 1)).next_multiple_of(16)
             + (8 * t).next_multiple_of(16);
         self.h_meta.reserve(f, meta_bytes)?;
         self.h_scores.reserve(f, p * terms16)?;
+        self.h_att.reserve(f, t * pool_heads)?; // residue rows <= tokens
         Ok(())
     }
     /// Copies `src` into `h_meta` at `*off` (16-byte aligned), returning `(ptr, byte_len)`.
@@ -570,6 +569,7 @@ impl Slot {
 pub struct Pending {
     slot: usize,
     proteins: usize,
+    focus: Option<Vec<u32>>, // focus wanted: the batch's protein row offsets (`Batch::res`)
 }
 
 pub struct Gpu {
@@ -595,7 +595,7 @@ pub struct Gpu {
     head_dense: Lin,
     head_out: Lin,    // its outputs padded to a multiple of 16
     w16: DevPtr,      // one layer's weights widened to FP16
-    bufs: [DevPtr; 18],
+    bufs: [DevPtr; 19],
     tiles: usize,        // tiles of the present batch's attention (attention_tiles)
     cap: (usize, usize), // tokens and proteins the buffers hold
     free: usize,         // bytes of card memory left after the weights
@@ -715,7 +715,7 @@ impl Gpu {
             let mut g = Gpu { name: format!("{} (CUDA)", card.name), startup, kernels: funcs, sms: card.sms.max(1) as u32, force, width: w, ffn: m.ffn, heads: m.heads,
                 pool_heads: m.pool_heads, vocab: m.embed.len() / w, terms, eps: m.eps, table: base + table, cos: base + cos, sin: base + sin,
                 key: base + key, layers, final_ln: final_ln.at(base), head_ln: head_ln.at(base), head_dense: head.0.at(at), head_out: head.1.at(at),
-                w16, bufs: [0; 18], tiles: 0, cap: (0, 0), free, timers, times: [0.0; 10], calls: [[0; 3]; 8],
+                w16, bufs: [0; 19], tiles: 0, cap: (0, 0), free, timers, times: [0.0; 10], calls: [[0; 3]; 8],
                 slots, next_slot: 0, h2d_stream, compute_stream, d2h_stream, c };
             g.resident(total)?;
             g.reserve(g.batch_tokens(), 64)?;
@@ -768,11 +768,11 @@ impl Gpu {
     }
 
     /// Bytes of each buffer of a pass of `t` tokens and `p` proteins, in the order of the buffer constants.
-    fn sizes(&self, t: usize, p: usize) -> [usize; 18] {
+    fn sizes(&self, t: usize, p: usize) -> [usize; 19] {
         let (w, e, terms) = (self.width, (1 + self.pool_heads) * self.width, self.head_out.n_out as usize);
         let rows = |n: usize, cols: usize| 2 * (n + SLACK) * cols;
         [4 * t, 2 * t, 4 * (t + 1), 4 * t, 4 * t, 4 * (p + 1), rows(t, w), rows(t, w), rows(t, 3 * w), rows(t, w), rows(t, self.ffn), rows(t, w),
-         rows(p, e), rows(p, e), rows(p, self.head_dense.n_out as usize), rows(p, terms), 4 * p * terms, 8 * t]
+         rows(p, e), rows(p, e), rows(p, self.head_dense.n_out as usize), rows(p, terms), 4 * p * terms, 8 * t, 4 * t * self.pool_heads]
     }
 
     /// Total device buffer bytes allocated for capacity `(t, p)` (single-buffered work buffers + 2 double-buffered slots).
@@ -834,7 +834,7 @@ impl Gpu {
                 }
                 let terms16 = self.head_out.n_out as usize;
                 for slot in &mut self.slots {
-                    slot.reserve_host(&self.c.f, cap.0, cap.1, terms16)?;
+                    slot.reserve_host(&self.c.f, cap.0, cap.1, terms16, self.pool_heads)?;
                 }
                 Ok(())
             })();
@@ -847,7 +847,7 @@ impl Gpu {
         Ok(())
     }
 
-    fn slot_ptrs(&self, slot: usize) -> [DevPtr; 18] {
+    fn slot_ptrs(&self, slot: usize) -> [DevPtr; 19] {
         let mut ptrs = self.bufs;
         for (k, &idx) in SLOT_BUFS.iter().enumerate() {
             ptrs[idx] = self.slots[slot].dev[k];
@@ -960,8 +960,9 @@ impl Gpu {
         Ok((t, s, p, r, win, tiles))
     }
 
-    /// Launches all kernels of one forward pass on `compute_stream`, using slot `slot`'s metadata and `SCORES` buffer.
-    unsafe fn run_pass(&mut self, slot: usize, t: usize, s: usize, p: usize, r: usize) -> Result<(), String> {
+    /// Launches all kernels of one forward pass on `compute_stream`, using slot `slot`'s metadata and `SCORES` buffer
+    /// (and its `ATT` buffer, which `pool` fills with the heads' scores when `focus`).
+    unsafe fn run_pass(&mut self, slot: usize, t: usize, s: usize, p: usize, r: usize, focus: bool) -> Result<(), String> {
         let (w, terms16) = (self.width, self.head_out.n_out as usize);
         let e = (1 + self.pool_heads) * w;
         let bufs = self.slot_ptrs(slot);
@@ -979,7 +980,8 @@ impl Gpu {
         let (final_ln, head_ln, dense, out) = (self.final_ln, self.head_ln, self.head_dense, self.head_out);
         self.layernorm(H, &final_ln, X, t, w, self.eps)?;
         self.launch(BLEND, r, w, &[bufs[X], bufs[TOK_RES], bufs[TOK_W], bufs[HB]], &[t as u32, r as u32, w as u32], None)?;
-        self.launch(POOL, p, e, &[bufs[HB], bufs[RES], self.key, bufs[POOLED]], &[p as u32, w as u32, self.pool_heads as u32], None)?;
+        let att = if focus { bufs[ATT] } else { 0 };
+        self.launch(POOL, p, e, &[bufs[HB], bufs[RES], self.key, bufs[POOLED], att], &[p as u32, w as u32, self.pool_heads as u32], None)?;
         self.layernorm(POOLED, &head_ln, NORMED, p, e, 1e-5)?;
         self.linear(NORMED, &dense, 2, None, HIDDEN, p)?;
         self.linear(HIDDEN, &out, 0, None, LOGITS, p)?;
@@ -1007,8 +1009,9 @@ impl Gpu {
     }
 
     /// Validates `b`, reserves device/pinned buffers, and asynchronously queues H2D upload -> compute pass -> D2H
-    /// download on the next double-buffer slot without waiting on the CPU. Collect with `finish`.
-    pub fn begin(&mut self, b: &Batch) -> Result<Pending, String> {
+    /// download on the next double-buffer slot without waiting on the CPU. Collect with `finish`. `focus`: the pooling
+    /// heads' scores of every residue row come down with the scores, and `finish` makes the attention focus of them.
+    pub fn begin(&mut self, b: &Batch, focus: bool) -> Result<Pending, String> {
         let (t, s, p, r, win, tiles) = self.validate(b)?;
         let terms16 = self.head_out.n_out as usize;
         let slot = self.next_slot;
@@ -1027,6 +1030,7 @@ impl Gpu {
                 self.stage_and_upload(slot, b, &win, &tiles)?;
                 let (h2d_done, compute_done, d2h_done) = (self.slots[slot].h2d_done.ptr, self.slots[slot].compute_done.ptr, self.slots[slot].d2h_done.ptr);
                 let (d_scores, p_scores) = (self.slots[slot].dev[6], self.slots[slot].h_scores.ptr as *mut c_void);
+                let (d_att, p_att) = (self.slots[slot].dev[8], self.slots[slot].h_att.ptr as *mut c_void);
                 self.c.f.check((self.c.f.cuEventRecord)(h2d_done, self.h2d_stream.ptr), "cuEventRecord")?;
                 if let Some(start) = t_up {
                     self.h2d_stream.sync(&self.c.f, "upload")?;
@@ -1035,11 +1039,14 @@ impl Gpu {
 
                 self.c.f.check((self.c.f.cuStreamWaitEvent)(self.compute_stream.ptr, h2d_done, 0), "cuStreamWaitEvent")?;
                 self.tiles = tiles.len() / 2;
-                self.run_pass(slot, t, s, p, r)?;
+                self.run_pass(slot, t, s, p, r, focus)?;
                 self.c.f.check((self.c.f.cuEventRecord)(compute_done, self.compute_stream.ptr), "cuEventRecord")?;
 
                 self.c.f.check((self.c.f.cuStreamWaitEvent)(self.d2h_stream.ptr, compute_done, 0), "cuStreamWaitEvent")?;
                 self.download_async(p_scores, d_scores, p * terms16 * std::mem::size_of::<f32>())?;
+                if focus {
+                    self.download_async(p_att, d_att, r * self.pool_heads * std::mem::size_of::<f32>())?;
+                }
                 self.c.f.check((self.c.f.cuEventRecord)(d2h_done, self.d2h_stream.ptr), "cuEventRecord")?;
                 Ok(())
             })();
@@ -1049,15 +1056,16 @@ impl Gpu {
             }
             self.slots[slot].in_flight = true;
             self.next_slot = 1 - slot;
-            Ok(Pending { slot, proteins: p })
+            Ok(Pending { slot, proteins: p, focus: focus.then(|| b.res.clone()) })
         }
     }
 
-    /// Waits for an in-flight batch started by `begin` and returns its raw scores (proteins x terms).
-    pub fn finish(&mut self, pending: Pending) -> Result<Vec<f32>, String> {
-        let Pending { slot, proteins: p } = pending;
+    /// Waits for an in-flight batch started by `begin` and returns its raw scores (proteins x terms) and, when
+    /// `begin` was asked for it, each protein's attention focus (else none).
+    pub fn finish(&mut self, pending: Pending) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
+        let Pending { slot, proteins: p, focus } = pending;
         let terms16 = self.head_out.n_out as usize;
-        // SAFETY: `d2h_done` signals completion of the D2H copy into `slots[slot].h_scores`.
+        // SAFETY: `d2h_done` signals completion of the D2H copies into `slots[slot].h_scores` and `h_att`.
         unsafe {
             self.c.make_current()?;
             let start = self.timers.then(Instant::now);
@@ -1068,28 +1076,25 @@ impl Gpu {
             }
             let scores = self.slots[slot].h_scores.slice(p * terms16);
             let out: Vec<f32> = scores.chunks_exact(terms16).flat_map(|row| row[..self.terms].iter().copied()).collect();
+            let focuses = match focus {
+                Some(res) => {
+                    let r = res[res.len() - 1] as usize;
+                    crate::ops::focus_from_scores(self.slots[slot].h_att.slice(r * self.pool_heads), self.pool_heads, &res)
+                }
+                None => Vec::new(),
+            };
             if let Some(t) = start {
                 self.times[9] += t.elapsed().as_secs_f64();
             }
-            Ok(out)
+            Ok((out, focuses))
         }
     }
 
-    /// The scores (proteins x terms, before the ontology) of a batch, plus optional per-protein attention focus
-    /// (computed from `HB` when `focus_model` is `Some`).
-    pub fn forward(&mut self, b: &Batch, focus_model: Option<&Model>) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
-        let pending = self.begin(b)?;
-        let scores = self.finish(pending)?;
-        let focuses = if let Some(m) = focus_model {
-            let r = b.res[b.res.len() - 1] as usize;
-            // SAFETY: `finish` synchronized `d2h_done` (after `compute_done`), so `HB` holds this batch's blended states.
-            let half: Vec<u16> = unsafe { self.c.download(self.bufs[HB], r * self.width)? };
-            let hb: Vec<f32> = half.into_iter().map(f16_value).collect();
-            crate::ops::focus_from_batch(m, &hb, &b.res)
-        } else {
-            Vec::new()
-        };
-        Ok((scores, focuses))
+    /// The scores (proteins x terms, before the ontology) of a batch, plus each protein's attention focus when
+    /// `focus` (else none): `begin` and `finish` in one.
+    pub fn forward(&mut self, b: &Batch, focus: bool) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> {
+        let pending = self.begin(b, focus)?;
+        self.finish(pending)
     }
 }
 
