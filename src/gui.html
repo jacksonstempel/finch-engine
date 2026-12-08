@@ -190,7 +190,7 @@ button:hover{background:var(--ink);color:var(--bg)}
 // Plain ES5 on purpose (it is checked with an ES5 parser at build time, tools/gui_check.sh).
 (function () {
 'use strict';
-/* pure:begin: functions without the page, run by tools/gui_check.sh */
+/* pure:begin: functions without the page, run by tests/page/gui_check.sh */
 var MAX_BYTES = 200 * 1024 * 1024;
 
 // Lightweight preview counter for typed/pasted input; Rust validates authoritatively on RUN (incl. .fasta.gz, UTF-16, UniProt/GenBank, DNA).
