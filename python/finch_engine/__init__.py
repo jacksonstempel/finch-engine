@@ -117,6 +117,8 @@ def _format_pairs_fasta(pairs):
     Empty sequences are sent as '-' (which Rust cleans to empty) so blank lines never appear mid-batch."""
     chunks = []
     for i, (_, s) in enumerate(pairs):
+        if s is None or isinstance(s, (bytes, bytearray)):
+            raise TypeError("sequence %d is %s, not text" % (i, type(s).__name__))
         clean_s = "".join(str(s).split())
         if ">" in clean_s:
             raise ValueError("sequence %d contains '>' (pass a FASTA file path instead of raw FASTA text)" % i)
@@ -142,8 +144,10 @@ def predict(sequences, model=None, device="auto", top=None, min_score=None, spec
 
     Returns one dict per protein, in the input's order: {"id", "length", "terms": [{"go_id", "go_name", "score",
     "raw_score"}, ...]}, terms best first (perhaps none); with attention also "sequence" (as finch read it: the
-    weights' positions) and "attention" (a list of floats, one per residue). A protein finch could not read (no
-    amino-acid letters) has length 0 and no terms; if none can be read, FinchError.
+    weights' positions) and "attention" (a list of floats, one per residue). Scores are as finch writes them, to four
+    decimals. Of sequences given in memory, one finch could not read (no amino-acid letters, or DNA) has length 0 and
+    no terms; if none can be read, FinchError. Of a FASTA file, such records are left out, and a repeated id is
+    numbered (a, a_2), as on the command line: go by "id", not by position.
     """
     args = _cli_args(model=model, device=device, top=top, min_score=min_score, specific=specific, threads=threads, gpus=gpus, on=on, attention=attention)
     file_path, pairs = _normalize_input(sequences)
@@ -167,6 +171,20 @@ def predict(sequences, model=None, device="auto", top=None, min_score=None, spec
     return [_protein(got.get("p%d" % i, {"length": 0, "terms": []}), name, attention) for i, (name, _) in enumerate(pairs)]
 
 
+def _drain_stderr(stream, lines, lock):
+    """Keeps the last lines finch says (a Session's errors are among them)."""
+    if stream is None:
+        return
+    try:
+        for line in stream:
+            stripped = line.strip()
+            if stripped:
+                with lock:
+                    lines.append(stripped)
+    except Exception:
+        pass
+
+
 def _numpy():
     try:
         import numpy
@@ -181,10 +199,12 @@ def _read_matrix(path, attention, names=None):
     np = _numpy()
     with np.load(path) as z:
         ids, lengths, scores, raw = z["protein_ids"].tolist(), z["lengths"], z["scores"], z["raw_scores"]
-        go_ids, go_names = z["go_ids"].tolist(), z["go_names"].tolist()
-        weights = z["attention"] if attention else None
+        go_ids, go_names, model = z["go_ids"].tolist(), z["go_names"].tolist(), str(z["model"])
+        weights, letters = (z["attention"], z["residues"].tobytes().decode("ascii")) if attention else (None, None)
     if attention:
-        weights = np.split(weights, np.cumsum(lengths)[:-1]) if len(ids) else []
+        ends = np.cumsum(lengths).tolist()
+        weights = np.split(weights, ends[:-1]) if len(ids) else []
+        sequences = [letters[a:b] for a, b in zip([0] + ends[:-1], ends)]
     if names is not None:
         rows = [int(i[1:]) for i in ids]
         if rows != list(range(len(names))):
@@ -198,12 +218,13 @@ def _read_matrix(path, attention, names=None):
             full_lengths[rows] = lengths
             lengths = full_lengths
             if attention:
-                found = dict(zip(rows, weights))
+                found, read = dict(zip(rows, weights)), dict(zip(rows, sequences))
                 weights = [found.get(i, np.zeros(0, dtype=np.float32)) for i in range(len(names))]
+                sequences = [read.get(i, "") for i in range(len(names))]
         ids = list(names)
-    m = {"ids": ids, "lengths": lengths, "go_ids": go_ids, "go_names": go_names, "scores": scores, "raw_scores": raw}
+    m = {"ids": ids, "lengths": lengths, "go_ids": go_ids, "go_names": go_names, "scores": scores, "raw_scores": raw, "model": model}
     if attention:
-        m["attention"] = weights
+        m["sequences"], m["attention"] = sequences, weights
     return m
 
 
@@ -222,9 +243,12 @@ def predict_matrix(sequences, model=None, device="auto", threads=None, gpus=None
         "scores"      float32 (N, T): the scores, propagated up the ontology (a term scores at least as much as its
                       more specific terms); these are predict()'s "score"
         "raw_scores"  float32 (N, T): the model's scores before that (predict()'s "raw_score")
+        "model"       the model's name, e.g. "finch-650m"
+        "sequences"   with attention=True: the sequences as finch read them (N; the weights' positions)
         "attention"   with attention=True: N float32 arrays, one value per residue
-    A protein finch could not read (no amino-acid letters) has length 0 and rows of NaN; if none can be read,
-    FinchError.
+    Of sequences given in memory, one finch could not read (no amino-acid letters, or DNA) has length 0, rows of
+    NaN, and no attention weights; if none can be read, FinchError. Of a FASTA file, such records are left out, and
+    a repeated id is numbered (a, a_2), as on the command line: go by "ids", not by position.
     """
     _numpy()
     file_path, pairs = _normalize_input(sequences)
@@ -249,12 +273,16 @@ def predict_matrix(sequences, model=None, device="auto", threads=None, gpus=None
 
 
 class Session:
-    """A persistent finch process that keeps the model and device loaded across multiple predict() calls.
+    """A persistent finch process that keeps the model and device loaded across multiple predict() and
+    predict_matrix() calls.
 
     Use as a context manager (recommended) or call close() when done so GPU memory is released:
 
         with finch_engine.Session(model="650m", device="auto") as finch:
             results = finch.predict(["MKTAYIAKQR...", "MVLSPADKTN..."])
+
+    The options are predict()'s, set once for the session (attention too: every call then returns the weights). A
+    call that is interrupted (Ctrl-C) ends the session: start another.
     """
 
     def __init__(self, model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None, attention=False):
@@ -275,23 +303,11 @@ class Session:
         )
         self._stderr_lines = collections.deque(maxlen=64)
         self._stderr_lock = threading.Lock()
-        self._stderr_thread = threading.Thread(target=self._drain_stderr, name="finch-stderr", daemon=True)
+        # (the thread holds the stream and the lines, not the session: an unclosed session is closed when collected)
+        self._stderr_thread = threading.Thread(target=_drain_stderr, args=(self._proc.stderr, self._stderr_lines, self._stderr_lock), name="finch-stderr", daemon=True)
         self._stderr_thread.start()
         self._lock = threading.Lock()
         self._closed = False
-
-    def _drain_stderr(self):
-        stream = self._proc.stderr
-        if stream is None:
-            return
-        try:
-            for line in stream:
-                stripped = line.strip()
-                if stripped:
-                    with self._stderr_lock:
-                        self._stderr_lines.append(stripped)
-        except Exception:
-            pass
 
     def _error_message(self):
         try:
@@ -328,8 +344,18 @@ class Session:
 
     def _predict(self, sequences, matrix):
         """A request and its answer. matrix: the name of the .npz file finch writes the scores to, instead of
-        answering with the proteins' terms."""
+        answering with the proteins' terms. A request that is sent and not answered to its end (an interrupt, any
+        error on the way) ends the session at once: its answer would be read as the next request's."""
         with self._lock:
+            asked = [False]
+            try:
+                return self._exchange(sequences, matrix, asked)
+            finally:
+                if asked[0] and not self._closed:
+                    self.close(now=True)
+
+    def _exchange(self, sequences, matrix, asked):
+        if True:
             if self._closed:
                 raise FinchError("session is closed")
             if self._proc.poll() is not None:
@@ -353,6 +379,7 @@ class Session:
 
             write_err = []
             writer_thread = None
+            asked[0] = True
             if len(payload) > 4096:
                 def _write_payload():
                     try:
@@ -400,6 +427,7 @@ class Session:
                     msg = self._error_message()
                     self.close()
                     raise FinchError(msg)
+            asked[0] = False  # answered to its end
 
             if req_err is not None:
                 if "no protein sequences" in req_err:
@@ -412,11 +440,17 @@ class Session:
                 return [_protein(r, attention=self._attention) for r in rows]
             return [_protein(got.get("p%d" % i, {"length": 0, "terms": []}), name, self._attention) for i, (name, _) in enumerate(pairs)]
 
-    def close(self):
-        """Closes stdin so the finch subprocess exits cleanly and releases memory."""
+    def close(self, now=False):
+        """Closes stdin so the finch subprocess exits cleanly and releases memory. now: without waiting for work it
+        is doing."""
         if self._closed:
             return
         self._closed = True
+        if now:
+            try:
+                self._proc.kill()
+            except OSError:
+                pass
         try:
             if self._proc.stdin is not None:
                 self._proc.stdin.close()

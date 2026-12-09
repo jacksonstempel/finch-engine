@@ -67,7 +67,7 @@ options:
                      comma-separated for a .csv name; a JSON array for .json, one protein per line for .jsonl;
                      GAF 2.2 for .gaf; - writes it to the standard output. For a .npz name: a NumPy file with every
                      protein's score for every term (arrays scores and raw_scores of proteins x terms, protein_ids,
-                     lengths, go_ids, go_names; numpy.load reads it), for work on the whole matrix
+                     lengths, go_ids, go_names, model; numpy.load reads it), for work on the whole matrix
   --format F         tsv, csv, json, jsonl, gaf or npz: the table's format whatever the name (alone: to the standard
                      output; npz needs -o FILE)
   --top N            terms per protein (default: 20 when printing, all with -o)
@@ -76,9 +76,9 @@ options:
   --attention        also give each protein's attention weights, one per residue: how much of the model's pooled
                      attention a residue gets, as a multiple of the protein's average (1 = average; what finch gui
                      shades). In JSON: \"sequence\" and \"attention\" in each protein; with a table in FILE: a second
-                     table beside it (results.tsv -> results.attention.tsv: protein, sequence, weights); in a .npz: an
-                     array attention, the proteins' weights one after another; printed after a protein's terms
-                     otherwise
+                     table beside it (results.tsv -> results.attention.tsv: protein, sequence, weights); in a .npz:
+                     arrays attention and residues, the proteins' one after another; printed after a protein's
+                     terms otherwise
   --model FILE|NAME  weights file (default: a finch*.safetensors next to the program, in the current folder or in
                      finch's download folder; with several, the smallest; NAME picks by a part of the file name, e.g.
                      3b)
@@ -1257,6 +1257,7 @@ fn warn_skipped(empty_n: usize, empty_s: &[String], nuc_n: usize, nuc_s: &[Strin
 /// Reads and validates FASTA files (incl. `.fasta.gz`, UniProt, GenBank, UTF-16) or a command-line sequence.
 fn read_input_result(inputs: &[String], allow_raw_seq: bool) -> Result<(Vec<String>, Vec<String>), String> {
     let mut records = Vec::new();
+    let mut blank = true; // nothing but white space in any of them
     for x in inputs {
         let p = Path::new(x);
         let bytes = if x == "-" {
@@ -1269,16 +1270,21 @@ fn read_input_result(inputs: &[String], allow_raw_seq: bool) -> Result<(Vec<Stri
             std::fs::read(p).map_err(|e| format!("{x}: {e}"))?
         } else if allow_raw_seq && !x.is_empty() && x.chars().all(|c| c.is_ascii_uppercase() || c == '*') {
             records.push(seq::Record { id: "query".to_string(), header: "query".to_string(), seq: x.to_string() });
+            blank = false;
             continue;
         } else {
             return Err(format!("{x}: no such file"));
         };
         let raw = gzip::maybe_gunzip(&bytes, None).map_err(|e| format!("{x}: {e}"))?;
         let text = seq::decode(&raw);
+        blank &= text.trim().is_empty();
         records.extend(seq::read_records(&text).map_err(|e| format!("{x}: {e}"))?);
     }
     let what = if inputs.len() == 1 { inputs[0].as_str() } else { "input" };
     let (records, skipped) = seq::proteins(records).map_err(|e| format!("{what}: {e}"))?;
+    if records.is_empty() && blank {
+        return Err(format!("{what}: no protein sequences: the input is empty"));
+    }
     if records.is_empty() && !skipped.empty.is_empty() {
         let v = &skipped.empty;
         return Err(format!("{what}: no protein sequences ({} without amino-acid letters: {})",
@@ -1546,6 +1552,12 @@ fn open_output(file: Option<&Path>, side: Option<&Path>, fingerprint: Option<&st
     }
     let partial = download::with_suffix(p, ".partial");
     let side_partial = side.map(|s| download::with_suffix(s, ".partial"));
+    if side.is_none() {
+        // a run with --attention that was stopped, begun again without: what it left of its second table goes
+        for csv in [false, true] {
+            let _ = std::fs::remove_file(download::with_suffix(&attention_path(p, csv), ".partial"));
+        }
+    }
     let track = |ckpt: Option<PathBuf>, done: usize| {
         PARTIAL_DONE.store(done, std::sync::atomic::Ordering::SeqCst);
         let side = side_partial.clone().zip(side.map(Path::to_path_buf));
@@ -1629,7 +1641,7 @@ fn finish_output(file: Option<&Path>, out: Out, ckpt: Option<CheckpointWriter>) 
 /// standard input's that began with `%npz FILE`). A failure leaves no file.
 fn matrix_file(e: &Emitter, dev: &mut Device, budget: usize, path: &Path, ids: &[String], seqs: &[String]) -> Result<(), String> {
     let lengths: Vec<usize> = seqs.iter().map(|s| s.chars().count()).collect();
-    let made = std::fs::File::create(path).and_then(|f| npz::Matrix::create(f, ids, &lengths, &e.m.terms, &e.m.names, e.attention)).and_then(|mut matrix| {
+    let made = std::fs::File::create(path).and_then(|f| npz::Matrix::create(f, ids, &lengths, &e.m.name, &e.m.terms, &e.m.names, e.attention.then_some(seqs))).and_then(|mut matrix| {
         let mut state = Ok(());
         run(e.m, dev, seqs, budget, e.attention, &mut |_, s| {
             if state.is_ok() {
@@ -1993,7 +2005,7 @@ fn main() {
     let lengths: Vec<usize> = if npz { seqs.iter().map(|s| s.chars().count()).collect() } else { Vec::new() };
     let mut matrix = file.as_deref().filter(|_| npz).map(|p| {
         let partial = download::with_suffix(p, ".partial");
-        std::fs::OpenOptions::new().write(true).open(&partial).and_then(|f| npz::Matrix::create(f, &ids, &lengths, &m.terms, &m.names, attention))
+        std::fs::OpenOptions::new().write(true).open(&partial).and_then(|f| npz::Matrix::create(f, &ids, &lengths, &m.name, &m.terms, &m.names, attention.then_some(&seqs[..])))
             .unwrap_or_else(|e| fail(&format!("{}: {e}", p.display())))
     });
     if streaming_stdin {

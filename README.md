@@ -39,7 +39,7 @@ with finch_engine.Session() as finch:
 Every protein's score for every term, as NumPy arrays (for benchmarks, ensembles, mutant scans):
 
 ```python
-m = finch_engine.predict_matrix("proteins.fasta")     # or Session().predict_matrix(...)
+m = finch_engine.predict_matrix("proteins.fasta")     # or finch.predict_matrix(...) in a Session
 m["scores"]        # float32 (proteins, terms); m["ids"] and m["go_ids"] name the rows and columns
 ```
 

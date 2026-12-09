@@ -1,4 +1,5 @@
 """Smoke and integration tests for `finch_engine.Session` against `testdata/tiny/finch-tiny.safetensors`."""
+import gc
 import gzip
 import os
 import pathlib
@@ -115,6 +116,60 @@ class SessionTests(unittest.TestCase):
             self.assertIn("no weights file", str(ctx.exception))
 
 
+class SessionEndTests(unittest.TestCase):
+    seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"
+
+    def test_an_interrupted_call_ends_the_session(self):
+        # (its answer would be read as the next call's)
+        class Interrupted:
+            def readline(self):
+                raise KeyboardInterrupt
+            def close(self):
+                pass
+
+        for matrix in (False, True):
+            finch = finch_engine.Session(model=TINY_MODEL, device="cpu")
+            self.assertEqual(finch.predict(self.seq)[0]["length"], 33)
+            proc, out = finch._proc, finch._proc.stdout
+            proc.stdout = Interrupted()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    if matrix:
+                        finch.predict_matrix(self.seq)  # (without numpy: ImportError before anything is sent)
+                    else:
+                        finch.predict(self.seq)
+            except AssertionError:
+                if not matrix:
+                    raise
+                proc.stdout = out
+                finch.close()
+                continue
+            finally:
+                out.close()
+            self.assertIsNotNone(proc.poll())
+            with self.assertRaisesRegex(finch_engine.FinchError, "session is closed"):
+                finch.predict(self.seq)
+
+    def test_a_refused_request_does_not(self):
+        with finch_engine.Session(model=TINY_MODEL, device="cpu") as finch:
+            for bad in (None, b"MKTAYIAK"):
+                with self.assertRaises(TypeError):
+                    finch.predict([("a", self.seq), ("b", bad)])
+                with self.assertRaises(TypeError):
+                    finch_engine.predict([("a", self.seq), ("b", bad)], model=TINY_MODEL, device="cpu")
+            with self.assertRaises(finch_engine.FinchError):
+                finch.predict("12345")
+            self.assertEqual(finch.predict(self.seq)[0]["length"], 33)
+
+    def test_an_unclosed_session_is_closed_when_collected(self):
+        finch = finch_engine.Session(model=TINY_MODEL, device="cpu")
+        finch.predict(self.seq)
+        proc = finch._proc
+        del finch
+        gc.collect()
+        self.assertIsNotNone(proc.poll())
+
+
 class AttentionTests(unittest.TestCase):
     def test_attention_weights(self):
         seqs = [("a b", "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"), ("empty", "---"), ("one", "M")]
@@ -169,9 +224,12 @@ class MatrixTests(unittest.TestCase):
         self.assertTrue((m["scores"][[0, 2]] >= m["raw_scores"][[0, 2]]).all())
         self.check_against_terms(m, rows)
         self.assertEqual([len(a) for a in m["attention"]], [33, 0, 34])
+        self.assertEqual(m["sequences"], [self.seqs[0][1], "", self.seqs[2][1]])
+        self.assertTrue(m["model"])
         for a, r in zip(m["attention"], rows):
             self.assertTrue(np.allclose(a, r["attention"], atol=6e-5))
-        self.assertNotIn("attention", finch_engine.predict_matrix(self.seqs[0][1], model=TINY_MODEL, device="cpu"))
+        plain = finch_engine.predict_matrix(self.seqs[0][1], model=TINY_MODEL, device="cpu")
+        self.assertTrue("attention" not in plain and "sequences" not in plain)
 
     def test_file_input_and_the_cli_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -185,7 +243,9 @@ class MatrixTests(unittest.TestCase):
             out = os.path.join(d, "scores.npz")
             finch_engine.run(fasta, "-o", out, "--attention", "--model", TINY_MODEL, "--device", "cpu")
             with np.load(out) as z:
-                self.assertEqual(sorted(z.files), ["attention", "go_ids", "go_names", "lengths", "protein_ids", "raw_scores", "scores"])
+                self.assertEqual(sorted(z.files), ["attention", "finch_version", "go_ids", "go_names", "lengths", "model", "protein_ids", "raw_scores", "residues", "scores"])
+                self.assertEqual(z["residues"].tobytes().decode(), "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ" + "MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF")
+                self.assertEqual((str(z["model"]), str(z["finch_version"])), (m["model"], finch_engine.run("--version").split()[1]))
                 self.assertEqual(z["protein_ids"].tolist(), ["q1", "q2"])
                 self.assertEqual(z["go_ids"].tolist(), m["go_ids"])
                 self.assertTrue(np.array_equal(z["scores"], m["scores"]) and np.array_equal(z["raw_scores"], m["raw_scores"]))

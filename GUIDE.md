@@ -42,20 +42,23 @@ z["scores"]        # float32 (proteins, terms): propagated up the ontology, the 
 z["raw_scores"]    # float32 (proteins, terms): before propagation, the tables' `raw_score`
 z["protein_ids"]   # (proteins,) in input order;  z["lengths"]: int32 residues
 z["go_ids"]        # (terms,) in the model's order;  z["go_names"]
+str(z["model"])    # the model that made them, e.g. "finch-650m";  str(z["finch_version"])
 ```
 
-The file is about 70 KB per protein with the 650M and 3B models (8,739 terms, two matrices), written a protein at a time, so memory stays flat however many proteins there are. `--top`, `--min-score` and `--no-parents` do not apply (every term is there) and are refused. It is written by a run on this computer (not `--on NAME`), and a stopped run starts again rather than resuming. From Python, `finch_engine.predict_matrix(...)` returns the same arrays directly.
+The rows are the proteins finch read, in the input's order, under the ids every other format gives them: a record it skips (no amino-acid letters, DNA; it says which) has no row, and a repeated id is numbered (`a`, `a_2`).
+
+With the 650M and 3B models (8,739 terms, two matrices) the file is about 7 MB plus 70 KB per protein, written a protein at a time, so memory stays flat however many proteins there are. `--top`, `--min-score` and `--no-parents` do not apply (every term is there) and are refused. It is written by a run on this computer (not `--on NAME`), and a stopped run starts again rather than resuming (it leaves `scores.npz.partial`, which the next run replaces). From Python, `finch_engine.predict_matrix(...)` returns these arrays directly (the ids as `ids`).
 
 ### Attention weights (`--attention`)
 
-`--attention` adds, for each protein, one weight per residue: how much of the model's pooled attention the residue gets, as a multiple of the protein's average (1.0 = average, so the weights of a protein average 1; 5.0 = five times the average residue). It is the quantity `finch gui` shades: a composite of the pooling heads' attention over the residues, each head counted by how sharply it is focused. It is not the transformer layers' residue-to-residue attention maps.
+`--attention` adds, for each protein, one weight per residue: how much of the model's pooled attention the residue gets, as a multiple of the protein's average (1.0 = average, so the weights of a protein average 1; 5.0 = five times the average residue). It is the quantity `finch gui` shades: a composite of the pooling heads' attention over the residues, each head counted by how sharply it is focused. It is not the transformer layers' residue-to-residue attention maps, and it is one set of weights per protein, the same whatever the term: it does not say which residues support a particular function. The weights are usually very uneven: most residues are well below 1 and a few far above (in a typical protein one residue holds about a fifth of the attention). Like the scores, the weights differ a little between devices (an NVIDIA card computes in 16 bits): typically by 0.2% of a protein's highest weight, more for a short protein whose attention is nearly even.
 
 - `json` / `jsonl`: each protein gains `"sequence"` (as finch read it: the weights' positions) and `"attention"` (a list of numbers).
-- `tsv` / `csv` / `gaf` with `-o FILE`: the table is unchanged, and a second table is written beside it (`results.tsv` -> `results.attention.tsv`): `protein_id`, `sequence`, `attention` (the weights separated by spaces), one row per protein. It resumes with the first.
-- `npz`: an array `attention`, the proteins' weights one after another: `numpy.split(z["attention"], numpy.cumsum(z["lengths"])[:-1])` gives one array per protein.
+- `tsv` / `csv` / `gaf` with `-o FILE`: the table is unchanged, and a second table is written beside it (`results.tsv` -> `results.attention.tsv`; `results.csv` -> `results.attention.csv`, comma-separated; a name without one of finch's extensions gets `.attention.tsv` added): `protein_id`, `sequence`, `attention` (the weights separated by spaces), one row per protein. It resumes with the first.
+- `npz`: arrays `attention` (float32) and `residues` (one letter each), the proteins' one after another: `numpy.split(z["attention"], numpy.cumsum(z["lengths"])[:-1])` gives one array per protein, and `z["residues"].tobytes().decode()` the sequences end to end, as finch read them.
 - Printed on the terminal: a line `attention  ...` after each protein's terms.
 - `finch gui`: the shading of a protein's sequence shows them; SAVE as `.jsonl` writes them.
-- Python: `predict(..., attention=True)` adds `"sequence"` and `"attention"` to each protein; `predict_matrix(..., attention=True)` adds `"attention"`, a list of arrays.
+- Python: `predict(..., attention=True)` adds `"sequence"` and `"attention"` to each protein; `predict_matrix(..., attention=True)` adds `"sequences"` and `"attention"`, a list of arrays.
 
 ## Streaming & resumable jobs
 
@@ -67,7 +70,7 @@ zcat proteome.faa.gz | finch - --format jsonl > out.jsonl
 
 Blank lines flush the current batch immediately while stdin stays open, so a blank line also ends the record it is in: remove blank lines inside records, or give such a file by name.
 
-**Automatic resume (`-o FILE`):** file output writes to `FILE.partial` with a lightweight `FILE.partial.ckpt` checkpoint and renames atomically on completion. If a long job is killed, re-running the exact same command detects the matching run fingerprint and resumes from the last completed protein. Changing the input, model, format, or report thresholds starts fresh automatically.
+**Automatic resume (`-o FILE`):** file output writes to `FILE.partial` with a lightweight `FILE.partial.ckpt` checkpoint and renames atomically on completion. If a long job is killed, re-running the exact same command detects the matching run fingerprint and resumes from the last completed protein. Changing the input, model, format, report thresholds, or `--attention` starts fresh automatically.
 
 ## Python `Session`
 
@@ -81,14 +84,16 @@ with finch_engine.Session(model="650m", device="auto", top=20, min_score=0.01) a
 
 Accepts a sequence string, list of sequences, `(id, seq)` tuples, `{id: seq}` dict, or a path to a `.fasta` / `.fasta.gz` file.
 
-`predict_matrix(sequences, ...)` and `Session.predict_matrix(sequences)` take the same inputs and return every score as NumPy arrays (`numpy` must be installed; `predict` does not need it): a dict of `ids`, `lengths`, `go_ids`, `go_names`, `scores` and `raw_scores` (float32, proteins x terms), and with `attention=True` also `attention`. A sequence finch cannot read has a row of NaN. A `Session` keeps the model loaded between calls, which is what a mutant scan wants:
+`predict_matrix(sequences, ...)` and `Session.predict_matrix(sequences)` take the same inputs and return every score as NumPy arrays (`numpy` must be installed; `predict` does not need it): a dict of `ids`, `lengths`, `go_ids`, `go_names`, `scores` and `raw_scores` (float32, proteins x terms) and `model`, and with `attention=True` also `sequences` and `attention`. Sequences given in memory keep their rows: one finch cannot read has length 0 and a row of NaN (a FASTA file's unreadable records are skipped, as on the command line). A `Session` keeps the model loaded between calls, which is what a mutant scan wants:
 
 ```python
 with finch_engine.Session(device="gpu") as finch:
-    wild = finch.predict_matrix({"wt": seq})["scores"][0]
-    scan = finch.predict_matrix({f"{seq[i]}{i+1}{a}": seq[:i] + a + seq[i+1:] for i in range(len(seq)) for a in "ACDEFGHIKLMNPQRSTVWY" if a != seq[i]})
-    effect = scan["scores"] - wild          # (mutants, terms)
+    mutants = {f"{seq[i]}{i+1}{a}": seq[:i] + a + seq[i+1:] for i in range(len(seq)) for a in "ACDEFGHIKLMNPQRSTVWY" if a != seq[i]}
+    scan = finch.predict_matrix({"wt": seq, **mutants})
+    effect = scan["scores"][1:] - scan["scores"][0]          # (mutants, terms)
 ```
+
+On an NVIDIA card the scores of a protein shorter than 64 residues depend slightly on which other proteins are computed with it (differences around 0.001, at most about 0.01 in our tests; none for longer proteins, none on the CPU), so for peptides effects that small are noise there: use `device="cpu"` when they matter.
 
 ## Browser GUI (`finch gui`)
 

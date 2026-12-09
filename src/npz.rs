@@ -7,8 +7,12 @@
 //!   lengths      int32 (proteins)            residues
 //!   go_ids       str (terms)                 in the weights file's order
 //!   go_names     str (terms)
+//!   model        str                         the model's name (finch-650m), and
+//!   finch_version str                        the finch that wrote the file
 //!   attention    float32 (residues of all proteins)   with --attention: protein p's weights follow those of the
 //!                                            proteins before it (numpy.split(attention, numpy.cumsum(lengths)[:-1]))
+//!   residues     1-byte str (residues of all proteins)   with --attention: the residue each weight is for, as finch
+//!                                            read the sequences
 //!
 //! The proteins and the terms are known before the first score, so every array has its place in the file from the
 //! start: the small ones are written at once, and a protein's rows are written where they belong as it is done (the
@@ -87,24 +91,35 @@ pub struct Matrix {
 
 impl Matrix {
     /// Starts the archive in `file` (empty, open for writing) for the proteins `ids` of `lengths` residues and the
-    /// model's terms (`go_ids`, `go_names`); `attention`: with the attention weights.
-    pub fn create(file: File, ids: &[String], lengths: &[usize], go_ids: &[String], go_names: &[String], attention: bool) -> Result<Matrix> {
+    /// terms (`go_ids`, `go_names`) of the model named `model`; `attention`: with the attention weights, for the
+    /// residues of these sequences.
+    pub fn create(file: File, ids: &[String], lengths: &[usize], model: &str, go_ids: &[String], go_names: &[String], attention: Option<&[String]>) -> Result<Matrix> {
         let (n, t) = (ids.len() as u64, go_ids.len() as u64);
         let residues: u64 = lengths.iter().map(|&l| l as u64).sum();
         let lens: Vec<u8> = lengths.iter().flat_map(|&l| (l as i32).to_le_bytes()).collect();
         let (ids_type, ids_data) = strings(ids);
         let (go_type, go_data) = strings(go_ids);
         let (names_type, names_data) = strings(go_names);
+        let (model_type, model_data) = strings(&[model.to_string()]);
+        let (version_type, version_data) = strings(&[env!("CARGO_PKG_VERSION").to_string()]);
         // name, header, the data's size, the data when it is written now
         let mut plan: Vec<(&str, Vec<u8>, u64, Option<Vec<u8>>)> = vec![
             ("protein_ids", npy_header(&ids_type, &[n]), ids_data.len() as u64, Some(ids_data)),
             ("lengths", npy_header("<i4", &[n]), lens.len() as u64, Some(lens)),
             ("go_ids", npy_header(&go_type, &[t]), go_data.len() as u64, Some(go_data)),
             ("go_names", npy_header(&names_type, &[t]), names_data.len() as u64, Some(names_data)),
+            ("model", npy_header(&model_type, &[]), model_data.len() as u64, Some(model_data)),
+            ("finch_version", npy_header(&version_type, &[]), version_data.len() as u64, Some(version_data)),
             ("scores", npy_header("<f4", &[n, t]), n * t * 4, None),
             ("raw_scores", npy_header("<f4", &[n, t]), n * t * 4, None),
         ];
-        if attention {
+        if let Some(seqs) = attention {
+            // a byte per residue (the letters are ASCII; anything else reads as X)
+            let letters: Vec<u8> = seqs.iter().flat_map(|s| s.chars().map(|c| if c.is_ascii() { c as u8 } else { b'X' })).collect();
+            if letters.len() as u64 != residues {
+                return Err(std::io::Error::other("npz: the sequences are not of the lengths given"));
+            }
+            plan.push(("residues", npy_header("|S1", &[residues]), residues, Some(letters)));
             plan.push(("attention", npy_header("<f4", &[residues]), residues * 4, None));
         }
         let (to_writer, pieces) = sync_channel::<(u64, Vec<u8>)>(QUEUED);
@@ -321,6 +336,7 @@ mod tests {
         let text = String::from_utf8(h[10..].to_vec()).unwrap();
         assert!(text.starts_with("{'descr': '<f4', 'fortran_order': False, 'shape': (3, 8739), }") && text.ends_with('\n'), "{text}");
         assert!(String::from_utf8(npy_header("<i4", &[7])[10..].to_vec()).unwrap().contains("'shape': (7,), "));
+        assert!(String::from_utf8(npy_header("<U9", &[])[10..].to_vec()).unwrap().contains("'shape': (), "));
         let (t, d) = strings(&["ab".to_string(), "\u{3b1}".to_string(), String::new()]);
         assert_eq!(t, "<U2");
         assert_eq!(d, [0x61, 0, 0, 0, 0x62, 0, 0, 0, 0xb1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -332,17 +348,18 @@ mod tests {
         let path = std::env::temp_dir().join(format!("finch_npz_{}.npz", std::process::id()));
         let file = File::create(&path).unwrap();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let mut m = Matrix::create(file, &s(&["a", "bc"]), &[2, 1], &s(&["GO:1", "GO:2", "GO:3"]), &s(&["x", "y", "z"]), true).unwrap();
+        assert!(Matrix::create(File::create(&path).unwrap(), &s(&["a"]), &[2], "tiny", &s(&["GO:1"]), &s(&["x"]), Some(&s(&["MKT"]))).is_err());
+        let mut m = Matrix::create(file, &s(&["a", "bc"]), &[2, 1], "tiny", &s(&["GO:1", "GO:2", "GO:3"]), &s(&["x", "y", "z"]), Some(&s(&["MK", "\u{3b1}"]))).unwrap();
         m.row(&[0.5, 0.25, 1.0], &[0.5, 0.125, 1.0], &[1.5, 0.5]).unwrap();
         assert!(m.row(&[0.0; 2], &[0.0; 3], &[]).is_err()); // not a value per term
         m.row(&[0.0; 3], &[0.0; 3], &[]).unwrap(); // no weights given: not a number
         m.finish().unwrap();
         let b = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        // the end record: seven members, and the directory where it says
+        // the end record: ten members, and the directory where it says
         let end = b.len() - 22;
         assert_eq!(&b[end..end + 4], b"PK\x05\x06");
-        assert_eq!(u16::from_le_bytes([b[end + 10], b[end + 11]]), 7);
+        assert_eq!(u16::from_le_bytes([b[end + 10], b[end + 11]]), 10);
         let dir_at = u32::from_le_bytes(b[end + 16..end + 20].try_into().unwrap()) as usize;
         assert_eq!(&b[dir_at..dir_at + 4], b"PK\x01\x02");
         // every member: the directory's checksum and size are those of its bytes, where its local header puts them
@@ -358,6 +375,9 @@ mod tests {
             let data = local + 30 + name_len + 20;
             assert_eq!(crate::gzip::crc32_more(0, &b[data..data + size]), crc, "{name}");
             assert_eq!(&b[data..data + 6], b"\x93NUMPY", "{name}");
+            if name == "residues.npy" {
+                assert_eq!(&b[data + size - 3..data + size], b"MKX");
+            }
             if name == "attention.npy" {
                 let v: Vec<f32> = b[data + size - 12..data + size].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
                 assert!(v[0] == 1.5 && v[1] == 0.5 && v[2].is_nan(), "{v:?}");
@@ -365,6 +385,6 @@ mod tests {
             names.push(name);
             at += 46 + name_len + u16_at(30) + u16_at(32);
         }
-        assert_eq!(names, ["protein_ids.npy", "lengths.npy", "go_ids.npy", "go_names.npy", "scores.npy", "raw_scores.npy", "attention.npy"]);
+        assert_eq!(names, ["protein_ids.npy", "lengths.npy", "go_ids.npy", "go_names.npy", "model.npy", "finch_version.npy", "scores.npy", "raw_scores.npy", "residues.npy", "attention.npy"]);
     }
 }

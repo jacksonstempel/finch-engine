@@ -341,6 +341,12 @@ fn auto_resume_and_mismatch_recovery() {
     assert_eq!(std::fs::read_to_string(&out_att).unwrap(), expected_tsv);
     assert_eq!(std::fs::read_to_string(dir.join("att.attention.tsv")).unwrap(), expected_side);
     assert!(!side_partial.exists() && !dir.join("att.tsv.partial").exists());
+    // a stopped run begun again without --attention: afresh, and what it left of the second table goes
+    stage(Some(format!("{}\n{}\n{}\n", side_lines[0], side_lines[1], side_lines[2])));
+    let r = Command::new(finch_bin()).arg(&fasta).args(["-o"]).arg(&out_att).args(["--device", "cpu", "--model"]).arg(&model).output().unwrap();
+    assert!(r.status.success() && !String::from_utf8_lossy(&r.stderr).contains("resuming from"));
+    assert_eq!(std::fs::read_to_string(&out_att).unwrap(), expected_tsv);
+    assert!(!side_partial.exists());
     // the second table behind the checkpoint, or gone: afresh
     for side in [Some(format!("{}\n{}\n", side_lines[0], side_lines[1])), None] {
         stage(side);
@@ -1013,7 +1019,15 @@ fn attention_weights_and_the_npz_matrix() {
     let arrays = npz_arrays(&std::fs::read(dir.join("scores.npz")).unwrap());
     let mut names: Vec<&str> = arrays.keys().map(String::as_str).collect();
     names.sort();
-    assert_eq!(names, ["attention", "go_ids", "go_names", "lengths", "protein_ids", "raw_scores", "scores"]);
+    assert_eq!(names, ["attention", "finch_version", "go_ids", "go_names", "lengths", "model", "protein_ids", "raw_scores", "residues", "scores"]);
+    // what wrote it (a string each, of no dimension), and the residue each weight is for
+    let one = |name: &str| -> String {
+        assert!(arrays[name].0.is_empty(), "{name}: {:?}", arrays[name].0);
+        arrays[name].1.chunks_exact(4).map(|c| char::from_u32(u32::from_le_bytes(c.try_into().unwrap())).unwrap()).collect()
+    };
+    assert_eq!(one("finch_version"), env!("CARGO_PKG_VERSION"));
+    assert!(!one("model").is_empty());
+    assert_eq!(arrays["residues"].1, seqs.concat().as_bytes());
     let terms = arrays["go_ids"].0[0];
     assert!(terms > 1);
     assert_eq!(arrays["scores"].0, [3, terms]);
@@ -1053,7 +1067,7 @@ fn attention_weights_and_the_npz_matrix() {
     let (ok, _, err) = finch(&["--format", "npz", "-o", "plain.bin"]);
     assert!(ok, "{err}");
     let plain_arrays = npz_arrays(&std::fs::read(dir.join("plain.bin")).unwrap());
-    assert!(!plain_arrays.contains_key("attention") && plain_arrays["scores"].1 == arrays["scores"].1);
+    assert!(!plain_arrays.contains_key("attention") && !plain_arrays.contains_key("residues") && plain_arrays["scores"].1 == arrays["scores"].1);
     let mut child = Command::new(finch_bin()).args(["-", "--device", "cpu", "-o", "piped.npz", "--model"]).arg(&model).current_dir(&dir)
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(&std::fs::read(&fasta).unwrap()).unwrap();
