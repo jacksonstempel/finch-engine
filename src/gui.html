@@ -747,6 +747,22 @@ function renderProtein(p) {
       }, copySeq);
     });
     footRight.appendChild(posSpan);
+    if (hasFocus && typeof p.attention === 'string' && p.attention) {
+      // the protein's weights as --attention writes them: one per residue, separated by spaces
+      var copyW = document.createElement('button');
+      copyW.type = 'button';
+      copyW.className = 'btn-quiet';
+      copyW.textContent = 'copy weights';
+      copyW.title = 'one weight per residue, separated by spaces (1 = the protein\'s average)';
+      copyW.addEventListener('click', function () {
+        copyText(p.attention, function () {
+          copyW.textContent = 'copied';
+          clearTimeout(seqCopiedTimer);
+          seqCopiedTimer = setTimeout(function () { copyW.textContent = 'copy weights'; }, 1200);
+        }, copyW);
+      });
+      footRight.appendChild(copyW);
+    }
     footRight.appendChild(copySeq);
     foot.appendChild(footInfo);
     foot.appendChild(footRight);
@@ -759,7 +775,7 @@ function renderProtein(p) {
       b.textContent = p.seq.charAt(idx) + String(idx + 1);
       el.appendChild(b);
       if (hasFocus) {
-        el.appendChild(document.createTextNode(' \u00b7 ' + Number(p.focus[idx]).toFixed(1) + '\u00d7 baseline'));
+        el.appendChild(document.createTextNode(' \u00b7 ' + Number(p.focus[idx]).toFixed(1) + '\u00d7 average'));
       }
     }
     if (hasFocus) {
@@ -1378,10 +1394,11 @@ function toggleTheme() {
 // comma-separated, one ending in .jsonl the proteins as JSON Lines, with their sequences and attention weights (the
 // dialog's second file type). Elsewhere (Firefox, Safari) the browser's download, under that name.
 function save() {
-  var name = suggestedName(savedName), proteins = results;
+  var name = suggestedName(savedName), proteins = results, i, weights = false;
+  for (i = 0; i < proteins.length && !weights; i++) weights = typeof proteins[i].attention === 'string' && !!proteins[i].attention;
   if (window.showSaveFilePicker) {
     window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'table (.tsv, or .csv for comma-separated)',
-      accept: { 'text/tab-separated-values': ['.tsv'], 'text/csv': ['.csv'] } }, { description: 'JSON Lines, with sequences and attention weights (.jsonl)',
+      accept: { 'text/tab-separated-values': ['.tsv'], 'text/csv': ['.csv'] } }, { description: weights ? 'JSON Lines, with sequences and attention weights (.jsonl)' : 'JSON Lines (.jsonl)',
       accept: { 'application/x-ndjson': ['.jsonl'] } }] }).then(function (h) {
       var text = /\.jsonl$/i.test(h.name) ? buildJsonl(proteins) : buildTable(proteins, /\.csv$/i.test(h.name));
       return h.createWritable().then(function (w) { return w.write(text).then(function () { return w.close(); }); });

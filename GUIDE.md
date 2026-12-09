@@ -93,7 +93,7 @@ with finch_engine.Session(device="gpu") as finch:
     effect = scan["scores"][1:] - scan["scores"][0]          # (mutants, terms)
 ```
 
-On an NVIDIA card the scores of a protein shorter than 64 residues depend slightly on which other proteins are computed with it (differences around 0.001, at most about 0.01 in our tests; none for longer proteins, none on the CPU), so for peptides effects that small are noise there: use `device="cpu"` when they matter.
+On an NVIDIA card the scores of a protein shorter than 64 residues depend slightly on which other proteins are computed with it (differences around 0.001, at most about 0.01 in our tests; none seen at 64 residues or more, none on the CPU), so for peptides effects that small are noise there: use `device="cpu"` when they matter.
 
 ## Browser GUI (`finch gui`)
 
@@ -107,8 +107,8 @@ finch gui [--port N] [--no-browser]
 - Click any GO term row to expand its specific-to-broader ontology lineage (with QuickGO links and raw pre-propagation scores where they differ).
 - Click a protein's length (`N aa`) to toggle composite per-residue attention weights from the pooling heads across the sequence. Under **advanced**, **attention** turns this off (the sequence is then shown plain).
 - **advanced** also has **CPU threads**, shown when the model runs on a processor (device cpu, or auto without a GPU): this computer's, or a remote's once it is connected.
-- Changing `--top`, `--min-score`, or specific-only re-filters cached predictions instantly without re-running the model.
-- **SAVE** writes the table of terms (`.tsv`, or `.csv`); choosing the dialog's second file type (a name ending in `.jsonl`) writes JSON Lines instead, each protein with its sequence and attention weights as `--attention` gives them (Chrome and Edge; other browsers download the `.tsv`).
+- After a change of top terms, min score or specific only, RUN re-filters the predictions it kept, instantly, without re-running the model.
+- **SAVE** writes the table of terms (`.tsv`, or `.csv`); a name ending in `.jsonl` (the dialog's second file type) writes JSON Lines instead, each protein with its sequence and attention weights: the file `finch FILE --format jsonl --attention` writes with the page's settings (specific only is `--no-parents`; `--min-score` and `--top` as on the page). With attention switched off under advanced, the lines hold the terms only. Chrome and Edge have the dialog; other browsers download the `.tsv`. A protein's sequence drawer has **copy weights** (that protein's weights, separated by spaces) in every browser.
 - Large runs show 100 proteins at a time (**show 100 more**, **show 1,000 more**) with a box to find proteins by name or description; COPY and SAVE always give every protein.
 
 ## Remotes: a cluster or another computer (`--on NAME`)
