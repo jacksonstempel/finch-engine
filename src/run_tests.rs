@@ -10,7 +10,7 @@ fn tiny() -> Model {
 /// Raw scores of each protein, as bits.
 fn scores(m: &Model, dev: &mut Device, seqs: &[String], budget: usize) -> Vec<Vec<u32>> {
     let mut out = vec![Vec::new(); seqs.len()];
-    run(m, dev, seqs, budget, &mut |p, s| {
+    run(m, dev, seqs, budget, false, &mut |p, s| {
         assert!(out[p].is_empty(), "protein {p} emitted twice");
         out[p] = s.raw.iter().map(|x| x.to_bits()).collect();
     });

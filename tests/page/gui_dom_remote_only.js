@@ -40,7 +40,7 @@ check('tool', 'predict'); flush();
 var pseen = [], plook = function () { flush(); pseen.push(st()); };
 answers.push(answer(200, [plook, '{"wait":"waiting for cluster (srun: job 8 queued)"}\n', plook, lines[0] + '\n', plook, lines.slice(1).join('\n') + '\n']));
 ids.predict.click(); flush();
-eq(requests[requests.length - 1].url, '/predict?t=' + T + '&model=650M&device=cpu&on=cluster&threads=16&specific=on&focus=on&min=0.01&top=20', 'remote: predict there');
+eq(requests[requests.length - 1].url, '/predict?t=' + T + '&model=650M&device=cpu&on=cluster&threads=16&specific=on&focus=on&attention=on&min=0.01&top=20', 'remote: predict there');
 eq(pseen, ['starting', 'waiting for cluster (srun: job 8 queued)', 'predicting 2 sequences'], 'remote: a run waiting for the remote says so');
 answers.push(answer(200, ['{"model":"finch-650m","device":"cluster: H100"}\n{"done":true}\n'])); check('device', 'gpu'); flush();
 answers.push(answer(200, ['{"model":"finch-650m","device":"CPU"}']));

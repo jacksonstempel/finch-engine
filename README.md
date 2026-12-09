@@ -36,6 +36,13 @@ with finch_engine.Session() as finch:
     results = finch.predict({"p1": "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"})
 ```
 
+Every protein's score for every term, as NumPy arrays (for benchmarks, ensembles, mutant scans):
+
+```python
+m = finch_engine.predict_matrix("proteins.fasta")     # or Session().predict_matrix(...)
+m["scores"]        # float32 (proteins, terms); m["ids"] and m["go_ids"] name the rows and columns
+```
+
 ## On a cluster or another computer
 
 finch can run on a computer you reach with ssh, such as a cluster's GPU node, while you work on your own: the page,
@@ -57,9 +64,10 @@ cluster job with it, ends when finch closes, after 15 idle minutes, or if finch 
 
 | option | what it does |
 |---|---|
-| `-o FILE` / `--format F` | `tsv`, `csv`, `json`, `jsonl`, or `gaf` |
+| `-o FILE` / `--format F` | `tsv`, `csv`, `json`, `jsonl`, `gaf`, or `npz` (every score, as a NumPy file) |
 | `--top N`, `--min-score X` | max terms per protein, score cutoff |
 | `--no-parents` | most specific terms only |
+| `--attention` | also the per-residue attention weights (what `finch gui` shades) |
 | `--model 650m\|3b\|FILE` | `650m` (default) or `3b` (`finch download 3b`) |
 | `--device auto\|gpu\|cpu` | Metal, CUDA, Vulkan, or CPU |
 | `--gpus`, `--threads` | NVIDIA cards, CPU threads |

@@ -92,7 +92,7 @@ pub(crate) fn bench(m: &Model, dev: &mut Device, budget: usize, startup: f64, pr
     };
     let size = piece.iter().map(String::len).sum::<usize>();
     let run_piece = |dev: &mut Device| -> Result<(), String> {
-        run(m, dev, &piece, budget, &mut |_, _| {});
+        run(m, dev, &piece, budget, false, &mut |_, _| {});
         if dev.path() != path {
             return Err(format!("bench: the {path} device failed during the bench (see above); no speed to report"));
         }

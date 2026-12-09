@@ -186,6 +186,9 @@ pub enum StreamEvent {
     DelimEnd(Result<Vec<Record>, String>),
     /// Interactive `@<path>` file directive (`FINCH_STREAM_DELIM=1`).
     File(String),
+    /// `%npz <path>` before a request (`FINCH_STREAM_DELIM=1`): that request's scores go to this .npz file (the
+    /// Python Session's predict_matrix), and its answer is one line that says so.
+    Matrix(String),
 }
 
 enum StreamMode {
@@ -455,6 +458,10 @@ impl<R: std::io::BufRead> StreamReader<R> {
                             self.drain_to_blank();
                             return Ok(Some(StreamEvent::File(path)));
                         }
+                        // the request follows on the next line
+                        if let Some(path) = raw_line.strip_prefix("%npz ") {
+                            return Ok(Some(StreamEvent::Matrix(path.to_string())));
+                        }
                     }
                     if let Some(header) = trimmed.strip_prefix('>') {
                         self.mode = StreamMode::Fasta;
@@ -529,7 +536,7 @@ impl<R: std::io::BufRead> StreamReader<R> {
         match self.next_event(window, budget)? {
             Some(StreamEvent::Batch(v)) => Ok(Some(v)),
             Some(StreamEvent::DelimEnd(r)) => r.map(Some),
-            Some(StreamEvent::File(_)) | None => Ok(None),
+            Some(StreamEvent::File(_) | StreamEvent::Matrix(_)) | None => Ok(None),
         }
     }
 }

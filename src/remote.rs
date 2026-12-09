@@ -744,6 +744,9 @@ pub(crate) fn remote_main(args: &crate::Args, name: &str, command: &str, builtin
         q.push(format!("min={}", report.min_score));
         q.push(format!("top={}", if report.top == usize::MAX { "all".to_string() } else { report.top.to_string() }));
         q.push("detail=off".into()); // the terms only: no lineage, sequence or attention focus
+        if args.attention {
+            q.push("attention=on".into()); // and the attention weights, as a run here writes them
+        }
         // the sequences as read here (cleaned, numbered as the output names them): one FASTA record each
         let mut body = String::with_capacity(seqs.iter().map(|s| s.len() + 16).sum());
         for (k, s) in seqs.iter().enumerate() {
@@ -756,6 +759,7 @@ pub(crate) fn remote_main(args: &crate::Args, name: &str, command: &str, builtin
     if link.version != env!("CARGO_PKG_VERSION") {
         eprintln!("{name} runs finch {} (finch {} here; finch remote setup {name} installs the same version there)", link.version, env!("CARGO_PKG_VERSION"));
     }
+    let their_version = link.version.clone();
     let ok = std::cell::Cell::new(true);
     let start = std::time::Instant::now();
     let (total, residues) = (seqs.len(), seqs.iter().map(|s| s.chars().count()).sum::<usize>());
@@ -785,7 +789,21 @@ pub(crate) fn remote_main(args: &crate::Args, name: &str, command: &str, builtin
             let terms: Vec<Vec<String>> = j.get("terms").map(Json::arr).unwrap_or(&[]).iter()
                 .map(|t| t.arr().iter().take(5).map(|x| x.str().unwrap_or("").to_string()).collect()).collect();
             let terms: Vec<crate::Term> = terms.iter().filter(|t| t.len() == 5).map(|t| [t[0].as_str(), &t[1], &t[2], &t[3], &t[4]]).collect();
-            layout.protein(out, k, &ids[k], len, &terms);
+            // --attention: the weights as the remote wrote them, one per residue of the sequence sent; a finch there
+            // from before --attention does not know the request, and answers without them
+            let weights = match j.get("attention").and_then(Json::str) {
+                _ if !args.attention => None,
+                Some(w) if crate::attention_ok(w, seqs[k].chars().count()) => Some((seqs[k].as_str(), w)),
+                Some(_) => {
+                    failure = Some(format!("{name} answered attention weights that are not one number per residue"));
+                    return false;
+                }
+                None => {
+                    failure = Some(format!("{name} runs finch {}, which has no --attention (finch remote setup {name} installs finch {} there)", their_version, env!("CARGO_PKG_VERSION")));
+                    return false;
+                }
+            };
+            layout.protein(out, k, &ids[k], len, &terms, weights);
             done += 1;
             done_residues += len;
             if let Some(line) = progress.result(std::time::Instant::now(), done, done_residues) {

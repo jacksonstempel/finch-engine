@@ -30,6 +30,32 @@ On Windows, double-clicking the standalone `finch.exe` opens the browser GUI dir
   - `json`: single JSON array of protein objects
   - `jsonl`: one JSON object per protein per line (best for streaming)
   - `gaf`: standard 17-column GAF 2.2 with `!gaf-version: 2.2` header
+  - `npz`: the whole score matrix as a NumPy file (below); needs `-o FILE`
+
+### The whole score matrix (`-o scores.npz`)
+
+A table lists the terms above a cutoff. For work on every score (benchmark metrics, calibration, ensembles, mutant scans), `-o scores.npz` writes all of them, as 32-bit floats, in a file `numpy.load` reads:
+
+```python
+z = numpy.load("scores.npz")
+z["scores"]        # float32 (proteins, terms): propagated up the ontology, the tables' `score`
+z["raw_scores"]    # float32 (proteins, terms): before propagation, the tables' `raw_score`
+z["protein_ids"]   # (proteins,) in input order;  z["lengths"]: int32 residues
+z["go_ids"]        # (terms,) in the model's order;  z["go_names"]
+```
+
+The file is about 70 KB per protein with the 650M and 3B models (8,739 terms, two matrices), written a protein at a time, so memory stays flat however many proteins there are. `--top`, `--min-score` and `--no-parents` do not apply (every term is there) and are refused. It is written by a run on this computer (not `--on NAME`), and a stopped run starts again rather than resuming. From Python, `finch_engine.predict_matrix(...)` returns the same arrays directly.
+
+### Attention weights (`--attention`)
+
+`--attention` adds, for each protein, one weight per residue: how much of the model's pooled attention the residue gets, as a multiple of the protein's average (1.0 = average, so the weights of a protein average 1; 5.0 = five times the average residue). It is the quantity `finch gui` shades: a composite of the pooling heads' attention over the residues, each head counted by how sharply it is focused. It is not the transformer layers' residue-to-residue attention maps.
+
+- `json` / `jsonl`: each protein gains `"sequence"` (as finch read it: the weights' positions) and `"attention"` (a list of numbers).
+- `tsv` / `csv` / `gaf` with `-o FILE`: the table is unchanged, and a second table is written beside it (`results.tsv` -> `results.attention.tsv`): `protein_id`, `sequence`, `attention` (the weights separated by spaces), one row per protein. It resumes with the first.
+- `npz`: an array `attention`, the proteins' weights one after another: `numpy.split(z["attention"], numpy.cumsum(z["lengths"])[:-1])` gives one array per protein.
+- Printed on the terminal: a line `attention  ...` after each protein's terms.
+- `finch gui`: the shading of a protein's sequence shows them; SAVE as `.jsonl` writes them.
+- Python: `predict(..., attention=True)` adds `"sequence"` and `"attention"` to each protein; `predict_matrix(..., attention=True)` adds `"attention"`, a list of arrays.
 
 ## Streaming & resumable jobs
 
@@ -55,6 +81,15 @@ with finch_engine.Session(model="650m", device="auto", top=20, min_score=0.01) a
 
 Accepts a sequence string, list of sequences, `(id, seq)` tuples, `{id: seq}` dict, or a path to a `.fasta` / `.fasta.gz` file.
 
+`predict_matrix(sequences, ...)` and `Session.predict_matrix(sequences)` take the same inputs and return every score as NumPy arrays (`numpy` must be installed; `predict` does not need it): a dict of `ids`, `lengths`, `go_ids`, `go_names`, `scores` and `raw_scores` (float32, proteins x terms), and with `attention=True` also `attention`. A sequence finch cannot read has a row of NaN. A `Session` keeps the model loaded between calls, which is what a mutant scan wants:
+
+```python
+with finch_engine.Session(device="gpu") as finch:
+    wild = finch.predict_matrix({"wt": seq})["scores"][0]
+    scan = finch.predict_matrix({f"{seq[i]}{i+1}{a}": seq[:i] + a + seq[i+1:] for i in range(len(seq)) for a in "ACDEFGHIKLMNPQRSTVWY" if a != seq[i]})
+    effect = scan["scores"] - wild          # (mutants, terms)
+```
+
 ## Browser GUI (`finch gui`)
 
 Starts a local HTTP server bound strictly to `127.0.0.1` with a per-session random token:
@@ -68,6 +103,7 @@ finch gui [--port N] [--no-browser]
 - Click a protein's length (`N aa`) to toggle composite per-residue attention weights from the pooling heads across the sequence. Under **advanced**, **attention** turns this off (the sequence is then shown plain).
 - **advanced** also has **CPU threads**, shown when the model runs on a processor (device cpu, or auto without a GPU): this computer's, or a remote's once it is connected.
 - Changing `--top`, `--min-score`, or specific-only re-filters cached predictions instantly without re-running the model.
+- **SAVE** writes the table of terms (`.tsv`, or `.csv`); choosing the dialog's second file type (a name ending in `.jsonl`) writes JSON Lines instead, each protein with its sequence and attention weights as `--attention` gives them (Chrome and Edge; other browsers download the `.tsv`).
 - Large runs show 100 proteins at a time (**show 100 more**, **show 1,000 more**) with a box to find proteins by name or description; COPY and SAVE always give every protein.
 
 ## Remotes: a cluster or another computer (`--on NAME`)

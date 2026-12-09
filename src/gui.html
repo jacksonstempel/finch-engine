@@ -246,6 +246,29 @@ function buildTable(proteins, csv) {
   return out.join('');
 }
 
+// the lines that `finch FASTA --format jsonl` writes, a protein each; with the sequence and the attention weights
+// (as --attention gives them) for a protein that came with them (the attention switch)
+function buildJsonl(proteins) {
+  var out = [], i, j, p, t, terms, line, w;
+  function num(x) { return x !== '' && isFinite(Number(x)) ? x : 'null'; }
+  for (i = 0; i < proteins.length; i++) {
+    p = proteins[i];
+    terms = [];
+    for (j = 0; j < p.terms.length; j++) {
+      t = p.terms[j];
+      terms.push('{"go_id":' + JSON.stringify(t[0]) + ',"go_name":' + JSON.stringify(t[1]) + ',"score":' + num(t[3]) + ',"raw_score":' + num(t[4]) + '}');
+    }
+    line = '{"protein_id":' + JSON.stringify(p.id) + ',"length":' + p.length + ',"terms":[' + terms.join(',') + ']';
+    if (typeof p.seq === 'string' && typeof p.attention === 'string' && p.attention) {
+      w = p.attention.split(' ');
+      for (j = 0; j < w.length; j++) w[j] = num(w[j]);
+      line += ',"sequence":' + JSON.stringify(p.seq) + ',"attention":[' + w.join(',') + ']';
+    }
+    out.push(line + '}\n');
+  }
+  return out.join('');
+}
+
 // what a SAVE of results from `name` (the file they came from; '' for typed input) is first called
 function suggestedName(name) {
   var base = name ? name.replace(/\.(fasta|fa|faa|fas|txt|gz)$/i, '').replace(/\.(fasta|fa|faa)$/i, '') : '';
@@ -1170,7 +1193,7 @@ function predict() {
     refresh();
   }
   var url = '/predict' + query('&model=' + encodeURIComponent(settings.model) + dev +
-    '&specific=' + encodeURIComponent(settings.spec) + '&focus=' + encodeURIComponent(settings.focus) + '&min=' + encodeURIComponent(settings.min) + '&top=' + encodeURIComponent(settings.top));
+    '&specific=' + encodeURIComponent(settings.spec) + '&focus=' + encodeURIComponent(settings.focus) + '&attention=' + encodeURIComponent(settings.focus) + '&min=' + encodeURIComponent(settings.min) + '&top=' + encodeURIComponent(settings.top));
   request(url, body, run, function (o) {
     if (running !== run) return;
     // a run from kept scores stays quiet through a short wait (a remote still ending the run before, whose settings
@@ -1352,13 +1375,15 @@ function toggleTheme() {
 }
 
 // SAVE: the system's Save As (Chrome, Edge), the name first offered from the input file; a name ending in .csv saves
-// comma-separated. Elsewhere (Firefox, Safari) the browser's download, under that name.
+// comma-separated, one ending in .jsonl the proteins as JSON Lines, with their sequences and attention weights (the
+// dialog's second file type). Elsewhere (Firefox, Safari) the browser's download, under that name.
 function save() {
   var name = suggestedName(savedName), proteins = results;
   if (window.showSaveFilePicker) {
     window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'table (.tsv, or .csv for comma-separated)',
-      accept: { 'text/tab-separated-values': ['.tsv'], 'text/csv': ['.csv'] } }] }).then(function (h) {
-      var text = buildTable(proteins, /\.csv$/i.test(h.name));
+      accept: { 'text/tab-separated-values': ['.tsv'], 'text/csv': ['.csv'] } }, { description: 'JSON Lines, with sequences and attention weights (.jsonl)',
+      accept: { 'application/x-ndjson': ['.jsonl'] } }] }).then(function (h) {
+      var text = /\.jsonl$/i.test(h.name) ? buildJsonl(proteins) : buildTable(proteins, /\.csv$/i.test(h.name));
       return h.createWritable().then(function (w) { return w.write(text).then(function () { return w.close(); }); });
     }).then(null, function (e) {
       if (e && e.name === 'AbortError') return; // cancelled in the dialog

@@ -115,5 +115,108 @@ class SessionTests(unittest.TestCase):
             self.assertIn("no weights file", str(ctx.exception))
 
 
+class AttentionTests(unittest.TestCase):
+    def test_attention_weights(self):
+        seqs = [("a b", "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"), ("empty", "---"), ("one", "M")]
+        plain = finch_engine.predict(seqs, model=TINY_MODEL, device="cpu", top=4)
+        got = finch_engine.predict(seqs, model=TINY_MODEL, device="cpu", top=4, attention=True)
+        for p, g, (_, seq) in zip(plain, got, seqs):
+            self.assertEqual({k: g[k] for k in p}, p)
+        self.assertEqual(got[0]["sequence"], seqs[0][1])
+        self.assertEqual(len(got[0]["attention"]), 33)
+        self.assertAlmostEqual(sum(got[0]["attention"]) / 33, 1.0, places=3)
+        self.assertEqual((got[1]["sequence"], got[1]["attention"]), ("", []))
+        self.assertEqual(got[2]["attention"], [1.0])
+        self.assertNotIn("attention", plain[0])
+        with finch_engine.Session(model=TINY_MODEL, device="cpu", top=4, attention=True) as finch:
+            self.assertEqual(finch.predict(seqs), got)
+
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+
+@unittest.skipIf(np is None, "numpy is not installed")
+class MatrixTests(unittest.TestCase):
+    seqs = [("a b", "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"), ("empty", "---123"), ("b", "MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF")]
+
+    def check_against_terms(self, m, rows):
+        """The matrix has what predict() gives with every term (min_score 0), to its four decimals."""
+        column = {g: j for j, g in enumerate(m["go_ids"])}
+        for i, r in enumerate(rows):
+            if r["length"] == 0:
+                self.assertTrue(np.isnan(m["scores"][i]).all() and np.isnan(m["raw_scores"][i]).all())
+                continue
+            self.assertEqual(len(r["terms"]), len(m["go_ids"]))
+            for t in r["terms"]:
+                j = column[t["go_id"]]
+                self.assertEqual(m["go_names"][j], t["go_name"])
+                self.assertAlmostEqual(float(m["scores"][i, j]), t["score"], delta=6e-5)
+                self.assertAlmostEqual(float(m["raw_scores"][i, j]), t["raw_score"], delta=6e-5)
+
+    def test_matrix_matches_the_terms(self):
+        rows = finch_engine.predict(self.seqs, model=TINY_MODEL, device="cpu", min_score=0, attention=True)
+        m = finch_engine.predict_matrix(self.seqs, model=TINY_MODEL, device="cpu", attention=True)
+        self.assertEqual(m["ids"], ["a b", "empty", "b"])
+        self.assertEqual(m["lengths"].tolist(), [33, 0, 34])
+        self.assertEqual(m["lengths"].dtype, np.int32)
+        terms = len(m["go_ids"])
+        self.assertEqual(len(m["go_names"]), terms)
+        for k in ("scores", "raw_scores"):
+            self.assertEqual((m[k].shape, m[k].dtype), ((3, terms), np.float32))
+        self.assertTrue((m["scores"][[0, 2]] >= m["raw_scores"][[0, 2]]).all())
+        self.check_against_terms(m, rows)
+        self.assertEqual([len(a) for a in m["attention"]], [33, 0, 34])
+        for a, r in zip(m["attention"], rows):
+            self.assertTrue(np.allclose(a, r["attention"], atol=6e-5))
+        self.assertNotIn("attention", finch_engine.predict_matrix(self.seqs[0][1], model=TINY_MODEL, device="cpu"))
+
+    def test_file_input_and_the_cli_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            fasta = os.path.join(d, "in.fasta.gz")
+            with gzip.open(fasta, "wt") as f:
+                f.write(">q1 first\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ\n>q2\nMVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF\n")
+            m = finch_engine.predict_matrix(fasta, model=TINY_MODEL, device="cpu")
+            self.assertEqual(m["ids"], ["q1", "q2"])
+            self.check_against_terms(m, finch_engine.predict(fasta, model=TINY_MODEL, device="cpu", min_score=0))
+            # the file finch writes is one numpy.load reads as it is
+            out = os.path.join(d, "scores.npz")
+            finch_engine.run(fasta, "-o", out, "--attention", "--model", TINY_MODEL, "--device", "cpu")
+            with np.load(out) as z:
+                self.assertEqual(sorted(z.files), ["attention", "go_ids", "go_names", "lengths", "protein_ids", "raw_scores", "scores"])
+                self.assertEqual(z["protein_ids"].tolist(), ["q1", "q2"])
+                self.assertEqual(z["go_ids"].tolist(), m["go_ids"])
+                self.assertTrue(np.array_equal(z["scores"], m["scores"]) and np.array_equal(z["raw_scores"], m["raw_scores"]))
+                self.assertEqual(z["attention"].shape, (int(z["lengths"].sum()),))
+            import zipfile
+
+            with zipfile.ZipFile(out) as z:
+                self.assertIsNone(z.testzip())
+
+    def test_session_matrix(self):
+        ref = finch_engine.predict_matrix(self.seqs, model=TINY_MODEL, device="cpu", attention=True)
+        with finch_engine.Session(model=TINY_MODEL, device="cpu", top=3, attention=True) as finch:
+            pid = finch._proc.pid
+            m = finch.predict_matrix(self.seqs)
+            for k in ("scores", "raw_scores", "lengths"):
+                self.assertTrue(np.array_equal(m[k], ref[k], equal_nan=True), k)
+            self.assertEqual((m["ids"], m["go_ids"], m["go_names"]), (ref["ids"], ref["go_ids"], ref["go_names"]))
+            self.assertTrue(all(np.array_equal(a, b) for a, b in zip(m["attention"], ref["attention"])))
+            # predict() and predict_matrix() in turn, on the one process; a request that fails leaves it working
+            self.assertEqual(len(finch.predict(self.seqs)[0]["terms"]), 3)
+            with self.assertRaises(finch_engine.FinchError):
+                finch.predict_matrix(["---"])
+            one = finch.predict_matrix({"only": self.seqs[2][1]})
+            self.assertTrue(np.array_equal(one["scores"][0], ref["scores"][2]))
+            # more proteins than one batch of the reader's
+            many = finch.predict_matrix([self.seqs[0][1]] * 300)
+            self.assertEqual(many["scores"].shape, (300, len(ref["go_ids"])))
+            self.assertTrue((many["scores"] == ref["scores"][0]).all())
+            self.assertEqual(finch._proc.pid, pid)
+            self.assertIsNone(finch._proc.poll())
+
+
 if __name__ == "__main__":
     unittest.main()

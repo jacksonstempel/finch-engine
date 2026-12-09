@@ -22,6 +22,7 @@ mod json;
 mod mapped;
 mod math;
 mod metal;
+mod npz;
 mod ops;
 mod pool;
 mod remote;
@@ -64,11 +65,20 @@ usage: finch FILE.fasta ... | SEQUENCE | -  [options]   (several files: read as 
 options:
   -o, --out FILE     write a table (protein, GO id, name, score, raw score) instead of printing: tab-separated;
                      comma-separated for a .csv name; a JSON array for .json, one protein per line for .jsonl;
-                     GAF 2.2 for .gaf; - writes it to the standard output
-  --format F         tsv, csv, json, jsonl or gaf: the table's format whatever the name (alone: to the standard output)
+                     GAF 2.2 for .gaf; - writes it to the standard output. For a .npz name: a NumPy file with every
+                     protein's score for every term (arrays scores and raw_scores of proteins x terms, protein_ids,
+                     lengths, go_ids, go_names; numpy.load reads it), for work on the whole matrix
+  --format F         tsv, csv, json, jsonl, gaf or npz: the table's format whatever the name (alone: to the standard
+                     output; npz needs -o FILE)
   --top N            terms per protein (default: 20 when printing, all with -o)
   --min-score X      only terms scoring at least X (default: 0 when printing, 0.01 with -o; 0.5 with --no-parents)
   --no-parents       hide a term when one of its more specific terms also reaches the cutoff
+  --attention        also give each protein's attention weights, one per residue: how much of the model's pooled
+                     attention a residue gets, as a multiple of the protein's average (1 = average; what finch gui
+                     shades). In JSON: \"sequence\" and \"attention\" in each protein; with a table in FILE: a second
+                     table beside it (results.tsv -> results.attention.tsv: protein, sequence, weights); in a .npz: an
+                     array attention, the proteins' weights one after another; printed after a protein's terms
+                     otherwise
   --model FILE|NAME  weights file (default: a finch*.safetensors next to the program, in the current folder or in
                      finch's download folder; with several, the smallest; NAME picks by a part of the file name, e.g.
                      3b)
@@ -92,6 +102,7 @@ pub(crate) struct Args {
     top: Option<usize>,
     min_score: Option<f32>,
     no_parents: bool,
+    attention: bool,        // --attention: the per-residue attention weights too
     model: Option<String>,
     device: String,
     gpus: String,
@@ -104,7 +115,8 @@ pub(crate) struct Args {
     threads_set: bool,      // --threads was given (with --on it is the remote's)
 }
 
-/// The output format: tab- or comma-separated, a JSON array, JSON Lines (one protein per line), or GAF 2.2.
+/// The output format: tab- or comma-separated, a JSON array, JSON Lines (one protein per line), GAF 2.2, or the
+/// whole score matrix as a NumPy .npz file (npz.rs).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Format {
     Tsv,
@@ -112,6 +124,7 @@ pub(crate) enum Format {
     Json,
     Jsonl,
     Gaf,
+    Npz,
 }
 
 impl Format {
@@ -122,6 +135,7 @@ impl Format {
             "json" => Format::Json,
             "jsonl" | "ndjson" => Format::Jsonl,
             "gaf" => Format::Gaf,
+            "npz" => Format::Npz,
             _ => return None,
         })
     }
@@ -181,6 +195,7 @@ fn gaf_row(id: &str, go_id: &str, date: &str) -> String {
 struct PartialState {
     partial: PathBuf,
     ckpt: Option<PathBuf>,
+    side: Option<(PathBuf, PathBuf)>, // --attention's second table: its .partial, and the name it gets in the end
 }
 
 /// The table being written (FILE.partial until the run is over) and its checkpoint sidecar (when resumable).
@@ -205,6 +220,9 @@ fn fail(msg: &str) -> ! {
             if let Some(ckpt) = &state.ckpt {
                 let _ = std::fs::remove_file(ckpt);
             }
+            if let Some((side, _)) = &state.side {
+                let _ = std::fs::remove_file(side);
+            }
         }
     }
     exit(1)
@@ -222,7 +240,7 @@ fn written(r: std::io::Result<()>) {
 }
 
 fn parse(argv: &[String]) -> Args {
-    let mut a = Args { input: None, literal_input: false, more: Vec::new(), out: None, top: None, min_score: None, no_parents: false, model: None,
+    let mut a = Args { input: None, literal_input: false, more: Vec::new(), out: None, top: None, min_score: None, no_parents: false, attention: false, model: None,
                        device: "auto".into(), gpus: "auto".into(), threads: 0, isa: "auto".into(), batch_tokens: 0, format: None, json: false, on: None, threads_set: false };
     let mut it = argv.iter();
     let mut after_dashdash = false;
@@ -254,6 +272,7 @@ fn parse(argv: &[String]) -> Args {
             "--top" => a.top = Some(num::<usize>(val(), arg)).filter(|&n| n > 0).or_else(|| fail("--top: at least 1")),
             "--min-score" => a.min_score = Some(num::<f32>(val(), arg)).filter(|x| (0.0..=1.0).contains(x)).or_else(|| fail("--min-score: a score from 0 to 1")),
             "--no-parents" => a.no_parents = true,
+            "--attention" => a.attention = true,
             "--model" => a.model = Some(val()),
             "--device" => a.device = val().to_lowercase(),
             "--gpus" => a.gpus = val(),
@@ -264,7 +283,7 @@ fn parse(argv: &[String]) -> Args {
             "--on" => a.on = Some(val()),
             "--isa" => a.isa = val(),
             "--batch-tokens" => a.batch_tokens = num(val(), arg),
-            "--format" => a.format = Some(Format::parse(&val()).unwrap_or_else(|| fail("--format: tsv, csv, json, jsonl or gaf"))),
+            "--format" => a.format = Some(Format::parse(&val()).unwrap_or_else(|| fail("--format: tsv, csv, json, jsonl, gaf or npz"))),
             "--json" => a.json = true,
             s if s.starts_with('-') && s.len() > 1 => fail(&format!("unknown option {s} (finch --help)")),
             s if a.input.is_none() => a.input = Some(s.to_string()),
@@ -631,7 +650,7 @@ pub(crate) fn protein_work(m: &Model, residues: usize) -> f64 {
 }
 
 /// What the model says about one protein: `raw` scores (terms), before the ontology, plus optional per-residue
-/// composite attention `focus` (filled only when asked for: the GUI, FINCH_FOCUS).
+/// composite attention `focus` (filled only when asked for: --attention, the GUI, FINCH_FOCUS).
 pub(crate) struct Scores {
     pub raw: Vec<f32>,
     pub focus: Vec<f32>,
@@ -952,10 +971,11 @@ pub(crate) fn run_opts(
 }
 
 /// Runs the proteins through the model in input order; `emit(index, scores)` is called once per protein, in order.
+/// `want_focus` (--attention): the scores come with the attention focus.
 /// FINCH_FOCUS=FILE (hidden, for tests and speed checks): the attention focus is computed as the page asks for it, and
 /// written to FILE, a line per protein in the order of `seqs`: its index, a tab, the values separated by spaces.
-fn run(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, emit: &mut dyn FnMut(usize, Scores)) {
-    let Some(path) = std::env::var_os("FINCH_FOCUS") else { return run_opts(m, dev, seqs, budget, false, None, emit) };
+fn run(m: &Model, dev: &mut Device, seqs: &[String], budget: usize, want_focus: bool, emit: &mut dyn FnMut(usize, Scores)) {
+    let Some(path) = std::env::var_os("FINCH_FOCUS") else { return run_opts(m, dev, seqs, budget, want_focus, None, emit) };
     let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap_or_else(|e| fail(&format!("FINCH_FOCUS: {e}"))));
     run_opts(m, dev, seqs, budget, true, None, &mut |p, s| {
         let values: Vec<String> = s.focus.iter().map(|v| v.to_string()).collect();
@@ -1036,7 +1056,7 @@ fn check(m: &Model, dev: &mut Device, last: usize) -> (f32, f32, f64) {
     let mut acc = Accuracy::default();
     let t = Instant::now();
     let budget = dev.budget();
-    run(m, dev, &all[skip..], budget, &mut |p, s| {
+    run(m, dev, &all[skip..], budget, false, &mut |p, s| {
         acc.add(&ontology.propagate(&s.raw), &m.test_scores[(skip + p) * n..(skip + p + 1) * n]);
     });
     acc.result(t.elapsed().as_secs_f64())
@@ -1291,7 +1311,7 @@ impl<W: Write> Write for CountingWriter<W> {
 const CKPT_PREFIX: &str = "finch-ckpt-1 ";
 
 /// Deterministic SHA-256 fingerprint (first 128 bits as 32 hex chars) of a prediction run.
-fn run_fingerprint(ids: &[String], seqs: &[String], model_path: &Path, format: Format, report: &go::Report) -> String {
+fn run_fingerprint(ids: &[String], seqs: &[String], model_path: &Path, format: Format, report: &go::Report, attention: bool) -> String {
     let mut h = download::Sha256::new();
     let u64_in = |h: &mut download::Sha256, v: u64| h.update(&v.to_le_bytes());
     let str_in = |h: &mut download::Sha256, s: &str| {
@@ -1315,11 +1335,15 @@ fn run_fingerprint(ids: &[String], seqs: &[String], model_path: &Path, format: F
         Format::Json => 3,
         Format::Jsonl => 4,
         Format::Gaf => 5,
+        Format::Npz => 6,
     });
     u64_in(&mut h, report.top as u64);
     let min_bits = if report.min_score == 0.0 { 0.0f32.to_bits() } else { report.min_score.to_bits() };
     u64_in(&mut h, min_bits as u64);
     u64_in(&mut h, u64::from(report.no_parents));
+    if attention {
+        str_in(&mut h, "attention"); // only when asked for: a run without it keeps the fingerprint it had before
+    }
     h.finish()[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1394,11 +1418,48 @@ pub(crate) struct Layout {
     pub format: Format,
     pub to_file: bool,
     pub date: String,
+    /// --attention beside a table in a file: the second table (protein, sequence, weights), a row per protein.
+    pub side: Option<std::cell::RefCell<Box<dyn Write>>>,
+}
+
+/// A protein's attention weights (its focus: a value per residue, 1 = the protein's average) as they are written: to
+/// four decimals, separated by spaces, "nan" for one that is not a number. The same string for a run here and one on
+/// a remote, as the terms' scores are.
+pub(crate) fn attention_text(focus: &[f32]) -> String {
+    use std::fmt::Write as _;
+    let mut t = String::with_capacity(focus.len() * 7);
+    for (i, v) in focus.iter().enumerate() {
+        if i > 0 {
+            t.push(' ');
+        }
+        if v.is_finite() {
+            let _ = write!(t, "{v:.4}");
+        } else {
+            t.push_str("nan");
+        }
+    }
+    t
+}
+
+/// Whether `text` is what `attention_text` writes for `len` residues (a remote's answer is checked before it is
+/// written into a table or a JSON array).
+pub(crate) fn attention_ok(text: &str, len: usize) -> bool {
+    let number = |t: &str| t == "nan" || (t.contains('.') && !t.starts_with('.') && !t.ends_with('.') && t.bytes().all(|b| b.is_ascii_digit() || b == b'.') && t.matches('.').count() == 1);
+    len > 0 && text.split(' ').count() == len && text.split(' ').all(number)
+}
+
+/// The second table of --attention beside the table `p`: results.tsv -> results.attention.tsv (.csv beside a .csv).
+fn attention_path(p: &Path, csv: bool) -> PathBuf {
+    let known = p.extension().is_some_and(|e| Format::parse(&e.to_string_lossy()).is_some());
+    let stem = if known { p.with_extension("") } else { p.to_path_buf() };
+    download::with_suffix(&stem, if csv { ".attention.csv" } else { ".attention.tsv" })
 }
 
 impl Layout {
-    /// Protein `p` of the run (`id`, `len` residues) with its reported `terms`, written to `out`.
-    pub(crate) fn protein(&self, out: &mut Out, p: usize, id: &str, len: usize, terms: &[Term]) {
+    /// Protein `p` of the run (`id`, `len` residues) with its reported `terms`, written to `out`; with --attention
+    /// also its sequence and weights (`attention_text`): in its JSON object, in the second table beside a table in a
+    /// file, or printed after its terms.
+    pub(crate) fn protein(&self, out: &mut Out, p: usize, id: &str, len: usize, terms: &[Term], attention: Option<(&str, &str)>) {
         let (format, to_file) = (self.format, self.to_file);
         let csv = format == Format::Csv;
         let json = matches!(format, Format::Json | Format::Jsonl);
@@ -1412,7 +1473,11 @@ impl Layout {
             let terms: Vec<String> = terms.iter().map(|t| format!("{{\"go_id\":{},\"go_name\":{},\"score\":{},\"raw_score\":{}}}",
                 json::quote(t[0]), json::quote(t[1]), jnum(t[3]), jnum(t[4]))).collect();
             let sep = if format == Format::Json { if p == 0 { "\n" } else { ",\n" } } else { "" };
-            written(write!(out, "{sep}{{\"protein_id\":{},\"length\":{len},\"terms\":[{}]}}", json::quote(id), terms.join(",")));
+            let more = attention.map(|(seq, weights)| {
+                let numbers: Vec<&str> = weights.split(' ').filter(|t| !t.is_empty()).map(|t| if t == "nan" { "null" } else { t }).collect();
+                format!(",\"sequence\":{},\"attention\":[{}]", json::quote(seq), numbers.join(","))
+            }).unwrap_or_default();
+            written(write!(out, "{sep}{{\"protein_id\":{},\"length\":{len},\"terms\":[{}]{more}}}", json::quote(id), terms.join(",")));
             if format == Format::Jsonl {
                 written(writeln!(out));
             }
@@ -1426,6 +1491,15 @@ impl Layout {
                 written(writeln!(out, "{}  {}  {}", t[2], t[0], t[1]));
             }
         }
+        if let Some((seq, weights)) = attention {
+            if let Some(side) = &self.side {
+                let mut side = side.borrow_mut();
+                write_table_row(&mut **side, csv, &[id, seq, weights]);
+                written(side.flush());
+            } else if !to_file {
+                written(writeln!(out, "attention  {weights}"));
+            }
+        }
         written(out.flush());
     }
 }
@@ -1436,18 +1510,20 @@ struct Emitter<'a> {
     ontology: &'a go::Ontology,
     report: &'a go::Report,
     layout: &'a Layout,
+    attention: bool, // --attention: the scores come with the focus, written as the attention weights
 }
 
 impl Emitter<'_> {
-    /// Protein `p` of the run (`id`, `len` residues) with the scores `s`, written to `out`.
-    fn protein(&self, out: &mut Out, p: usize, id: &str, len: usize, s: Scores) {
+    /// Protein `p` of the run (`id`, the sequence `seq`) with the scores `s`, written to `out`.
+    fn protein(&self, out: &mut Out, p: usize, id: &str, seq: &str, s: Scores) {
         let m = self.m;
         let raw = s.raw;
         let prop = self.ontology.propagate(&raw);
         let chosen = self.report.select(self.ontology, &prop, &raw);
         let scores: Vec<[String; 3]> = chosen.iter().map(|&j| [format!("{:.3}", prop[j]), format!("{:.4}", prop[j]), format!("{:.4}", raw[j])]).collect();
         let terms: Vec<Term> = chosen.iter().zip(&scores).map(|(&j, s)| [m.terms[j].as_str(), m.names[j].as_str(), &s[0], &s[1], &s[2]]).collect();
-        self.layout.protein(out, p, id, len, &terms);
+        let weights = self.attention.then(|| attention_text(&s.focus));
+        self.layout.protein(out, p, id, seq.chars().count(), &terms, weights.as_deref().map(|w| (seq, w)));
     }
 }
 
@@ -1459,26 +1535,37 @@ fn is_special(p: &Path) -> bool {
 /// Where the table goes: the standard output (no `file`), a device or pipe as it is, or FILE.partial while the run
 /// goes on. With a `fingerprint` (a run that can be resumed) FILE.partial.ckpt records the proteins done, and what an
 /// earlier run of the same fingerprint left is kept: the writer, the checkpoint, and how many of the `total` proteins
-/// are done already.
-fn open_output(file: Option<&Path>, fingerprint: Option<&str>, total: usize) -> (Out, Option<CheckpointWriter>, usize) {
+/// are done already. `side` (--attention beside a table in a file): the second table, written and resumed with the
+/// first (SIDE.partial; a header line, then a line per protein).
+fn open_output(file: Option<&Path>, side: Option<&Path>, fingerprint: Option<&str>, total: usize) -> (Out, Option<CheckpointWriter>, usize, Option<Box<dyn Write>>) {
     let or_fail = |r: std::io::Result<std::fs::File>, p: &Path| r.unwrap_or_else(|e| fail(&format!("{}: {e}", p.display())));
     let to = |f: std::fs::File, pos: u64| -> Out { CountingWriter { inner: Box::new(std::io::BufWriter::new(f)), pos } };
-    let Some(p) = file else { return (CountingWriter { inner: Box::new(std::io::stdout().lock()), pos: 0 }, None, 0) };
+    let Some(p) = file else { return (CountingWriter { inner: Box::new(std::io::stdout().lock()), pos: 0 }, None, 0, None) };
     if is_special(p) {
-        return (to(or_fail(std::fs::OpenOptions::new().write(true).open(p), p), 0), None, 0);
+        return (to(or_fail(std::fs::OpenOptions::new().write(true).open(p), p), 0), None, 0, None);
     }
     let partial = download::with_suffix(p, ".partial");
+    let side_partial = side.map(|s| download::with_suffix(s, ".partial"));
     let track = |ckpt: Option<PathBuf>, done: usize| {
         PARTIAL_DONE.store(done, std::sync::atomic::Ordering::SeqCst);
-        *PARTIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(PartialState { partial: partial.clone(), ckpt });
+        let side = side_partial.clone().zip(side.map(Path::to_path_buf));
+        *PARTIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(PartialState { partial: partial.clone(), ckpt, side });
     };
+    let side_writer = |f: std::fs::File| -> Box<dyn Write> { Box::new(std::io::BufWriter::new(f)) };
+    let side_new = || side_partial.as_deref().map(|sp| side_writer(or_fail(std::fs::File::create(sp), sp)));
     let Some(fp) = fingerprint else {
         let f = or_fail(std::fs::File::create(&partial), p);
+        let side_out = side_new();
         track(None, 0);
-        return (to(f, 0), None, 0);
+        return (to(f, 0), None, 0, side_out);
     };
     let ckpt_p = download::with_suffix(&partial, ".ckpt");
-    if let Some(info) = inspect_resume(&partial, &ckpt_p, fp, total) {
+    // an earlier run's proteins are kept if the second table has them too (its header and a line each): cut back to them
+    let resume = inspect_resume(&partial, &ckpt_p, fp, total).and_then(|info| match &side_partial {
+        Some(sp) => keep_lines(sp, info.done_count + 1).map(|f| (info, Some(side_writer(f)))),
+        None => Some((info, None)),
+    });
+    if let Some((info, side_out)) = resume {
         // both files cut back to the last protein that is whole in both, then appended to
         or_fail(std::fs::OpenOptions::new().write(true).open(&partial), &partial).set_len(info.partial_len)
             .unwrap_or_else(|e| fail(&format!("{}: {e}", partial.display())));
@@ -1488,15 +1575,34 @@ fn open_output(file: Option<&Path>, fingerprint: Option<&str>, total: usize) -> 
         let cf = std::io::BufWriter::new(or_fail(std::fs::OpenOptions::new().append(true).open(&ckpt_p), &ckpt_p));
         track(Some(ckpt_p), info.done_count);
         eprintln!("resuming from protein {} of {total} (delete {} to start fresh)", info.done_count, partial.display());
-        (to(pf, info.partial_len), Some(CheckpointWriter { writer: cf }), info.done_count)
+        (to(pf, info.partial_len), Some(CheckpointWriter { writer: cf }), info.done_count, side_out)
     } else {
         let pf = or_fail(std::fs::File::create(&partial), p);
         let mut cf = std::io::BufWriter::new(or_fail(std::fs::File::create(&ckpt_p), p));
         written(writeln!(cf, "{CKPT_PREFIX}{fp}"));
         written(cf.flush());
+        let side_out = side_new();
         track(Some(ckpt_p), 0);
-        (to(pf, 0), Some(CheckpointWriter { writer: cf }), 0)
+        (to(pf, 0), Some(CheckpointWriter { writer: cf }), 0, side_out)
     }
+}
+
+/// The file at `p` cut back to its first `lines` lines and opened to be appended to; None when it has fewer (or is
+/// not there).
+fn keep_lines(p: &Path, lines: usize) -> Option<std::fs::File> {
+    use std::io::BufRead;
+    let mut r = std::io::BufReader::new(std::fs::File::open(p).ok()?);
+    let (mut end, mut line) = (0u64, Vec::new());
+    for _ in 0..lines {
+        line.clear();
+        let n = r.read_until(b'\n', &mut line).ok()?;
+        if line.last() != Some(&b'\n') {
+            return None;
+        }
+        end += n as u64;
+    }
+    std::fs::OpenOptions::new().write(true).open(p).ok()?.set_len(end).ok()?;
+    std::fs::OpenOptions::new().append(true).open(p).ok()
 }
 
 /// The run is over: FILE.partial becomes FILE, and its checkpoint goes.
@@ -1508,15 +1614,41 @@ fn finish_output(file: Option<&Path>, out: Out, ckpt: Option<CheckpointWriter>) 
         if let Err(e) = std::fs::rename(&state.partial, p) {
             fail(&format!("{}: {e} (completed output left in {})", p.display(), state.partial.display()));
         }
+        if let Some((side, to)) = &state.side {
+            if let Err(e) = std::fs::rename(side, to) {
+                fail(&format!("{}: {e} (completed attention weights left in {})", to.display(), side.display()));
+            }
+        }
         if let Some(ckpt_p) = state.ckpt {
             let _ = std::fs::remove_file(ckpt_p);
         }
     }
 }
 
+/// The scores of the proteins `ids`, `seqs` for every term, written to the .npz file `path` (a request of the
+/// standard input's that began with `%npz FILE`). A failure leaves no file.
+fn matrix_file(e: &Emitter, dev: &mut Device, budget: usize, path: &Path, ids: &[String], seqs: &[String]) -> Result<(), String> {
+    let lengths: Vec<usize> = seqs.iter().map(|s| s.chars().count()).collect();
+    let made = std::fs::File::create(path).and_then(|f| npz::Matrix::create(f, ids, &lengths, &e.m.terms, &e.m.names, e.attention)).and_then(|mut matrix| {
+        let mut state = Ok(());
+        run(e.m, dev, seqs, budget, e.attention, &mut |_, s| {
+            if state.is_ok() {
+                state = matrix.row(&e.ontology.propagate(&s.raw), &s.raw, &s.focus);
+            }
+        });
+        state.and_then(|()| matrix.finish())
+    });
+    made.map_err(|why| {
+        let _ = std::fs::remove_file(path);
+        why.to_string()
+    })
+}
+
 /// `finch -`: the proteins of the standard input (FASTA, gzip or not) predicted as they arrive, a batch at a time.
 /// `delim` (FINCH_STREAM_DELIM, the Python Session's protocol): every request (FASTA up to a blank line, or `@FILE`)
-/// is answered by its proteins or one `{"error": ...}` line, then a blank line. Returns how many proteins it wrote.
+/// is answered by its proteins or one `{"error": ...}` line, then a blank line; a request after a line `%npz FILE`
+/// is answered by the line `{"npz": FILE, "proteins": N}`, its scores written to that file (npz.rs). Returns how
+/// many proteins it wrote.
 fn predict_stream(e: &Emitter, dev: &mut Device, budget: usize, delim: bool, out: &mut Out, startup: &str) -> usize {
     let start = Instant::now();
     let mut raw_stdin = std::io::stdin().lock();
@@ -1555,21 +1687,53 @@ fn predict_stream(e: &Emitter, dev: &mut Device, budget: usize, delim: bool, out
     let mut reader = seq::StreamReader::new(boxed_reader).with_delim(delim);
     let (mut emitted, mut done_residues, mut shown) = (0usize, 0usize, Instant::now());
     let split = |records: Vec<seq::Record>| -> (Vec<String>, Vec<String>) { records.into_iter().map(|r| (r.id, r.seq)).unzip() };
+    // `%npz FILE` before a request: the file its scores go to, and its proteins until all of them are read (an .npz
+    // needs their number first); its answer is the line {"npz": FILE, "proteins": N}
+    let mut matrix: Option<(String, Vec<String>, Vec<String>)> = None;
     while let Some(ev) = reader.next_event(e.m.window, budget).unwrap_or_else(|e| fail(&format!("-: {e}"))) {
         // a batch of proteins or a request's error; and whether a request ends here
         let (batch, request_end) = match ev {
+            seq::StreamEvent::Matrix(path) => {
+                matrix = Some((path, Vec::new(), Vec::new()));
+                continue;
+            }
             seq::StreamEvent::Batch(records) => (Ok(split(records)), false),
             seq::StreamEvent::DelimEnd(rest) => (rest.map(split), true),
             // "-" would read the standard input, which this loop is reading
             seq::StreamEvent::File(path) if path == "-" => (Err("@-: give the path of a file".to_string()), true),
             seq::StreamEvent::File(path) => (read_input_result(&[path], false), true),
         };
+        let batch = match (&mut matrix, batch) {
+            (Some((_, held_ids, held_seqs)), Ok((ids, seqs))) => {
+                held_ids.extend(ids);
+                held_seqs.extend(seqs);
+                Ok((Vec::new(), Vec::new()))
+            }
+            (_, batch) => batch,
+        };
+        if let Some((path, ids, seqs)) = matrix.take_if(|_| request_end) {
+            let answer = match &batch {
+                Err(why) => Err(why.clone()),
+                Ok(_) => matrix_file(e, dev, budget, Path::new(&path), &ids, &seqs).map_err(|why| format!("{path}: {why}")),
+            };
+            match answer {
+                Ok(()) => {
+                    emitted += seqs.len();
+                    done_residues += seqs.iter().map(|s| s.chars().count()).sum::<usize>();
+                    written(writeln!(out, "{{\"npz\":{},\"proteins\":{}}}", json::quote(&path), seqs.len()));
+                }
+                Err(why) => written(writeln!(out, "{{\"error\":{}}}", json::quote(&plain(&why)))),
+            }
+            written(writeln!(out));
+            written(out.flush());
+            continue;
+        }
         match batch {
             Ok((ids, seqs)) if !seqs.is_empty() => {
                 let base = emitted;
-                run(e.m, dev, &seqs, budget, &mut |local_p, s| {
+                run(e.m, dev, &seqs, budget, e.attention, &mut |local_p, s| {
                     let len = seqs[local_p].chars().count();
-                    e.protein(out, base + local_p, &ids[local_p], len, s);
+                    e.protein(out, base + local_p, &ids[local_p], &seqs[local_p], s);
                     emitted += 1;
                     done_residues += len;
                     if shown.elapsed().as_secs_f64() > 2.0 {
@@ -1691,12 +1855,26 @@ fn main() {
     if builtin && !args.more.is_empty() {
         fail(&format!("unexpected argument {}", args.more[0]));
     }
-    let streaming_stdin = !builtin && command == "-" && args.more.is_empty() && args.on.is_none(); // --on: the input is read whole
+    let format = args.format.or_else(|| args.out.as_ref().and_then(|p| p.extension()).and_then(|e| Format::parse(&e.to_string_lossy())))
+        .unwrap_or(Format::Tsv);
+    // the whole score matrix (npz.rs): a file of its own kind, with every term (nothing to select), made here
+    let npz = format == Format::Npz && !builtin;
+    if npz {
+        if args.out.as_ref().is_none_or(|p| p.as_os_str() == "-" || is_special(p)) {
+            fail("--format npz: a NumPy file needs a name (-o scores.npz)");
+        }
+        if args.top.is_some() || args.min_score.is_some() || args.no_parents {
+            fail("--top, --min-score and --no-parents choose the terms of a table; an .npz holds every term's score");
+        }
+        if args.on.is_some() {
+            fail("an .npz is written by a run on this computer only, not with --on (there: finch FILE -o scores.npz, then copy it)");
+        }
+    }
+    // --on and an .npz: the input is read whole (the proteins are counted before the first is written)
+    let streaming_stdin = !builtin && command == "-" && args.more.is_empty() && args.on.is_none() && !npz;
     let inputs: Vec<String> = if builtin || streaming_stdin { Vec::new() } else { [&[command.clone()][..], &args.more].concat() };
     let (ids, seqs) = if builtin || streaming_stdin { (Vec::new(), Vec::new()) } else { read_input_result(&inputs, true).unwrap_or_else(|e| fail(&e)) };
     // the table: FILE.partial while the run goes on, FILE when it is over (a run that was stopped leaves no FILE)
-    let format = args.format.or_else(|| args.out.as_ref().and_then(|p| p.extension()).and_then(|e| Format::parse(&e.to_string_lossy())))
-        .unwrap_or(Format::Tsv);
     let csv = format == Format::Csv;
     let json = matches!(format, Format::Json | Format::Jsonl);
     let gaf = format == Format::Gaf;
@@ -1712,16 +1890,28 @@ fn main() {
             fail(&format!("{} is a folder; give a file name", p.display()));
         }
     }
+    // --attention: in the proteins of JSON output, printed after a protein's terms, or a second table beside a
+    // table in a file (a table on the standard output has no place for them)
+    let attention = args.attention && !builtin;
+    let side = match &file {
+        _ if !attention || json || npz || !to_file => None,
+        Some(p) if !is_special(p) => Some(attention_path(p, csv)),
+        _ => fail("--attention with a table: give the table a file (-o results.tsv; the weights go beside it, in results.attention.tsv), or use --format json or jsonl, which hold them"),
+    };
     let can_resume = !builtin && !streaming_stdin && args.on.is_none() && !seqs.is_empty() && !inputs.iter().any(|x| x == "-")
-        && file.as_deref().is_some_and(|p| !is_special(p)) && format != Format::Json;
+        && file.as_deref().is_some_and(|p| !is_special(p)) && format != Format::Json && !npz;
     let model_path = can_resume.then(|| find_model(args.model.as_deref()));
-    let fingerprint = model_path.as_ref().map(|path| run_fingerprint(&ids, &seqs, path, format, &report));
+    let fingerprint = model_path.as_ref().map(|path| run_fingerprint(&ids, &seqs, path, format, &report, args.attention));
     if let (Some(fp), true) = (&fingerprint, std::env::var_os("FINCH_DEBUG").is_some()) {
         eprintln!("checkpoint fingerprint {fp}");
     }
-    let (mut out, mut ckpt, resumed_done) = open_output(file.as_deref(), fingerprint.as_deref(), seqs.len());
+    let (mut out, mut ckpt, resumed_done, mut side_out) = open_output(file.as_deref(), side.as_deref(), fingerprint.as_deref(), seqs.len());
     if resumed_done == 0 {
-        if to_file && !builtin && !json {
+        if let Some(side_out) = &mut side_out {
+            write_table_row(side_out, csv, &["protein_id", "sequence", "attention"]);
+            written(side_out.flush());
+        }
+        if to_file && !builtin && !json && !npz {
             if gaf {
                 written(write_gaf_header(&mut out));
             } else {
@@ -1735,8 +1925,8 @@ fn main() {
             written(write!(out, "["));
         }
     }
-    // nothing to compute: no proteins, or an earlier run did them all
-    if !builtin && !streaming_stdin && resumed_done == seqs.len() {
+    // nothing to compute: no proteins, or an earlier run did them all (an .npz of no proteins still has the terms)
+    if !builtin && !streaming_stdin && resumed_done == seqs.len() && !npz {
         if seqs.is_empty() {
             eprintln!("no sequences");
             if format == Format::Json {
@@ -1747,7 +1937,7 @@ fn main() {
         finish_output(file.as_deref(), out, ckpt);
         exit(0);
     }
-    let layout = Layout { format, to_file, date: gaf.then(gaf_date).unwrap_or_default() };
+    let layout = Layout { format, to_file, date: gaf.then(gaf_date).unwrap_or_default(), side: side_out.map(std::cell::RefCell::new) };
     if let Some(name) = &args.on {
         remote::remote_main(&args, name, &command, builtin, &ids, &seqs, &report, &layout, &mut out);
         timer::report();
@@ -1798,7 +1988,14 @@ fn main() {
     }
 
     let ontology = go::Ontology::new(&m).unwrap_or_else(|e| fail(&e));
-    let emitter = Emitter { m: &m, ontology: &ontology, report: &report, layout: &layout };
+    let emitter = Emitter { m: &m, ontology: &ontology, report: &report, layout: &layout, attention };
+    // an .npz: written into FILE.partial where each array belongs (`out` only holds the name until the run is over)
+    let lengths: Vec<usize> = if npz { seqs.iter().map(|s| s.chars().count()).collect() } else { Vec::new() };
+    let mut matrix = file.as_deref().filter(|_| npz).map(|p| {
+        let partial = download::with_suffix(p, ".partial");
+        std::fs::OpenOptions::new().write(true).open(&partial).and_then(|f| npz::Matrix::create(f, &ids, &lengths, &m.terms, &m.names, attention))
+            .unwrap_or_else(|e| fail(&format!("{}: {e}", p.display())))
+    });
     if streaming_stdin {
         let delim = std::env::var_os("FINCH_STREAM_DELIM").is_some();
         if predict_stream(&emitter, &mut dev, budget, delim, &mut out, &startup) == 0 && !delim {
@@ -1816,10 +2013,19 @@ fn main() {
         let resumed_residues: usize = seqs[..resumed_done].iter().map(|s| s.chars().count()).sum();
         let (mut done, mut done_residues) = (resumed_done, resumed_residues);
         let mut progress = Progress::new(start, total, residues, resumed_residues);
-        run(&m, &mut dev, &seqs[resumed_done..], budget, &mut |local_p, s| {
+        run(&m, &mut dev, &seqs[resumed_done..], budget, attention, &mut |local_p, s| {
             let p = resumed_done + local_p;
             let len = seqs[p].chars().count();
-            emitter.protein(&mut out, p, &ids[p], len, s);
+            match &mut matrix {
+                Some(matrix) => {
+                    let _t = timer::Timer::start("npz");
+                    written(matrix.row(&ontology.propagate(&s.raw), &s.raw, &s.focus))
+                }
+                None => {
+                    let _t = timer::Timer::start("table");
+                    emitter.protein(&mut out, p, &ids[p], &seqs[p], s)
+                }
+            }
             if let Some(c) = &mut ckpt {
                 c.record(p, out.pos);
             }
@@ -1840,6 +2046,9 @@ fn main() {
     timer::report();
     if format == Format::Json {
         written(writeln!(out, "\n]"));
+    }
+    if let Some(matrix) = matrix {
+        written(matrix.finish());
     }
     written(out.flush());
     finish_output(file.as_deref(), out, ckpt);

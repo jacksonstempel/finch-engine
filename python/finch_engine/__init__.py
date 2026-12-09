@@ -12,14 +12,21 @@ For repeated calls without reloading the model, use a persistent Session:
         r1 = finch.predict(["MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"])
         r2 = finch.predict(["MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF"])
 
-Each one-shot call runs the finch program that came with this package (also the `finch` command) and reads its JSON.
+Every protein's score for every GO term, as NumPy arrays (needs numpy), for work on the whole matrix:
+
+    m = finch_engine.predict_matrix("proteins.fasta")
+    m["scores"].shape                            # (proteins, terms); m["go_ids"] names the columns
+
+Each one-shot call runs the finch program that came with this package (also the `finch` command) and reads its output.
 """
 import collections
 import json
 import os
+import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
 
 try:
@@ -29,7 +36,7 @@ try:
 except Exception:  # pragma: no cover - not installed as a package
     __version__ = "unknown"
 
-__all__ = ["predict", "Session", "download", "run", "binary", "FinchError", "__version__"]
+__all__ = ["predict", "predict_matrix", "Session", "download", "run", "binary", "FinchError", "__version__"]
 
 _FILE_EXTS = (".fasta", ".fa", ".faa", ".fas", ".txt", ".gz")
 
@@ -76,13 +83,17 @@ def download(model="650m", to=None):
     return paths if model == "all" else paths[-1]
 
 
-def _cli_args(model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None, on=None):
-    args = ["--format", "jsonl", "--device", str(device)]
+def _cli_args(model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None, on=None, attention=False, matrix=None):
+    """finch's options for JSON Lines on its standard output, or (matrix: a file name) for an .npz file."""
+    args = ["--format", "npz", "-o", matrix] if matrix else ["--format", "jsonl"]
+    args += ["--device", str(device)]
     for flag, value in (("--model", model), ("--top", top), ("--min-score", min_score), ("--threads", threads), ("--gpus", gpus), ("--on", on)):
         if value is not None:
             args += [flag, str(value)]
     if specific:
         args.append("--no-parents")
+    if attention:
+        args.append("--attention")
     return args
 
 
@@ -113,7 +124,7 @@ def _format_pairs_fasta(pairs):
     return "".join(chunks)
 
 
-def predict(sequences, model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None, on=None):
+def predict(sequences, model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None, on=None, attention=False):
     """Predicts GO molecular-function terms.
 
     sequences: a sequence, a list of sequences, a dict {id: sequence}, a list of (id, sequence) pairs, or the path of a
@@ -126,16 +137,19 @@ def predict(sequences, model=None, device="auto", top=None, min_score=None, spec
     threads, gpus: CPU threads, NVIDIA cards (as finch's --threads and --gpus).
     on: the name of a remote (`finch remote add`; `finch remote setup` installs finch there): run there, e.g. on a
         cluster's GPU, over ssh; model is then "650m" or "3b" (the remote's weights).
+    attention: also the attention weights, one per residue (finch's --attention): how much of the model's pooled
+        attention a residue gets, as a multiple of the protein's average (1.0 = average; what finch gui shades).
 
     Returns one dict per protein, in the input's order: {"id", "length", "terms": [{"go_id", "go_name", "score",
-    "raw_score"}, ...]}, terms best first (perhaps none). A protein finch could not read (no amino-acid letters) has
-    length 0 and no terms; if none can be read, FinchError.
+    "raw_score"}, ...]}, terms best first (perhaps none); with attention also "sequence" (as finch read it: the
+    weights' positions) and "attention" (a list of floats, one per residue). A protein finch could not read (no
+    amino-acid letters) has length 0 and no terms; if none can be read, FinchError.
     """
-    args = _cli_args(model=model, device=device, top=top, min_score=min_score, specific=specific, threads=threads, gpus=gpus, on=on)
+    args = _cli_args(model=model, device=device, top=top, min_score=min_score, specific=specific, threads=threads, gpus=gpus, on=on, attention=attention)
     file_path, pairs = _normalize_input(sequences)
     if file_path is not None:
         lines = run(*args, "--", file_path).splitlines()
-        return [_protein(json.loads(line)) for line in lines if line.strip()]
+        return [_protein(json.loads(line), attention=attention) for line in lines if line.strip()]
     if not pairs:
         return []
     fasta = _format_pairs_fasta(pairs)
@@ -150,7 +164,88 @@ def predict(sequences, model=None, device="auto", top=None, min_score=None, spec
         if line.strip():
             r = json.loads(line)
             got[r["protein_id"]] = r
-    return [_protein(got.get("p%d" % i, {"length": 0, "terms": []}), name) for i, (name, _) in enumerate(pairs)]
+    return [_protein(got.get("p%d" % i, {"length": 0, "terms": []}), name, attention) for i, (name, _) in enumerate(pairs)]
+
+
+def _numpy():
+    try:
+        import numpy
+    except ImportError:
+        raise ImportError("predict_matrix returns NumPy arrays: install numpy (pip install numpy)") from None
+    return numpy
+
+
+def _read_matrix(path, attention, names=None):
+    """The .npz file finch wrote, as predict_matrix returns it. names: those of in-memory input, which finch saw as
+    p0, p1, ...: a row for each, of NaN for one finch could not read."""
+    np = _numpy()
+    with np.load(path) as z:
+        ids, lengths, scores, raw = z["protein_ids"].tolist(), z["lengths"], z["scores"], z["raw_scores"]
+        go_ids, go_names = z["go_ids"].tolist(), z["go_names"].tolist()
+        weights = z["attention"] if attention else None
+    if attention:
+        weights = np.split(weights, np.cumsum(lengths)[:-1]) if len(ids) else []
+    if names is not None:
+        rows = [int(i[1:]) for i in ids]
+        if rows != list(range(len(names))):
+            def spread(a):
+                full = np.full((len(names),) + a.shape[1:], np.nan, dtype=a.dtype)
+                full[rows] = a
+                return full
+
+            scores, raw = spread(scores), spread(raw)
+            full_lengths = np.zeros(len(names), dtype=lengths.dtype)
+            full_lengths[rows] = lengths
+            lengths = full_lengths
+            if attention:
+                found = dict(zip(rows, weights))
+                weights = [found.get(i, np.zeros(0, dtype=np.float32)) for i in range(len(names))]
+        ids = list(names)
+    m = {"ids": ids, "lengths": lengths, "go_ids": go_ids, "go_names": go_names, "scores": scores, "raw_scores": raw}
+    if attention:
+        m["attention"] = weights
+    return m
+
+
+def predict_matrix(sequences, model=None, device="auto", threads=None, gpus=None, attention=False):
+    """Every protein's score for every GO term, as NumPy arrays (needs numpy): for benchmarking, ensembling, mutant
+    scans. finch writes them to a temporary .npz file (its `-o scores.npz`), which is read and removed.
+
+    sequences, model, device, threads, gpus: as for predict().
+    attention: also the attention weights (as predict()'s).
+
+    Returns a dict:
+        "ids"         the proteins, in the input's order (N)
+        "lengths"     int32 (N,): residues
+        "go_ids"      the terms, in the model's order (T)
+        "go_names"    their names (T)
+        "scores"      float32 (N, T): the scores, propagated up the ontology (a term scores at least as much as its
+                      more specific terms); these are predict()'s "score"
+        "raw_scores"  float32 (N, T): the model's scores before that (predict()'s "raw_score")
+        "attention"   with attention=True: N float32 arrays, one value per residue
+    A protein finch could not read (no amino-acid letters) has length 0 and rows of NaN; if none can be read,
+    FinchError.
+    """
+    _numpy()
+    file_path, pairs = _normalize_input(sequences)
+    folder = tempfile.mkdtemp(prefix="finch-")
+    try:
+        out = os.path.join(folder, "scores.npz")
+        args = _cli_args(model=model, device=device, threads=threads, gpus=gpus, attention=attention, matrix=out)
+        if file_path is not None:
+            run(*args, "--", file_path)
+            return _read_matrix(out, attention)
+        if not pairs:
+            raise FinchError("no protein sequences: the input is empty")
+        try:
+            run("-", *args, input=_format_pairs_fasta(pairs))
+        except FinchError as e:
+            if "no protein sequences" in str(e):
+                raise FinchError("no protein sequences: none of the input has amino-acid letters") from None
+            raise
+        return _read_matrix(out, attention, [name for name, _ in pairs])
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 class Session:
@@ -162,8 +257,9 @@ class Session:
             results = finch.predict(["MKTAYIAKQR...", "MVLSPADKTN..."])
     """
 
-    def __init__(self, model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None):
-        cmd = [binary(), "-", *_cli_args(model=model, device=device, top=top, min_score=min_score, specific=specific, threads=threads, gpus=gpus)]
+    def __init__(self, model=None, device="auto", top=None, min_score=None, specific=False, threads=None, gpus=None, attention=False):
+        cmd = [binary(), "-", *_cli_args(model=model, device=device, top=top, min_score=min_score, specific=specific, threads=threads, gpus=gpus, attention=attention)]
+        self._attention = attention
         env = os.environ.copy()
         env["FINCH_STREAM_DELIM"] = "1"
         self._proc = subprocess.Popen(
@@ -215,6 +311,24 @@ class Session:
 
         Accepts the same inputs and returns the same list of dicts as `finch_engine.predict()`.
         """
+        return self._predict(sequences, None)
+
+    def predict_matrix(self, sequences):
+        """Every protein's score for every GO term, as NumPy arrays, using the already-loaded model and device.
+
+        Accepts the same inputs and returns the same dict as `finch_engine.predict_matrix()` (the session's top,
+        min_score and specific do not apply: every term is there).
+        """
+        _numpy()
+        folder = tempfile.mkdtemp(prefix="finch-")
+        try:
+            return self._predict(sequences, os.path.join(folder, "scores.npz"))
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def _predict(self, sequences, matrix):
+        """A request and its answer. matrix: the name of the .npz file finch writes the scores to, instead of
+        answering with the proteins' terms."""
         with self._lock:
             if self._closed:
                 raise FinchError("session is closed")
@@ -230,8 +344,12 @@ class Session:
                 payload = "@%s\n\n" % file_path
             else:
                 if not pairs:
+                    if matrix:
+                        raise FinchError("no protein sequences: the input is empty")
                     return []
                 payload = _format_pairs_fasta(pairs) + "\n"
+            if matrix:
+                payload = "%%npz %s\n%s" % (matrix, payload)
 
             write_err = []
             writer_thread = None
@@ -271,7 +389,7 @@ class Session:
                 r = json.loads(stripped)
                 if "error" in r:
                     req_err = r["error"]
-                elif file_path is not None:
+                elif file_path is not None or matrix:
                     rows.append(r)
                 else:
                     got[r["protein_id"]] = r
@@ -288,9 +406,11 @@ class Session:
                     raise FinchError("no protein sequences: none of the input has amino-acid letters")
                 raise FinchError(req_err)
 
+            if matrix:
+                return _read_matrix(matrix, self._attention, None if file_path is not None else [name for name, _ in pairs])
             if file_path is not None:
-                return [_protein(r) for r in rows]
-            return [_protein(got.get("p%d" % i, {"length": 0, "terms": []}), name) for i, (name, _) in enumerate(pairs)]
+                return [_protein(r, attention=self._attention) for r in rows]
+            return [_protein(got.get("p%d" % i, {"length": 0, "terms": []}), name, self._attention) for i, (name, _) in enumerate(pairs)]
 
     def close(self):
         """Closes stdin so the finch subprocess exits cleanly and releases memory."""
@@ -333,5 +453,8 @@ class Session:
             pass
 
 
-def _protein(r, name=None):
-    return {"id": r.get("protein_id") if name is None else name, "length": r["length"], "terms": r["terms"]}
+def _protein(r, name=None, attention=False):
+    p = {"id": r.get("protein_id") if name is None else name, "length": r["length"], "terms": r["terms"]}
+    if attention:
+        p["sequence"], p["attention"] = r.get("sequence", ""), r.get("attention", [])
+    return p

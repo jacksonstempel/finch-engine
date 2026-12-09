@@ -571,8 +571,10 @@ fn ancestor_json(a: &Ancestor<'_>) -> String {
 }
 
 /// One protein's GUI line: id, header line, length, compute work, terms (GO id, name, score {:.3}, score {:.4},
-/// raw score {:.4}, and optional specific -> broader lineage `[chain, extra]`), optional sequence, and optional
-/// 1-decimal-place per-residue attention focus fold-enrichments.
+/// raw score {:.4}, and optional specific -> broader lineage `[chain, extra]`), optional sequence, optional
+/// 1-decimal-place per-residue attention focus fold-enrichments (the page's shading), and optional `attention`
+/// (finch --attention --on NAME: the weights as the command line writes them, `attention_text`).
+#[allow(clippy::too_many_arguments)]
 pub fn protein_detail_json(
     id: &str,
     header: &str,
@@ -582,6 +584,7 @@ pub fn protein_detail_json(
     terms: &[TermLineage<'_>],
     seq: Option<&str>,
     focus: &[f32],
+    attention: Option<&str>,
 ) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(256 + terms.len() * 128 + seq.map_or(0, str::len) + focus.len() * 6);
@@ -629,6 +632,9 @@ pub fn protein_detail_json(
             let _ = write!(out, "{v:.1}");
         }
         out.push(']');
+    }
+    if let Some(a) = attention {
+        let _ = write!(out, ",\"attention\":{}", json_str(a));
     }
     out.push('}');
     out
@@ -789,7 +795,7 @@ fn make_job(req: &Request, body: Vec<u8>, held: Option<Held>, defaults: &Spec, s
     let (tx, rx) = sync_channel(QUEUED_LINES);
     let job = match req.path.as_str() {
         "/load" => Job::Load { slot, spec, reply: tx },
-        "/predict" => Job::Predict { slot, spec, report: report(req)?, detail: detail(req)?, focus: focus(req)?, body, held, reply: tx, cancel: cancel.clone() },
+        "/predict" => Job::Predict { slot, spec, report: report(req)?, detail: detail(req)?, focus: focus(req)?, attention: attention(req)?, body, held, reply: tx, cancel: cancel.clone() },
         "/tool" => Job::Tool { tool: choice(req, "tool", &TOOLS)?, slot, spec, reply: tx, cancel: cancel.clone() },
         _ => return reject(404, "not found"),
     };
@@ -848,7 +854,7 @@ fn remote_request(s: &mut TcpStream, req: &Request, body: Vec<u8>, length: usize
     // the settings checked here as for this computer (finch serve checks them again); without cards and threads,
     // the remote's own (its command's options)
     let mut target = req.path.clone();
-    for (i, k) in ["model", "tool", "device", "cards", "threads", "specific", "min", "top", "detail", "focus"].iter().filter(|k| req.param(k).is_some()).enumerate() {
+    for (i, k) in ["model", "tool", "device", "cards", "threads", "specific", "min", "top", "detail", "focus", "attention"].iter().filter(|k| req.param(k).is_some()).enumerate() {
         target.push_str(&format!("{}{k}={}", if i == 0 { '?' } else { '&' }, crate::remote::escape(req.param(k).unwrap())));
     }
     if req.param("model").is_some() {
@@ -1346,6 +1352,17 @@ fn focus(req: &Request) -> Result<bool, Reject> {
     }
 }
 
+/// Whether a prediction's lines carry the attention weights as the command line writes them (attention=on: finch
+/// FASTA --attention --on NAME, and the page, which saves them; off, the default). With the page's detail they
+/// come where the focus does (its switch, its limits).
+fn attention(req: &Request) -> Result<bool, Reject> {
+    match req.param("attention").unwrap_or("off") {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => reject(400, "attention: on or off expected"),
+    }
+}
+
 /// The report the settings ask for: as `finch FASTA [--no-parents] --min-score MIN --top TOP`.
 pub fn report(req: &Request) -> Result<go::Report, Reject> {
     let no_parents = match req.param("specific").unwrap_or("on") {
@@ -1367,7 +1384,7 @@ pub fn report(req: &Request) -> Result<go::Report, Reject> {
 
 enum Job {
     Load { slot: usize, spec: Spec, reply: SyncSender<Msg> },
-    Predict { slot: usize, spec: Spec, report: go::Report, detail: bool, focus: bool, body: Vec<u8>, held: Option<Held>, reply: SyncSender<Msg>, cancel: Arc<AtomicBool> },
+    Predict { slot: usize, spec: Spec, report: go::Report, detail: bool, focus: bool, attention: bool, body: Vec<u8>, held: Option<Held>, reply: SyncSender<Msg>, cancel: Arc<AtomicBool> },
     Tool { tool: usize, slot: usize, spec: Spec, reply: SyncSender<Msg>, cancel: Arc<AtomicBool> },
 }
 
@@ -1478,8 +1495,8 @@ impl Worker {
                 };
                 let _ = reply.send(msg);
             }
-            Job::Predict { slot, spec, report, detail, focus, body, held, reply, cancel } => {
-                self.predict(slot, &spec, &report, detail, focus, &body, &reply, &cancel);
+            Job::Predict { slot, spec, report, detail, focus, attention, body, held, reply, cancel } => {
+                self.predict(slot, &spec, &report, detail, focus, attention, &body, &reply, &cancel);
                 drop((body, held)); // the claim on MAX_HELD ends with the body
             }
             Job::Tool { tool, slot, spec, reply, cancel } => {
@@ -1512,7 +1529,8 @@ impl Worker {
         Ok(())
     }
 
-    fn predict(&mut self, slot: usize, spec: &Spec, report: &go::Report, detail: bool, focus: bool, body: &[u8], reply: &SyncSender<Msg>, cancel: &Arc<AtomicBool>) {
+    #[allow(clippy::too_many_arguments)]
+    fn predict(&mut self, slot: usize, spec: &Spec, report: &go::Report, detail: bool, focus: bool, attention: bool, body: &[u8], reply: &SyncSender<Msg>, cancel: &Arc<AtomicBool>) {
         if cancel.load(Ordering::SeqCst) {
             return;
         }
@@ -1553,7 +1571,11 @@ impl Worker {
         let works: Vec<f64> = lengths.iter().map(|&len| protein_work(m, len)).collect();
         let work_total: f64 = works.iter().sum();
         let want_seq = detail && residues <= MAX_SEQ_RESIDUES;
-        let want_focus = want_seq && focus && (dev.path() != "metal" || (seqs.len() <= MAX_FOCUS_PROTEINS_METAL && residues <= MAX_FOCUS_RESIDUES_METAL));
+        // the focus: for the page's shading (within its limits; with attention=on also as the weights, for the
+        // page's SAVE as .jsonl), or as the command line's attention weights (asked for outright: no limit)
+        let page_focus = want_seq && focus && (dev.path() != "metal" || (seqs.len() <= MAX_FOCUS_PROTEINS_METAL && residues <= MAX_FOCUS_RESIDUES_METAL));
+        let attention = attention && (page_focus || !detail);
+        let want_focus = page_focus || attention;
         let terms_of = |p: usize, raw: &[f32], focus: &[f32], work_done: f64| {
             let prop = ontology.propagate(raw);
             let terms: Vec<TermLineage<'_>> = report.select(ontology, &prop, raw).into_iter().map(|j| {
@@ -1564,7 +1586,8 @@ impl Worker {
                 (m.terms[j].as_str(), m.names[j].as_str(), prop[j], raw[j], map_anc(chain_idx), map_anc(extra_idx))
             }).collect();
             let seq_opt = want_seq.then_some(seqs[p].as_str());
-            protein_detail_json(&ids[p], &headers[p], lengths[p], works[p], work_done, &terms, seq_opt, focus)
+            let weights = attention.then(|| crate::attention_text(focus));
+            protein_detail_json(&ids[p], &headers[p], lengths[p], works[p], work_done, &terms, seq_opt, if page_focus { focus } else { &[] }, weights.as_deref())
         };
         let budget = dev.budget();
         // kept scores serve again, unless focus is wanted now and they were kept without it

@@ -308,6 +308,47 @@ fn auto_resume_and_mismatch_recovery() {
     assert!(!std::fs::read_to_string(&out_fresh).unwrap().contains("CORRUPT"));
     assert!(!partial_fresh.exists() && !ckpt_fresh.exists());
 
+    // 4. --attention: a fingerprint of its own; the second table is resumed with the first (cut back to the proteins
+    //    the checkpoint has), and without it the run starts afresh
+    let att = |out: &std::path::Path| {
+        let r = Command::new(finch_bin())
+            .arg(&fasta).args(["-o"]).arg(out).args(["--attention", "--device", "cpu", "--model"]).arg(&model)
+            .env("FINCH_DEBUG", "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert!(r.status.success(), "stderr: {stderr}");
+        stderr
+    };
+    let stderr = att(&dir.join("att_ref.tsv"));
+    let fp_att = stderr.lines().find_map(|l| l.strip_prefix("checkpoint fingerprint ")).expect("no fingerprint line").to_string();
+    assert_ne!(&fp_att, fp_tsv);
+    assert_eq!(std::fs::read_to_string(dir.join("att_ref.tsv")).unwrap(), expected_tsv);
+    let expected_side = std::fs::read_to_string(dir.join("att_ref.attention.tsv")).unwrap();
+    let side_lines: Vec<&str> = expected_side.lines().collect();
+    assert_eq!(side_lines.len(), 5);
+    assert!(side_lines[0] == "protein_id\tsequence\tattention" && side_lines[2].starts_with("p1\tMVLSPADKTNVKAAWGKVGAHA\t"), "{expected_side}");
+    let (out_att, side_partial) = (dir.join("att.tsv"), dir.join("att.attention.tsv.partial"));
+    let stage = |side: Option<String>| {
+        std::fs::write(dir.join("att.tsv.partial"), format!("{prefix0}{prefix1}p2\tGO:0000000\ttorn")).unwrap();
+        std::fs::write(dir.join("att.tsv.partial.ckpt"), format!("finch-ckpt-1 {fp_att}\n0 {tsv_off0}\n1 {tsv_off1}\n")).unwrap();
+        match side {
+            Some(text) => std::fs::write(&side_partial, text).unwrap(),
+            None => drop(std::fs::remove_file(&side_partial)),
+        }
+    };
+    // the second table one protein ahead of the checkpoint, and a torn line
+    stage(Some(format!("{}\n{}\n{}\n{}\np3\tGLS", side_lines[0], side_lines[1], side_lines[2], side_lines[3])));
+    assert!(att(&out_att).contains("resuming from protein 2 of 4"));
+    assert_eq!(std::fs::read_to_string(&out_att).unwrap(), expected_tsv);
+    assert_eq!(std::fs::read_to_string(dir.join("att.attention.tsv")).unwrap(), expected_side);
+    assert!(!side_partial.exists() && !dir.join("att.tsv.partial").exists());
+    // the second table behind the checkpoint, or gone: afresh
+    for side in [Some(format!("{}\n{}\n", side_lines[0], side_lines[1])), None] {
+        stage(side);
+        assert!(!att(&out_att).contains("resuming from"));
+        assert_eq!(std::fs::read_to_string(&out_att).unwrap(), expected_tsv);
+        assert_eq!(std::fs::read_to_string(dir.join("att.attention.tsv")).unwrap(), expected_side);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -367,7 +408,7 @@ fn gui_http_auth_predict_and_cancel() {
     let fasta = b">p1 test\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ\n";
     let gz = gzip_stored(fasta);
     let req = format!(
-        "POST /predict?t={tok}&model=650m&device=cpu&specific=on&min=0.01&top=5 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n",
+        "POST /predict?t={tok}&model=650m&device=cpu&specific=on&attention=on&min=0.01&top=5 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n",
         gz.len()
     );
     let (code, body) = http_request(port, &req, &gz);
@@ -380,6 +421,10 @@ fn gui_http_auth_predict_and_cancel() {
     let prot = lines.iter().find(|l| l.contains("\"terms\":[")).expect(&body);
     assert!(prot.contains("\"id\":\"p1\"") && prot.contains("\"seq\":\"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ\""), "{prot}");
     assert!(prot.contains("\"focus\":["), "{prot}");
+    // attention=on (the page's, for its SAVE as .jsonl): the weights as --attention writes them, a value per residue
+    let weights = prot.split("\"attention\":\"").nth(1).expect(prot).split('"').next().unwrap();
+    assert_eq!(weights.split(' ').count(), 33, "{prot}");
+    assert!(weights.split(' ').all(|w| w.len() >= 6 && w.parse::<f32>().is_ok()), "{weights}");
 
     // 3. Cached re-report on same input with different min -> kept:true and focus preserved
     let req_cached = format!(
@@ -483,6 +528,27 @@ fn remote_on_writes_what_a_run_here_writes() {
             assert!(ok, "{err}");
             assert_eq!(String::from_utf8_lossy(&here), String::from_utf8_lossy(&there), "{extra:?}, tty {tty}");
         }
+        // --attention: the weights the same here and there (in the JSON, printed, and the second table beside a table)
+        for extra in [&["--attention", "--format", "jsonl"][..], &["--attention", "--top", "2"][..]] {
+            let (ok, here, err) = finch_with(&r, &[&[f, "--model", m, "--device", "cpu"][..], extra].concat());
+            assert!(ok && String::from_utf8_lossy(&here).contains("ttention"), "{err}");
+            let (ok, there, err) = finch_with(&r, &[&[f, "--on", "here"][..], extra].concat());
+            assert!(ok, "{err}");
+            assert_eq!(String::from_utf8_lossy(&here), String::from_utf8_lossy(&there), "{extra:?}, tty {tty}");
+        }
+        let (here, there) = (dir.join("a_here.tsv"), dir.join("a_there.tsv"));
+        let (ok, _, err) = finch_with(&r, &[f, "--model", m, "--device", "cpu", "--attention", "-o", here.to_str().unwrap()]);
+        assert!(ok, "{err}");
+        let (ok, _, err) = finch_with(&r, &[f, "--on", "here", "--attention", "-o", there.to_str().unwrap()]);
+        assert!(ok, "{err}");
+        assert_eq!(std::fs::read(&here).unwrap(), std::fs::read(dir.join("here.tsv")).unwrap(), "the table itself is as without --attention");
+        assert_eq!(std::fs::read(&here).unwrap(), std::fs::read(&there).unwrap());
+        let weights = std::fs::read_to_string(dir.join("a_here.attention.tsv")).unwrap();
+        assert_eq!(weights.lines().count(), 4, "{weights}");
+        assert_eq!(weights, std::fs::read_to_string(dir.join("a_there.attention.tsv")).unwrap());
+        // an .npz is made by a run here
+        let (ok, _, err) = finch_with(&r, &[f, "--on", "here", "-o", dir.join("there.npz").to_str().unwrap()]);
+        assert!(!ok && err.contains("not with --on") && !dir.join("there.npz").exists() && !dir.join("there.npz.partial").exists(), "{err}");
         // the remote's tools
         let (ok, out, err) = finch_with(&r, &["test", "--on", "here"]);
         assert!(ok && String::from_utf8_lossy(&out).contains("pass"), "test --on: {err}");
@@ -500,6 +566,13 @@ fn remote_on_writes_what_a_run_here_writes() {
                                  finch_bin(), tiny_model().display())).unwrap();
     let (ok, _, err) = finch_with(&r, &[f, "--on", "old"]);
     assert!(ok && err.contains("old runs finch 0.0.1 (finch "), "{err}");
+    // and one from before --attention (it answers without the weights): said, and nothing is written
+    std::fs::write(&r.0, format!("[old]\nssh = nowhere\ncommand = '{}' serve --model '{}' --device cpu | sed -u -e 's/\"version\":\"[^\"]*\"/\"version\":\"0.0.1\"/' -e 's/,\"attention\":\"[^\"]*\"//'\nterminal = no\n",
+                                 finch_bin(), tiny_model().display())).unwrap();
+    let old_out = dir.join("old.jsonl");
+    let (ok, _, err) = finch_with(&r, &[f, "--on", "old", "--attention", "-o", old_out.to_str().unwrap()]);
+    assert!(!ok && err.contains("old runs finch 0.0.1, which has no --attention (finch remote setup old"), "{err}");
+    assert!(!old_out.exists() && !dir.join("old.jsonl.partial").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -554,6 +627,9 @@ fn gui_on_a_remote() {
     for on in ["&on=here", ""] {
         let off = predict(&format!("{on}&focus=off"));
         assert!(off.contains("\"seq\":") && !off.contains("\"focus\":"), "{off}");
+        // the weights come where the focus does: not with the switch off; with it, here and there
+        assert!(!predict(&format!("{on}&focus=off&attention=on")).contains("\"attention\":"));
+        assert!(predict(&format!("{on}&attention=on")).contains("\"attention\":\""), "attention{on}");
         assert!(predict(on).contains("\"focus\":["), "focus back on{on}");
     }
     // CPU threads chosen for the remote reach its finch serve
@@ -831,4 +907,164 @@ fn remote_setup_asks() {
     let (ok, out) = setup_asked(&w, "ssh", &[a("Folder on", ""), a("Run a test", "n")], &["cl", "--weights", &tiny]);
     assert!(ok && out.contains(&format!("[{i}]")) && out.contains("nothing to install") && out.contains("try it: finch remote test cl"), "{out}");
     let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// The arrays of an .npz file as finch writes it (stored members): name -> (shape, data bytes).
+fn npz_arrays(bytes: &[u8]) -> std::collections::HashMap<String, (Vec<usize>, Vec<u8>)> {
+    let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
+    let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as usize;
+    let end = bytes.len() - 22;
+    assert_eq!(&bytes[end..end + 4], b"PK\x05\x06", "the archive's end");
+    let (count, mut at) = (u16_at(end + 10), u32_at(end + 16));
+    let mut arrays = std::collections::HashMap::new();
+    for _ in 0..count {
+        assert_eq!(&bytes[at..at + 4], b"PK\x01\x02");
+        let (size, name_len, local) = (u32_at(at + 24), u16_at(at + 28), u32_at(at + 42));
+        let name = String::from_utf8(bytes[at + 46..at + 46 + name_len].to_vec()).unwrap();
+        let npy = local + 30 + u16_at(local + 26) + u16_at(local + 28);
+        assert_eq!(&bytes[npy..npy + 8], b"\x93NUMPY\x01\x00", "{name}");
+        let header_len = u16_at(npy + 8);
+        let header = String::from_utf8(bytes[npy + 10..npy + 10 + header_len].to_vec()).unwrap();
+        let shape = header.split("'shape': (").nth(1).unwrap().split(')').next().unwrap();
+        let shape: Vec<usize> = shape.split(',').filter(|x| !x.trim().is_empty()).map(|x| x.trim().parse().unwrap()).collect();
+        arrays.insert(name.trim_end_matches(".npy").to_string(), (shape, bytes[npy + 10 + header_len..npy + size].to_vec()));
+        at += 46 + name_len + u16_at(at + 30) + u16_at(at + 32);
+    }
+    arrays
+}
+
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+#[test]
+fn attention_weights_and_the_npz_matrix() {
+    let dir = temp_dir("matrix");
+    let model = tiny_model();
+    let long = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ".repeat(40); // 1,320 residues: several windows
+    let seqs = ["MKTAYIAKQRQISFVKSHFSRQ", "M", long.as_str()];
+    let fasta = dir.join("in.fasta");
+    std::fs::write(&fasta, format!(">sp|P1|ONE first\n{}\n>single\n{}\n>long\n{}\n", seqs[0], seqs[1], seqs[2])).unwrap();
+    let finch = |args: &[&str]| {
+        let o = Command::new(finch_bin()).arg(&fasta).args(["--device", "cpu", "--model"]).arg(&model).args(args).current_dir(&dir).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+
+    // JSON Lines: the sequence and a weight per residue, the protein's average 1; the rest as without --attention
+    let (ok, plain, err) = finch(&["--format", "jsonl", "--min-score", "0"]);
+    assert!(ok && !plain.contains("attention"), "{err}");
+    let (ok, with, err) = finch(&["--format", "jsonl", "--min-score", "0", "--attention"]);
+    assert!(ok, "{err}");
+    let mut weights: Vec<Vec<f32>> = Vec::new();
+    for ((line, before), seq) in with.lines().zip(plain.lines()).zip(seqs) {
+        let (terms, more) = line.split_once(",\"sequence\":").expect(line);
+        assert_eq!(format!("{terms}}}"), before);
+        let (sequence, values) = more.split_once(",\"attention\":[").expect(more);
+        assert_eq!(sequence, format!("\"{seq}\""));
+        let values: Vec<f32> = values.trim_end_matches("]}").split(',').map(|v| v.parse().unwrap()).collect();
+        assert_eq!(values.len(), seq.len());
+        let mean = values.iter().sum::<f32>() / values.len() as f32;
+        assert!((mean - 1.0).abs() < 1e-3 && values.iter().all(|&v| v >= 0.0), "mean {mean}");
+        weights.push(values);
+    }
+    assert_eq!(weights.len(), 3);
+    assert_eq!(weights[1], [1.0]);
+    assert!(weights[2].iter().any(|&v| v > 1.05), "a long protein's weights are not all alike");
+    // a JSON array too
+    let (ok, array, err) = finch(&["--format", "json", "--top", "1", "--attention"]);
+    assert!(ok && array.matches("\"attention\":[").count() == 3 && array.trim_end().ends_with(']'), "{err}");
+
+    // printed: a line after each protein's terms, the same numbers
+    let (ok, printed, err) = finch(&["--top", "2", "--attention"]);
+    assert!(ok, "{err}");
+    let lines: Vec<&str> = printed.lines().filter(|l| l.starts_with("attention  ")).collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[1], "attention  1.0000");
+    assert!(with.lines().next().unwrap().contains(&lines[0]["attention  ".len()..].replace(' ', ",")));
+
+    // a table in a file: unchanged, and the weights in a second table beside it; a .csv beside a .csv
+    for ext in ["tsv", "csv", "gaf"] {
+        let (ok, _, err) = finch(&["-o", &format!("plain.{ext}")]);
+        assert!(ok, "{err}");
+        let (ok, _, err) = finch(&["-o", &format!("with.{ext}"), "--attention"]);
+        assert!(ok, "{err}");
+        assert_eq!(std::fs::read(dir.join(format!("plain.{ext}"))).unwrap(), std::fs::read(dir.join(format!("with.{ext}"))).unwrap());
+        let side_ext = if ext == "csv" { "csv" } else { "tsv" };
+        let side = std::fs::read_to_string(dir.join(format!("with.attention.{side_ext}"))).unwrap();
+        let sep = if ext == "csv" { ',' } else { '\t' };
+        let rows: Vec<Vec<&str>> = side.lines().map(|l| l.split(sep).collect()).collect();
+        assert_eq!(rows[0], ["protein_id", "sequence", "attention"]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1][..2], ["sp|P1|ONE", seqs[0]]);
+        assert_eq!(rows[3][2].split(' ').count(), 1320);
+        assert_eq!(rows[1][2], lines[0]["attention  ".len()..].to_string());
+        assert!(!dir.join(format!("plain.attention.{side_ext}")).exists());
+    }
+    // a table on the standard output has no place for them: refused before anything is written
+    for args in [&["--format", "tsv", "--attention"][..], &["-o", "-", "--attention"][..]] {
+        let (ok, out, err) = finch(args);
+        assert!(!ok && out.is_empty() && err.contains("--attention with a table"), "{err}");
+    }
+
+    // the .npz: every term's score for every protein, as the tables have them to four decimals
+    let (ok, _, err) = finch(&["-o", "scores.npz", "--attention"]);
+    assert!(ok, "{err}");
+    assert!(!dir.join("scores.npz.partial").exists() && !dir.join("scores.attention.tsv").exists());
+    let arrays = npz_arrays(&std::fs::read(dir.join("scores.npz")).unwrap());
+    let mut names: Vec<&str> = arrays.keys().map(String::as_str).collect();
+    names.sort();
+    assert_eq!(names, ["attention", "go_ids", "go_names", "lengths", "protein_ids", "raw_scores", "scores"]);
+    let terms = arrays["go_ids"].0[0];
+    assert!(terms > 1);
+    assert_eq!(arrays["scores"].0, [3, terms]);
+    assert_eq!(arrays["raw_scores"].0, [3, terms]);
+    assert_eq!(arrays["protein_ids"].0, [3]);
+    assert_eq!(arrays["go_names"].0, [terms]);
+    let lengths: Vec<i32> = arrays["lengths"].1.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(lengths, [22, 1, 1320]);
+    let text = |a: &(Vec<usize>, Vec<u8>), i: usize| -> String {
+        let width = a.1.len() / 4 / a.0[0];
+        a.1[i * width * 4..(i + 1) * width * 4].chunks_exact(4).map(|c| char::from_u32(u32::from_le_bytes(c.try_into().unwrap())).unwrap()).filter(|&c| c != '\0').collect()
+    };
+    assert_eq!((0..3).map(|i| text(&arrays["protein_ids"], i)).collect::<Vec<_>>(), ["sp|P1|ONE", "single", "long"]);
+    let go: Vec<String> = (0..terms).map(|j| text(&arrays["go_ids"], j)).collect();
+    let (scores, raw) = (floats(&arrays["scores"].1), floats(&arrays["raw_scores"].1));
+    assert!(scores.iter().zip(&raw).all(|(s, r)| s >= r && (0.0..=1.0).contains(s)), "propagated scores are at least the raw ones");
+    let (ok, _, err) = finch(&["-o", "all.tsv", "--min-score", "0"]);
+    assert!(ok, "{err}");
+    let table = std::fs::read_to_string(dir.join("all.tsv")).unwrap();
+    let mut seen = 0;
+    for row in table.lines().skip(1) {
+        let f: Vec<&str> = row.split('\t').collect();
+        let p = ["sp|P1|ONE", "single", "long"].iter().position(|&id| id == f[0]).unwrap();
+        let j = go.iter().position(|g| g == f[1]).unwrap();
+        assert_eq!(text(&arrays["go_names"], j), f[2]);
+        let (s, r): (f32, f32) = (f[3].parse().unwrap(), f[4].parse().unwrap());
+        assert!((scores[p * terms + j] - s).abs() < 6e-5 && (raw[p * terms + j] - r).abs() < 6e-5, "{row}");
+        seen += 1;
+    }
+    assert_eq!(seen, 3 * terms);
+    // its attention: the proteins' weights one after another, as the JSON has them to four decimals
+    let all: Vec<f32> = weights.concat();
+    let got = floats(&arrays["attention"].1);
+    assert_eq!(got.len(), 22 + 1 + 1320);
+    assert!(got.iter().zip(&all).all(|(a, b)| (a - b).abs() < 6e-5));
+    // without --attention: no such array; from the standard input: the same file
+    let (ok, _, err) = finch(&["--format", "npz", "-o", "plain.bin"]);
+    assert!(ok, "{err}");
+    let plain_arrays = npz_arrays(&std::fs::read(dir.join("plain.bin")).unwrap());
+    assert!(!plain_arrays.contains_key("attention") && plain_arrays["scores"].1 == arrays["scores"].1);
+    let mut child = Command::new(finch_bin()).args(["-", "--device", "cpu", "-o", "piped.npz", "--model"]).arg(&model).current_dir(&dir)
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&std::fs::read(&fasta).unwrap()).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(std::fs::read(dir.join("piped.npz")).unwrap(), std::fs::read(dir.join("plain.bin")).unwrap());
+    // refusals: no name, the standard output, options that choose terms; nothing is left behind
+    for (args, said) in [(&["--format", "npz"][..], "needs a name"), (&["--format", "npz", "-o", "-"][..], "needs a name"),
+                         (&["-o", "no.npz", "--top", "5"][..], "every term"), (&["-o", "no.npz", "--no-parents"][..], "every term")] {
+        let (ok, out, err) = finch(args);
+        assert!(!ok && out.is_empty() && err.contains(said), "{args:?}: {err}");
+    }
+    assert!(!dir.join("no.npz").exists() && !dir.join("no.npz.partial").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

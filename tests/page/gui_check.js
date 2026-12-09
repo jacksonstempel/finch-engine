@@ -27,6 +27,9 @@ if (args.length === 0) {
   var pr = [{ id: 'a,b', terms: [['GO:1', 'x "y", z', '0.500', '0.5000', '0.4000']] }];
   eq(buildTable(pr, true), 'protein_id,go_id,go_name,score,raw_score\n"a,b",GO:1,"x ""y"", z",0.5000,0.4000\n', 'csv: quoted as the command line quotes');
   eq(buildTable(pr, false), 'protein_id\tgo_id\tgo_name\tscore\traw_score\na,b\tGO:1\tx "y", z\t0.5000\t0.4000\n', 'tsv: as -o out.tsv');
+  eq(buildJsonl([{ id: 'a,b', length: 2, terms: pr[0].terms, seq: 'MK', attention: '1.2500 nan' }, { id: 'c', length: 3, terms: [], seq: 'MKT' }, { id: 'd', length: 1, terms: [] }]),
+     '{"protein_id":"a,b","length":2,"terms":[{"go_id":"GO:1","go_name":"x \\"y\\", z","score":0.5000,"raw_score":0.4000}],"sequence":"MK","attention":[1.2500,null]}\n' +
+     '{"protein_id":"c","length":3,"terms":[]}\n{"protein_id":"d","length":1,"terms":[]}\n', 'jsonl: as --format jsonl, with --attention where the weights came');
   eq(outputText({ title: 'test', subtitle: '650M on CPU', rows: [['result', 'pass'], ['a longer label', 'x']] }),
      'test\n  result          pass\n  a longer label  x\n', 'tool output as text');
   eq([cardsValue([], 'auto'), cardsValue(['0', '2'], 'auto'), cardsValue([], 'all')], ['auto', '0,2', 'all'], 'cards value');

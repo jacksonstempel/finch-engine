@@ -40,7 +40,13 @@ const CRC_TABLE: [u32; 256] = {
 };
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut c = !0u32;
+    crc32_more(0, data)
+}
+
+/// The CRC-32 of some bytes followed by `data`, from the CRC-32 of those bytes (0 for none): a checksum made a piece
+/// at a time (npz.rs).
+pub fn crc32_more(crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
     for &b in data {
         c = CRC_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
     }
