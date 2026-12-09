@@ -194,6 +194,47 @@ except ImportError:
 
 
 @unittest.skipIf(np is None, "numpy is not installed")
+class HeadsTests(unittest.TestCase):
+    seqs = [("a", "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"), ("none", "12345"), ("b", "MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF")]
+
+    def test_the_heads_own_weights(self):
+        got = finch_engine.predict(self.seqs, model=TINY_MODEL, device="cpu", attention="heads")
+        composite = finch_engine.predict(self.seqs, model=TINY_MODEL, device="cpu", attention=True)
+        heads = len(got[0]["attention_heads"])
+        self.assertGreater(heads, 1)
+        for p, c, (_, seq) in zip(got, composite, self.seqs):
+            self.assertEqual({k: v for k, v in p.items() if k != "attention_heads"}, c)
+            if p["length"] == 0:
+                self.assertEqual(p["attention_heads"], [])
+                continue
+            self.assertEqual([len(h) for h in p["attention_heads"]], [len(seq)] * heads)
+            for h in p["attention_heads"]:
+                self.assertAlmostEqual(sum(h) / len(h), 1.0, places=3)
+        self.assertNotIn("attention_heads", composite[0])
+        with self.assertRaises(ValueError):
+            finch_engine.predict(self.seqs, model=TINY_MODEL, device="cpu", attention="head")
+        with finch_engine.Session(model=TINY_MODEL, device="cpu", attention="heads") as finch:
+            self.assertEqual(finch.predict(self.seqs), got)
+
+    def test_in_the_matrix(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy is not installed")
+        rows = finch_engine.predict(self.seqs, model=TINY_MODEL, device="cpu", attention="heads")
+        m = finch_engine.predict_matrix(self.seqs, model=TINY_MODEL, device="cpu", attention="heads")
+        heads = len(rows[0]["attention_heads"])
+        self.assertEqual([a.shape for a in m["attention_heads"]], [(heads, 33), (heads, 0), (heads, 34)])
+        self.assertEqual([len(a) for a in m["attention"]], [33, 0, 34])
+        for a, r in zip(m["attention_heads"], rows):
+            if a.shape[1]:
+                self.assertTrue(np.allclose(a, np.array(r["attention_heads"]), atol=6e-5))
+        self.assertNotIn("attention_heads", finch_engine.predict_matrix(self.seqs, model=TINY_MODEL, device="cpu", attention=True))
+        with finch_engine.Session(model=TINY_MODEL, device="cpu", attention="heads") as finch:
+            again = finch.predict_matrix(self.seqs)
+            self.assertTrue(all(np.array_equal(a, b) for a, b in zip(again["attention_heads"], m["attention_heads"])))
+
+
 class MatrixTests(unittest.TestCase):
     seqs = [("a b", "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"), ("empty", "---123"), ("b", "MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMF")]
 

@@ -11,6 +11,8 @@
 //!   finch_version str                        the finch that wrote the file
 //!   attention    float32 (residues of all proteins)   with --attention: protein p's weights follow those of the
 //!                                            proteins before it (numpy.split(attention, numpy.cumsum(lengths)[:-1]))
+//!   attention_heads float32 (residues of all proteins, heads)   with --attention-heads: each pooling head's own
+//!                                            weights, a row per residue (split as attention)
 //!   residues     1-byte str (residues of all proteins)   with --attention: the residue each weight is for, as finch
 //!                                            read the sequences
 //!
@@ -86,14 +88,17 @@ pub struct Matrix {
     lengths: Vec<usize>,
     rows: usize,     // proteins written
     bytes: Vec<u8>,  // a row's bytes
-    streamed: [Option<usize>; 3], // the members that grow by a protein at a time: scores, raw_scores, attention
+    streamed: [Option<usize>; 4], // the members that grow by a protein at a time: scores, raw_scores, attention, attention_heads
+    heads: usize,    // the pooling heads whose own weights the archive has (0: none)
 }
 
 impl Matrix {
     /// Starts the archive in `file` (empty, open for writing) for the proteins `ids` of `lengths` residues and the
     /// terms (`go_ids`, `go_names`) of the model named `model`; `attention`: with the attention weights, for the
-    /// residues of these sequences.
-    pub fn create(file: File, ids: &[String], lengths: &[usize], model: &str, go_ids: &[String], go_names: &[String], attention: Option<&[String]>) -> Result<Matrix> {
+    /// residues of these sequences; `heads` (with them only): and the own weights of the model's so many pooling heads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(file: File, ids: &[String], lengths: &[usize], model: &str, go_ids: &[String], go_names: &[String], attention: Option<&[String]>, heads: usize) -> Result<Matrix> {
+        let heads = if attention.is_some() { heads } else { 0 };
         let (n, t) = (ids.len() as u64, go_ids.len() as u64);
         let residues: u64 = lengths.iter().map(|&l| l as u64).sum();
         let lens: Vec<u8> = lengths.iter().flat_map(|&l| (l as i32).to_le_bytes()).collect();
@@ -121,6 +126,9 @@ impl Matrix {
             }
             plan.push(("residues", npy_header("|S1", &[residues]), residues, Some(letters)));
             plan.push(("attention", npy_header("<f4", &[residues]), residues * 4, None));
+            if heads > 0 {
+                plan.push(("attention_heads", npy_header("<f4", &[residues, heads as u64]), residues * heads as u64 * 4, None));
+            }
         }
         let (to_writer, pieces) = sync_channel::<(u64, Vec<u8>)>(QUEUED);
         let writer = std::thread::spawn(move || {
@@ -132,7 +140,7 @@ impl Matrix {
             Ok(file)
         });
         let mut m = Matrix { writer: Some(writer), to_writer: Some(to_writer), members: Vec::new(), terms: go_ids.len(), lengths: lengths.to_vec(), rows: 0, bytes: Vec::new(),
-                             streamed: [None; 3] };
+                             streamed: [None; 4], heads };
         let mut at = 0u64;
         for (name, header, data_len, data) in plan {
             let name = format!("{name}.npy");
@@ -143,6 +151,7 @@ impl Matrix {
                 "scores.npy" => m.streamed[0] = Some(k),
                 "raw_scores.npy" => m.streamed[1] = Some(k),
                 "attention.npy" => m.streamed[2] = Some(k),
+                "attention_heads.npy" => m.streamed[3] = Some(k),
                 _ => {}
             }
             m.members.push(Member { name, header_at: at, data_at, size, written: 0, crc: 0, held: Vec::new() });
@@ -225,8 +234,9 @@ impl Matrix {
     }
 
     /// The next protein: its propagated and raw scores (a value per term), and its attention weights (a value per
-    /// residue; not a number where the device gave none) when the archive has them.
-    pub fn row(&mut self, scores: &[f32], raw: &[f32], attention: &[f32]) -> Result<()> {
+    /// residue; not a number where the device gave none) and the heads' own (`heads`: head after head, a value per
+    /// residue each) when the archive has them.
+    pub fn row(&mut self, scores: &[f32], raw: &[f32], attention: &[f32], heads: &[f32]) -> Result<()> {
         if self.rows >= self.lengths.len() || scores.len() != self.terms || raw.len() != self.terms {
             return Err(std::io::Error::other("npz: a row that does not fit the matrix"));
         }
@@ -237,6 +247,12 @@ impl Matrix {
             let len = self.lengths[self.rows];
             let given = attention.len() == len;
             self.append_f32(a, (0..len).map(|i| if given { attention[i] } else { f32::NAN }))?;
+        }
+        if let Some(a) = self.streamed[3] {
+            // a row per residue: its weight in each head
+            let (len, h) = (self.lengths[self.rows], self.heads);
+            let given = heads.len() == len * h;
+            self.append_f32(a, (0..len * h).map(|i| if given { heads[(i % h) * len + i / h] } else { f32::NAN }))?;
         }
         self.rows += 1;
         Ok(())
@@ -348,18 +364,19 @@ mod tests {
         let path = std::env::temp_dir().join(format!("finch_npz_{}.npz", std::process::id()));
         let file = File::create(&path).unwrap();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert!(Matrix::create(File::create(&path).unwrap(), &s(&["a"]), &[2], "tiny", &s(&["GO:1"]), &s(&["x"]), Some(&s(&["MKT"]))).is_err());
-        let mut m = Matrix::create(file, &s(&["a", "bc"]), &[2, 1], "tiny", &s(&["GO:1", "GO:2", "GO:3"]), &s(&["x", "y", "z"]), Some(&s(&["MK", "\u{3b1}"]))).unwrap();
-        m.row(&[0.5, 0.25, 1.0], &[0.5, 0.125, 1.0], &[1.5, 0.5]).unwrap();
-        assert!(m.row(&[0.0; 2], &[0.0; 3], &[]).is_err()); // not a value per term
-        m.row(&[0.0; 3], &[0.0; 3], &[]).unwrap(); // no weights given: not a number
+        assert!(Matrix::create(File::create(&path).unwrap(), &s(&["a"]), &[2], "tiny", &s(&["GO:1"]), &s(&["x"]), Some(&s(&["MKT"])), 0).is_err());
+        let mut m = Matrix::create(file, &s(&["a", "bc"]), &[2, 1], "tiny", &s(&["GO:1", "GO:2", "GO:3"]), &s(&["x", "y", "z"]), Some(&s(&["MK", "\u{3b1}"])), 3).unwrap();
+        // (the heads' weights come head after head, and are written a row per residue)
+        m.row(&[0.5, 0.25, 1.0], &[0.5, 0.125, 1.0], &[1.5, 0.5], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        assert!(m.row(&[0.0; 2], &[0.0; 3], &[], &[]).is_err()); // not a value per term
+        m.row(&[0.0; 3], &[0.0; 3], &[], &[7.0]).unwrap(); // no weights given, or not a value per residue and head: not a number
         m.finish().unwrap();
         let b = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        // the end record: ten members, and the directory where it says
+        // the end record: eleven members, and the directory where it says
         let end = b.len() - 22;
         assert_eq!(&b[end..end + 4], b"PK\x05\x06");
-        assert_eq!(u16::from_le_bytes([b[end + 10], b[end + 11]]), 10);
+        assert_eq!(u16::from_le_bytes([b[end + 10], b[end + 11]]), 11);
         let dir_at = u32::from_le_bytes(b[end + 16..end + 20].try_into().unwrap()) as usize;
         assert_eq!(&b[dir_at..dir_at + 4], b"PK\x01\x02");
         // every member: the directory's checksum and size are those of its bytes, where its local header puts them
@@ -378,6 +395,11 @@ mod tests {
             if name == "residues.npy" {
                 assert_eq!(&b[data + size - 3..data + size], b"MKX");
             }
+            if name == "attention_heads.npy" {
+                assert!(String::from_utf8_lossy(&b[data..data + size - 36]).contains("'shape': (3, 3), "));
+                let v: Vec<f32> = b[data + size - 36..data + size].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                assert!(v[..6] == [1.0, 3.0, 5.0, 2.0, 4.0, 6.0] && v[6..].iter().all(|x| x.is_nan()), "{v:?}");
+            }
             if name == "attention.npy" {
                 let v: Vec<f32> = b[data + size - 12..data + size].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
                 assert!(v[0] == 1.5 && v[1] == 0.5 && v[2].is_nan(), "{v:?}");
@@ -385,6 +407,6 @@ mod tests {
             names.push(name);
             at += 46 + name_len + u16_at(30) + u16_at(32);
         }
-        assert_eq!(names, ["protein_ids.npy", "lengths.npy", "go_ids.npy", "go_names.npy", "model.npy", "finch_version.npy", "scores.npy", "raw_scores.npy", "residues.npy", "attention.npy"]);
+        assert_eq!(names, ["protein_ids.npy", "lengths.npy", "go_ids.npy", "go_names.npy", "model.npy", "finch_version.npy", "scores.npy", "raw_scores.npy", "residues.npy", "attention.npy", "attention_heads.npy"]);
     }
 }

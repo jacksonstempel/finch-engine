@@ -229,19 +229,36 @@ pub fn softmax(a: &mut [f64]) {
 /// counts with sharpness `max(0.02, 1 - H_j / ln(n))^2` (H_j: the entropy of its weights), and `finish` scales the
 /// mix so that mean(focus) == 1.0. One residue, or no heads: 1.0 everywhere. The CPU path and the GPU paths (which
 /// hand over the heads' scores) both come here.
+///
+/// What `finish` gives is that composite (a value per residue) and, after it, each head's own weights in the same
+/// unit (its softmax weights times the number of residues: mean 1.0 too), head after head: `unpack_focus` parts
+/// them. (One vector, so that every device path hands it on as it did the composite alone.)
 pub struct Focus {
     mix: Vec<f64>,
     sw_sum: f64,
+    heads: Vec<f32>,
+}
+
+/// What `Focus::finish` gave for a protein, of a model with `heads` pooling heads: the composite (a value per
+/// residue), and the heads' own weights (heads x residues, head after head). Nothing in, nothing out.
+pub fn unpack_focus(mut packed: Vec<f32>, heads: usize) -> (Vec<f32>, Vec<f32>) {
+    let n = packed.len() / (1 + heads);
+    if heads == 0 || packed.len() != n * (1 + heads) {
+        return (packed, Vec::new());
+    }
+    let own = packed.split_off(n);
+    (packed, own)
 }
 
 impl Focus {
     pub fn new(n: usize) -> Focus {
-        Focus { mix: vec![0.0; n], sw_sum: 0.0 }
+        Focus { mix: vec![0.0; n], sw_sum: 0.0, heads: Vec::new() }
     }
 
     /// Adds one head's softmax weights over the residues.
     pub fn add(&mut self, p: &[f64]) {
         let n = self.mix.len();
+        self.heads.extend(p.iter().map(|&q| (q * n as f64) as f32));
         if n <= 1 {
             return;
         }
@@ -260,10 +277,13 @@ impl Focus {
     }
 
     pub fn finish(self) -> Vec<f32> {
-        if self.mix.len() <= 1 || self.sw_sum <= 0.0 {
-            return vec![1.0; self.mix.len()];
-        }
-        self.mix.into_iter().map(|f| (f / self.sw_sum) as f32).collect()
+        let mut out: Vec<f32> = if self.mix.len() <= 1 || self.sw_sum <= 0.0 {
+            vec![1.0; self.mix.len()]
+        } else {
+            self.mix.into_iter().map(|f| (f / self.sw_sum) as f32).collect()
+        };
+        out.extend(self.heads);
+        out
     }
 }
 
@@ -279,7 +299,7 @@ pub fn pool_and_focus(m: &Model, h: &[f32], want_pool: bool, want_focus: bool) -
     }
     let mut focus = Focus::new(n);
     let mut a = vec![0f64; n];
-    if want_pool || (want_focus && n > 1) {
+    if want_pool || (want_focus && n > 0) {
         for j in 0..m.pool_heads {
             let key = &m.pool[j * w..(j + 1) * w];
             for (s, row) in a.iter_mut().zip(h.chunks_exact(w)) {
@@ -360,24 +380,44 @@ mod tests {
         let m = Model::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tiny/finch-tiny.safetensors"))).unwrap();
         let w = m.width;
         let h1 = vec![0.25f32; w];
-        assert_eq!(focus(&m, &h1), vec![1.0]);
+        let heads = m.pool_heads;
+        assert!(heads > 0);
+        assert_eq!(focus(&m, &h1), vec![1.0; 1 + heads]); // one residue: the composite and every head 1.0
+        assert_eq!(unpack_focus(vec![1.0; 1 + heads], heads), (vec![1.0], vec![1.0; heads]));
+        assert_eq!(unpack_focus(Vec::new(), heads), (Vec::new(), Vec::new()));
         let n = 17usize;
         let h: Vec<f32> = (0..n * w).map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.05).collect();
         let (p_both, f_both) = pool_and_focus(&m, &h, true, true);
         assert!(p_both.iter().map(|x| x.to_bits()).eq(pool(&m, &h).iter().map(|x| x.to_bits())));
         assert!(f_both.iter().map(|x| x.to_bits()).eq(focus(&m, &h).iter().map(|x| x.to_bits())));
-        let mean: f32 = f_both.iter().sum::<f32>() / n as f32;
+        let (composite, own) = unpack_focus(f_both.clone(), heads);
+        assert_eq!((composite.len(), own.len()), (n, heads * n));
+        let mean: f32 = composite.iter().sum::<f32>() / n as f32;
         assert!((mean - 1.0).abs() < 1e-5, "mean focus {mean}");
         assert!(f_both.iter().all(|&x| x.is_finite() && x >= 0.0));
+        // each head's own weights: mean 1 too, and the composite is their mix by sharpness
+        let (mut mix, mut total) = (vec![0f64; n], 0f64);
+        for head in own.chunks_exact(n) {
+            let mean: f32 = head.iter().sum::<f32>() / n as f32;
+            assert!((mean - 1.0).abs() < 1e-5, "a head's mean weight {mean}");
+            let entropy: f64 = head.iter().map(|&v| v as f64 / n as f64).filter(|&q| q > 0.0).map(|q| -q * q.ln()).sum();
+            let sharp = (1.0 - (entropy / (n as f64).ln()).clamp(0.0, 1.0)).max(0.02).powi(2);
+            total += sharp;
+            mix.iter_mut().zip(head).for_each(|(o, &v)| *o += sharp * v as f64);
+        }
+        let worst = mix.iter().zip(&composite).map(|(a, &b)| (a / total - b as f64).abs()).fold(0.0f64, f64::max);
+        assert!(worst < 1e-4, "the composite is not the heads' mix: {worst}");
+        assert!(own.chunks_exact(n).any(|a| a != &own[..n]), "the heads' weights are all the same");
 
         // from the heads' scores (as the CUDA pool kernel writes them, FP32), for two proteins: 17 rows, then 1
-        let (heads, key) = (m.pool_heads, &m.pool);
+        let key = &m.pool;
         let rows: Vec<&[f32]> = h.chunks_exact(w).chain(h1.chunks_exact(w)).collect();
         let scores: Vec<f32> = rows.iter().flat_map(|row| (0..heads).map(move |j| {
             row.iter().zip(&key[j * w..(j + 1) * w]).map(|(&x, &k)| x * k).sum::<f32>()
         })).collect();
         let got = focus_from_scores(&scores, heads, &[0, n as u32, n as u32 + 1]);
-        assert_eq!(got[1], vec![1.0]);
+        assert_eq!(got[1], vec![1.0; 1 + heads]);
+        assert_eq!(got[0].len(), f_both.len());
         let worst = got[0].iter().zip(&f_both).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(heads > 0 && worst < 1e-4, "focus from scores differs by {worst}");
 

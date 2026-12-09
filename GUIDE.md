@@ -60,6 +60,15 @@ With the 650M and 3B models (8,739 terms, two matrices) the file is about 7 MB p
 - `finch gui`: the shading of a protein's sequence shows them; SAVE as `.jsonl` writes them.
 - Python: `predict(..., attention=True)` adds `"sequence"` and `"attention"` to each protein; `predict_matrix(..., attention=True)` adds `"sequences"` and `"attention"`, a list of arrays.
 
+**Each head's own weights (`--attention-heads`).** The model pools a protein's residues with several attention heads (four in the 650M and 3B models), and `--attention`'s weights are their mix. `--attention-heads` gives what `--attention` gives and, with it, every head's own weights, in the same unit (1.0 = the protein's average, so a head's weights average 1 too; divided by the protein's length they are the head's pooling weights, which sum to 1). The mix counts head j by its sharpness `max(0.02, 1 - H_j / ln(length))^2`, H_j being the entropy of the head's pooling weights, and divides by the sum of those. Like the mix, a head's weights are per protein, not per term.
+
+- `json` / `jsonl`: `"attention_heads"`, a list per head, each of one number per residue.
+- The second table beside a table: a fourth column `attention_heads`, the heads separated by `|` (each head's weights separated by spaces).
+- `npz`: an array `attention_heads` (float32) of residues x heads, the proteins' residues one after another as in `attention`: `numpy.split(z["attention_heads"], numpy.cumsum(z["lengths"])[:-1])` gives one (residues, heads) array per protein.
+- Printed on the terminal: lines `attention head 1  ...`, `attention head 2  ...` after the `attention` line.
+- Python: `attention="heads"` in `predict`, `predict_matrix` and `Session`: `predict` adds `"attention_heads"` (a list per head) to each protein, `predict_matrix` a list of float32 arrays of (heads, residues).
+- With `--on NAME` the remote needs finch 0.11.1 or later. The page does not show or save them.
+
 ## Streaming & resumable jobs
 
 **Streaming stdin (`finch -`):** reads and emits lazily instead of buffering the whole input (memory grows only by the protein ids, to keep them unique):
@@ -70,7 +79,7 @@ zcat proteome.faa.gz | finch - --format jsonl > out.jsonl
 
 Blank lines flush the current batch immediately while stdin stays open, so a blank line also ends the record it is in: remove blank lines inside records, or give such a file by name.
 
-**Automatic resume (`-o FILE`):** file output writes to `FILE.partial` with a lightweight `FILE.partial.ckpt` checkpoint and renames atomically on completion. If a long job is killed, re-running the exact same command detects the matching run fingerprint and resumes from the last completed protein. Changing the input, model, format, report thresholds, or `--attention` starts fresh automatically.
+**Automatic resume (`-o FILE`):** file output writes to `FILE.partial` with a lightweight `FILE.partial.ckpt` checkpoint and renames atomically on completion. If a long job is killed, re-running the exact same command detects the matching run fingerprint and resumes from the last completed protein. Changing the input, model, format, report thresholds, `--attention` or `--attention-heads` starts fresh automatically.
 
 ## Python `Session`
 
@@ -84,7 +93,7 @@ with finch_engine.Session(model="650m", device="auto", top=20, min_score=0.01) a
 
 Accepts a sequence string, list of sequences, `(id, seq)` tuples, `{id: seq}` dict, or a path to a `.fasta` / `.fasta.gz` file.
 
-`predict_matrix(sequences, ...)` and `Session.predict_matrix(sequences)` take the same inputs and return every score as NumPy arrays (`numpy` must be installed; `predict` does not need it): a dict of `ids`, `lengths`, `go_ids`, `go_names`, `scores` and `raw_scores` (float32, proteins x terms) and `model`, and with `attention=True` also `sequences` and `attention`. Sequences given in memory keep their rows: one finch cannot read has length 0 and a row of NaN (a FASTA file's unreadable records are skipped, as on the command line). A `Session` keeps the model loaded between calls, which is what a mutant scan wants:
+`predict_matrix(sequences, ...)` and `Session.predict_matrix(sequences)` take the same inputs and return every score as NumPy arrays (`numpy` must be installed; `predict` does not need it): a dict of `ids`, `lengths`, `go_ids`, `go_names`, `scores` and `raw_scores` (float32, proteins x terms) and `model`, and with `attention=True` also `sequences` and `attention` (with `attention="heads"`, `attention_heads` too). Sequences given in memory keep their rows: one finch cannot read has length 0 and a row of NaN (a FASTA file's unreadable records are skipped, as on the command line). A `Session` keeps the model loaded between calls, which is what a mutant scan wants:
 
 ```python
 with finch_engine.Session(device="gpu") as finch:

@@ -747,6 +747,9 @@ pub(crate) fn remote_main(args: &crate::Args, name: &str, command: &str, builtin
         if args.attention {
             q.push("attention=on".into()); // and the attention weights, as a run here writes them
         }
+        if args.heads {
+            q.push("attention_heads=on".into());
+        }
         // the sequences as read here (cleaned, numbered as the output names them): one FASTA record each
         let mut body = String::with_capacity(seqs.iter().map(|s| s.len() + 16).sum());
         for (k, s) in seqs.iter().enumerate() {
@@ -793,7 +796,22 @@ pub(crate) fn remote_main(args: &crate::Args, name: &str, command: &str, builtin
             // from before --attention does not know the request, and answers without them
             let weights = match j.get("attention").and_then(Json::str) {
                 _ if !args.attention => None,
-                Some(w) if crate::attention_ok(w, seqs[k].chars().count()) => Some((seqs[k].as_str(), w)),
+                Some(w) if crate::attention_ok(w, seqs[k].chars().count()) => {
+                    // --attention-heads: the heads' own with them, or the finch there is from before it
+                    let own = match j.get("attention_heads").and_then(Json::str) {
+                        _ if !args.heads => None,
+                        Some(h) if crate::heads_ok(h, seqs[k].chars().count()) => Some(h),
+                        Some(_) => {
+                            failure = Some(format!("{name} answered heads' attention weights that are not one number per residue"));
+                            return false;
+                        }
+                        None => {
+                            failure = Some(format!("{name} runs finch {}, which has no --attention-heads (finch remote setup {name} installs finch {} there)", their_version, env!("CARGO_PKG_VERSION")));
+                            return false;
+                        }
+                    };
+                    Some((seqs[k].as_str(), w, own))
+                }
                 Some(_) => {
                     failure = Some(format!("{name} answered attention weights that are not one number per residue"));
                     return false;

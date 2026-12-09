@@ -92,8 +92,10 @@ def _cli_args(model=None, device="auto", top=None, min_score=None, specific=Fals
             args += [flag, str(value)]
     if specific:
         args.append("--no-parents")
+    if attention not in (False, True, "heads"):
+        raise ValueError('attention: True, False or "heads"')
     if attention:
-        args.append("--attention")
+        args.append("--attention-heads" if attention == "heads" else "--attention")
     return args
 
 
@@ -141,10 +143,13 @@ def predict(sequences, model=None, device="auto", top=None, min_score=None, spec
         cluster's GPU, over ssh; model is then "650m" or "3b" (the remote's weights).
     attention: also the attention weights, one per residue (finch's --attention): how much of the model's pooled
         attention a residue gets, as a multiple of the protein's average (1.0 = average; what finch gui shades).
+        "heads": those, and each pooling head's own weights (finch's --attention-heads; the first are their mix),
+        in the same unit: divided by the protein's length, a head's weights sum to 1.
 
     Returns one dict per protein, in the input's order: {"id", "length", "terms": [{"go_id", "go_name", "score",
     "raw_score"}, ...]}, terms best first (perhaps none); with attention also "sequence" (as finch read it: the
-    weights' positions) and "attention" (a list of floats, one per residue). Scores are as finch writes them, to four
+    weights' positions) and "attention" (a list of floats, one per residue), and with "heads" also
+    "attention_heads" (a list per head, of one float per residue). Scores are as finch writes them, to four
     decimals. Of sequences given in memory, one finch could not read (no amino-acid letters, or DNA) has length 0 and
     no terms; if none can be read, FinchError. Of a FASTA file, such records are left out, and a repeated id is
     numbered (a, a_2), as on the command line: go by "id", not by position.
@@ -201,9 +206,13 @@ def _read_matrix(path, attention, names=None):
         ids, lengths, scores, raw = z["protein_ids"].tolist(), z["lengths"], z["scores"], z["raw_scores"]
         go_ids, go_names, model = z["go_ids"].tolist(), z["go_names"].tolist(), str(z["model"])
         weights, letters = (z["attention"], z["residues"].tobytes().decode("ascii")) if attention else (None, None)
+        own = z["attention_heads"] if attention == "heads" else None  # (residues of all proteins, heads)
     if attention:
         ends = np.cumsum(lengths).tolist()
         weights = np.split(weights, ends[:-1]) if len(ids) else []
+        if own is not None:
+            heads = own.shape[1]
+            own = [np.ascontiguousarray(a.T) for a in np.split(own, ends[:-1])] if len(ids) else []
         sequences = [letters[a:b] for a, b in zip([0] + ends[:-1], ends)]
     if names is not None:
         rows = [int(i[1:]) for i in ids]
@@ -220,11 +229,16 @@ def _read_matrix(path, attention, names=None):
             if attention:
                 found, read = dict(zip(rows, weights)), dict(zip(rows, sequences))
                 weights = [found.get(i, np.zeros(0, dtype=np.float32)) for i in range(len(names))]
+                if own is not None:
+                    found = dict(zip(rows, own))
+                    own = [found.get(i, np.zeros((heads, 0), dtype=np.float32)) for i in range(len(names))]
                 sequences = [read.get(i, "") for i in range(len(names))]
         ids = list(names)
     m = {"ids": ids, "lengths": lengths, "go_ids": go_ids, "go_names": go_names, "scores": scores, "raw_scores": raw, "model": model}
     if attention:
         m["sequences"], m["attention"] = sequences, weights
+        if own is not None:
+            m["attention_heads"] = own
     return m
 
 
@@ -233,7 +247,7 @@ def predict_matrix(sequences, model=None, device="auto", threads=None, gpus=None
     scans. finch writes them to a temporary .npz file (its `-o scores.npz`), which is read and removed.
 
     sequences, model, device, threads, gpus: as for predict().
-    attention: also the attention weights (as predict()'s).
+    attention: also the attention weights (True), and each pooling head's own ("heads"), as predict()'s.
 
     Returns a dict:
         "ids"         the proteins, in the input's order (N)
@@ -244,8 +258,9 @@ def predict_matrix(sequences, model=None, device="auto", threads=None, gpus=None
                       more specific terms); these are predict()'s "score"
         "raw_scores"  float32 (N, T): the model's scores before that (predict()'s "raw_score")
         "model"       the model's name, e.g. "finch-650m"
-        "sequences"   with attention=True: the sequences as finch read them (N; the weights' positions)
+        "sequences"   with attention: the sequences as finch read them (N; the weights' positions)
         "attention"   with attention=True: N float32 arrays, one value per residue
+        "attention_heads"  with attention="heads": N float32 arrays of (heads, residues)
     Of sequences given in memory, one finch could not read (no amino-acid letters, or DNA) has length 0, rows of
     NaN, and no attention weights; if none can be read, FinchError. Of a FASTA file, such records are left out, and
     a repeated id is numbered (a, a_2), as on the command line: go by "ids", not by position.
@@ -491,4 +506,6 @@ def _protein(r, name=None, attention=False):
     p = {"id": r.get("protein_id") if name is None else name, "length": r["length"], "terms": r["terms"]}
     if attention:
         p["sequence"], p["attention"] = r.get("sequence", ""), r.get("attention", [])
+    if attention == "heads":
+        p["attention_heads"] = r.get("attention_heads", [])
     return p

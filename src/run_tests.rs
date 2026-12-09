@@ -22,6 +22,38 @@ fn cpu_device(threads: usize, isa: cpu::Isa) -> Device {
     Device::cpu(threads, isa)
 }
 
+/// The weights' own formatter writes what `{:.4}` writes: ties, the ends of its range, and a few million values.
+#[test]
+fn four_decimals_is_the_formatter() {
+    let same = |v: f32| {
+        let mut t = String::new();
+        four_decimals(&mut t, v);
+        assert_eq!(t, format!("{v:.4}"), "{v:e} ({:#x})", v.to_bits());
+    };
+    for v in [0.0, -0.0, 1.0, 0.03125, 0.09375, 0.15625, 0.00005, 0.00015, 0.99995, 0.999949, 9.99995, 1038.4, 2412.6, 7096.0, 16777216.0, 9.9999e8, 1e9, 3e9, 1e20,
+              f32::MAX, f32::MIN_POSITIVE, 1e-45, 4.9999e-5, 5.0001e-5, -1.5, -0.00004] {
+        same(v);
+    }
+    for k in 0..20000u32 {
+        same((2 * k + 1) as f32 / 32.0);                   // ties in the fourth decimal: n/32 = x.xxxx5 exactly
+        same((2 * k + 1) as f32 / 32.0 * (1.0 + f32::EPSILON)); // and their neighbours
+        same((2 * k + 1) as f32 / 32.0 * (1.0 - f32::EPSILON));
+        same(k as f32 / 20000.0);
+    }
+    let mut x = 0x2545F491u32;
+    for _ in 0..3_000_000 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        // every sign and size (finite ones), and the weights' range more densely
+        let v = f32::from_bits(x);
+        if v.is_finite() {
+            same(v);
+        }
+        same((x >> 8) as f32 / 16777216.0 * 40.0);
+    }
+}
+
 #[test]
 fn scores_do_not_depend_on_neighbours_order_batches_or_threads() {
     let m = tiny();

@@ -68,6 +68,7 @@ cluster job with it, ends when finch closes, after 15 idle minutes, or if finch 
 | `--top N`, `--min-score X` | max terms per protein, score cutoff |
 | `--no-parents` | most specific terms only |
 | `--attention` | also the per-residue attention weights (what `finch gui` shades) |
+| `--attention-heads` | those, and each pooling head's own weights |
 | `--model 650m\|3b\|FILE` | `650m` (default) or `3b` (`finch download 3b`) |
 | `--device auto\|gpu\|cpu` | Metal, CUDA, Vulkan, or CPU |
 | `--gpus`, `--threads` | NVIDIA cards, CPU threads |
